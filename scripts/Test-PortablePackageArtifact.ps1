@@ -261,7 +261,7 @@ $securityReportingText = Get-Content `
     -LiteralPath (Join-Path $root 'セキュリティ報告.txt') `
     -Raw
 $privateReportingUrl =
-    'https://github.com/ytec-commits/ytec-disk-clone/security/advisories/new'
+    'https://github.com/ytec-forge-commits/ytec-disk-clone/security/advisories/new'
 if (-not $securityReportingText.Contains($privateReportingUrl)) {
     throw 'Private Vulnerability Reportingの非公開報告URLが一致しません。'
 }

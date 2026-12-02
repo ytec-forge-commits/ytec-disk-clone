@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 
 $repoRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
-    $BuildRoot = Join-Path $repoRoot 'out\build\resume-20261201-vm-static'
+    $BuildRoot = Join-Path $repoRoot 'out\build\msvc-x64-vm'
 }
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
 $diagnosticPath = Join-Path $BuildRoot 'src\MediaBuilder\ytec-winpe-environment.exe'
