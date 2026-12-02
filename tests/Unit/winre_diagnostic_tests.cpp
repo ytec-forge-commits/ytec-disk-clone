@@ -1,4 +1,5 @@
 #include "ytec/bootrepair/winre_diagnostic.h"
+#include "ytec/bootrepair/clone_source_winre.h"
 
 #include <Windows.h>
 
@@ -447,10 +448,93 @@ void test_verified_report_populates_rebuild_request() {
       "Unknown WinRE diagnostics must never enable planning");
 }
 
+void test_enablement_is_independent_of_registered_image_and_bounded() {
+  using namespace ytec::bootrepair;
+  check(parse_reagentc_enablement("Windows RE status: Enabled\r\n").value()==WinReEnablement::enabled,
+      "an explicit Enabled status must be distinguished from an available image");
+  check(parse_reagentc_enablement(" Windows RE status:\tDisabled \n").value()==WinReEnablement::disabled,
+      "an explicit Disabled status must not be treated as registration success");
+  check(parse_reagentc_enablement("Windows RE location: Enabled\n").value()==WinReEnablement::unknown &&
+      parse_reagentc_enablement("unrecognized label: Enabled\n").value()==WinReEnablement::unknown,
+      "enabled-looking words outside the exact status label must never prove enablement");
+  for (const auto text : {"Windows RE status: Enabled\nWindows RE status: Disabled\n",
+      "Windows RE status: Enabled\nWindows RE status: Enabled\n",
+      "Windows RE status: Enabled extra\n", "Windows RE status: \n"}) {
+    check(!parse_reagentc_enablement(text),"duplicate or malformed status must fail closed");
+  }
+  check(!parse_reagentc_enablement(std::string(65537,'x')),
+      "oversized diagnostic output must be rejected before parsing");
+  const std::wstring japanese=L"Windows RE の状態: Enabled\r\n";
+  std::string utf16;
+  for(const auto c:japanese) {utf16.push_back(static_cast<char>(c&255));utf16.push_back(static_cast<char>(c>>8));}
+  check(parse_reagentc_enablement(utf16).value()==WinReEnablement::enabled &&
+      parse_reagentc_enablement(std::string("\xff\xfe",2)+utf16).value()==WinReEnablement::enabled,
+      "Japanese UTF16LE with and without BOM must retain the exact status");
+  for (const auto cp : {65001U,932U}) {
+    const int count=WideCharToMultiByte(cp,0,japanese.data(),static_cast<int>(japanese.size()),nullptr,0,nullptr,nullptr);
+    check(count>0,"encode independent Japanese capture fixture");
+    std::string bytes(static_cast<std::size_t>(count),'\0');
+    check(WideCharToMultiByte(cp,0,japanese.data(),static_cast<int>(japanese.size()),bytes.data(),count,nullptr,nullptr)==count,
+        "complete Japanese capture encoding");
+    if(cp==932U) {
+      check(!parse_reagentc_enablement(std::string("\xef\xbb\xbf",3)+bytes),
+          "declared UTF8 must not silently fall back to a legacy code page");
+    }
+    check(parse_reagentc_enablement(bytes).value()==WinReEnablement::enabled,
+        "Japanese UTF8 and CP932 status captures must be recognized");
+  }
+  utf16.pop_back();
+  check(!parse_reagentc_enablement(utf16),"truncated UTF16 capture must not yield enablement");
+  MockTrustVerifier trust; MockProcessRunner process; MockImageProbe probe;
+  process.result.standard_output=registered_output(5U,4U);
+  process.result.standard_output.replace(process.result.standard_output.find("Enabled"),7,"Disabled");
+  probe.observations={{.exists=true,.length=650ULL*kMiB}};
+  const auto report=inspect_winre_source(standard_request(),trust,process,probe);
+  check(report && report.value().registered_image_present &&
+      report.value().source_state==WinReSourceState::registered_partition &&
+      report.value().enablement==WinReEnablement::disabled,
+      "the production inspector must retain Disabled even when the reviewed image exists");
+}
+void test_running_source_uses_only_signed_info_without_target_or_probe() {
+  using namespace ytec::bootrepair;
+  for(const auto* status:{"Enabled","Disabled"}) {
+    MockTrustVerifier trust; MockProcessRunner process;
+    process.result.standard_output=std::string("Windows RE status: ")+status+"\r\n";
+    const auto report=inspect_running_winre_status(L"C:\\Windows\\System32",trust,process);
+    check(report.has_value() && !report.value().registered_location,
+        "explicit running status must be available independently of WIM/location");
+    check(report.value().enablement==(std::string(status)=="Enabled"?WinReEnablement::enabled:WinReEnablement::disabled) &&
+        trust.calls==1 && trust.observed_path==L"C:\\Windows\\System32\\reagentc.exe" &&
+        process.observed_executable==trust.observed_path && process.observed_working_directory==L"C:\\Windows\\System32" &&
+        process.observed_arguments==std::vector<std::wstring>{L"/info"},
+        "running diagnosis must use the reviewed signed executable with exactly /info");
+  }
+  for(int mode=0;mode<6;++mode) {
+    MockTrustVerifier trust; MockProcessRunner process;
+    process.result.standard_output=registered_output(3,2);
+    if(mode==0) trust.error=make_error(ytec::clonecore::ErrorCode::verification_failed,ERROR_ACCESS_DENIED,L"trust");
+    if(mode==1) process.result.exit_code=5;
+    if(mode==2) process.result.standard_output="Winre.wim exists\n";
+    if(mode==3) process.result.standard_output+="Windows RE status: Disabled\n";
+    if(mode==4) process.result.standard_output.resize(65537,'x');
+    if(mode==5) process.error=make_error(ytec::clonecore::ErrorCode::io_failed,ERROR_TIMEOUT,L"child");
+    check(!inspect_running_winre_status(L"C:\\Windows\\System32",trust,process),
+        "trust/child failures and unknown/ambiguous/oversized captures must not supply a source state");
+    if(mode==0) check(process.calls==0,"untrusted child must not start");
+  }
+  for(const auto& directory:{std::wstring(L"System32"),std::wstring(L"C:\\Windows\\..\\Windows\\System32"),
+      std::wstring(L"C:\\Windows\\System32\0foreign",28),std::wstring(L"\\\\server\\Windows\\System32")}) {
+    MockTrustVerifier trust; MockProcessRunner process;
+    check(!inspect_running_winre_status(directory,trust,process) && trust.calls==0 && process.calls==0,
+        "invalid trusted System32 input must be rejected before trust/process calls");
+  }
+}
 }  // namespace
 
 int main() {
   try {
+    test_running_source_uses_only_signed_info_without_target_or_probe();
+    test_enablement_is_independent_of_registered_image_and_bounded();
     test_arguments_are_fixed_and_paths_are_validated();
     test_registered_location_parser_accepts_ascii_and_utf16le();
     test_registered_location_parser_accepts_windows_fallback_path();

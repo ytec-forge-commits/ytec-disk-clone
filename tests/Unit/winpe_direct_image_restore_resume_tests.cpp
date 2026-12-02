@@ -1,6 +1,7 @@
 #include "ytec/winpeapp/direct_image_restore_resume.h"
 #include "ytec/winpeapp/direct_image_restore_resume_backend.h"
 #include "ytec/winpeapp/direct_image_restore_resume_storage.h"
+#include "ytec/windowsapp/online_image_restore_resume.h"
 
 #include <Windows.h>
 
@@ -516,6 +517,173 @@ ytec::winpeapp::DirectImageRestoreResumeOutcome inspect(Fixture& fixture) {
       fixture.dependencies());
   check(result.has_value(), "slot inspection must succeed");
   return result.take_value();
+}
+
+auto windows_request(const Fixture& fixture) {
+  const auto& request = fixture.request;
+  return ytec::windowsapp::OnlineImageRestoreRequest{
+      .image = request.image,
+      .expected_image_global_hash = request.expected_image_global_hash,
+      .expected_source_state_hash = request.expected_source_state_hash,
+      .expected_target = request.expected_target,
+      .expected_target_layout_hash = request.expected_target_layout_hash,
+      .individual_partition = request.individual_partition,
+      .confirmation = request.confirmation,
+      .administrator = request.administrator,
+      .callbacks = request.callbacks,
+  };
+}
+
+void windows_product_adapter_preserves_explicit_boot_medium_rejection() {
+  Fixture fixture;
+  auto request = windows_request(fixture);
+  request.target_is_active_rescue_media = true;
+  const auto command = start_command();
+  for (const auto action : {
+           command.action,
+           ytec::restoreresume::DirectImageRestoreResumeAction::resume_existing}) {
+    auto rejected = ytec::windowsapp::control_online_image_restore_resume_v1(
+        request,
+        {.action = action, .new_operation_id = command.new_operation_id},
+        fixture.dependencies());
+    check(!rejected && fixture.slot.observe_calls == 0 &&
+              fixture.storage_proof_calls == 0 && fixture.evidence_calls == 0 &&
+              !fixture.transfer_called,
+          "Windows start/resume must not erase an explicit protected boot medium rejection");
+  }
+}
+
+void windows_product_adapter_rejects_a_pe_checkpoint_before_storage_io() {
+  Fixture original;
+  original.fail_after_two = true;
+  check(!ytec::winpeapp::control_direct_image_restore_resume_v1(
+             original.request, start_command(), original.dependencies()) &&
+            original.slot.record,
+        "original PE session must retain an interrupted slot");
+  Fixture windows;
+  windows.slot.record = *original.slot.record;
+  windows.use_incomplete_state = true;
+  const auto prompt = ytec::windowsapp::control_online_image_restore_resume_v1(
+      {}, {}, windows.dependencies());
+  check(prompt && prompt.value().existing_slot,
+        "Windows may inspect and preserve a PE checkpoint");
+  const auto rejected = ytec::windowsapp::control_online_image_restore_resume_v1(
+      windows_request(windows),
+      {
+          .action = ytec::restoreresume::DirectImageRestoreResumeAction::resume_existing,
+          .reviewed_existing_slot = prompt.value().existing_slot,
+      },
+      windows.dependencies());
+  check(!rejected && windows.slot.record && windows.storage_proof_calls == 0 &&
+            windows.evidence_calls == 0 && !windows.transfer_called &&
+            windows.slot.replace_calls == 0 && windows.slot.discard_calls == 0,
+        "Windows must reject a PE checkpoint before storage, evidence, transfer, or slot mutation");
+}
+
+void windows_product_adapter_resumes_a_durable_checkpoint_in_a_new_session() {
+  for (const bool rescue : {false, true}) {
+    Fixture original;
+    if (rescue) {
+      original.image = rescue_image();
+      original.request = request_for(original.image);
+    }
+    original.image.manifest.flags = static_cast<ytec::imageformat::TsumugiManifestFlags>(
+        static_cast<std::uint32_t>(original.image.manifest.flags) |
+        static_cast<std::uint32_t>(ytec::imageformat::TsumugiManifestFlags::source_contains_windows));
+    original.fail_after_two = true;
+    const auto new_command = start_command();
+    auto interrupted = ytec::windowsapp::control_online_image_restore_resume_v1(
+        windows_request(original),
+        {
+            .action = new_command.action,
+            .new_operation_id = new_command.new_operation_id,
+        },
+        original.dependencies());
+    check(!interrupted && original.slot.record &&
+              original.slot.record->checkpoint.checkpoint.environment ==
+                  ytec::operationcore::OperationEnvironment::windows,
+          "Windows product adapter must bind the actual host without a UI host field");
+
+    Fixture restarted;
+    restarted.image = original.image;
+    restarted.request = request_for(restarted.image);
+    restarted.request.expected_target.disk_number = 23U;
+    restarted.slot.record = *original.slot.record;
+    restarted.use_incomplete_state = true;
+    auto prompt = ytec::windowsapp::control_online_image_restore_resume_v1(
+        {}, {}, restarted.dependencies());
+    check(prompt && prompt.value().existing_slot,
+          "a new Windows session must inspect without selecting image or target");
+    auto resumed = ytec::windowsapp::control_online_image_restore_resume_v1(
+        windows_request(restarted),
+        {
+            .action = ytec::restoreresume::DirectImageRestoreResumeAction::resume_existing,
+            .reviewed_existing_slot = prompt.value().existing_slot,
+        },
+        restarted.dependencies());
+    check(resumed && restarted.transfer_indices == std::vector<std::uint64_t>{2U} &&
+              !restarted.slot.record && resumed.value().rescue_mode == rescue &&
+              resumed.value().partial_loss == rescue &&
+              resumed.value().expected_logical_bytes == resumed.value().verified_logical_bytes &&
+              resumed.value().boot_repair_offer_required,
+          "a new Windows session must preserve exact/rescue classification and resume only the verified suffix");
+  }
+}
+
+void windows_checkpoint_binds_host_and_rejects_pe_reinterpretation() {
+  Fixture fixture;
+  fixture.fail_after_two = true;
+  auto command = start_command();
+  command.environment = ytec::operationcore::OperationEnvironment::windows;
+  const auto interrupted =
+      ytec::winpeapp::control_direct_image_restore_resume_v1(
+          fixture.request, command, fixture.dependencies());
+  check(!interrupted && fixture.slot.record.has_value(),
+        "interrupted Windows restore must retain a durable checkpoint");
+  check(fixture.slot.record->checkpoint.checkpoint.environment ==
+            ytec::operationcore::OperationEnvironment::windows,
+        "Windows restore must persist Windows rather than reinterpret it as PE");
+
+  const auto binding = ytec::operationcore::make_resume_slot_binding(
+      *fixture.slot.record);
+  check(binding.has_value(), "interrupted binding must remain valid");
+  fixture.fail_after_two = false;
+  fixture.use_incomplete_state = true;
+  fixture.transfer_called = false;
+  fixture.transfer_indices.clear();
+  command.action =
+      ytec::winpeapp::DirectImageRestoreResumeAction::resume_existing;
+  command.reviewed_existing_slot = binding.value();
+  command.environment = ytec::operationcore::OperationEnvironment::winpe;
+  const auto wrong_host =
+      ytec::winpeapp::control_direct_image_restore_resume_v1(
+          fixture.request, command, fixture.dependencies());
+  check(!wrong_host && !fixture.transfer_called &&
+            fixture.slot.record.has_value(),
+        "PE must reject a Windows checkpoint before transfer and retain it");
+
+  command.environment = ytec::operationcore::OperationEnvironment::windows;
+  const auto resumed =
+      ytec::winpeapp::control_direct_image_restore_resume_v1(
+          fixture.request, command, fixture.dependencies());
+  check(resumed.has_value() && resumed.value().transfer.has_value() &&
+            resumed.value().transfer->resumed_verified_chunk_count == 2U &&
+            resumed.value().transfer->verified_prefix_was_not_rewritten &&
+            !fixture.slot.record.has_value(),
+        "the same Windows host must resume the verified suffix and retire the slot");
+}
+
+void unknown_resume_host_is_rejected_before_storage_or_transfer() {
+  Fixture fixture;
+  auto command = start_command();
+  command.environment =
+      static_cast<ytec::operationcore::OperationEnvironment>(0xFFU);
+  const auto result = ytec::winpeapp::control_direct_image_restore_resume_v1(
+      fixture.request, command, fixture.dependencies());
+  check(!result && fixture.slot.observe_calls == 0 &&
+            fixture.storage_proof_calls == 0 &&
+            fixture.evidence_calls == 0 && !fixture.transfer_called,
+        "unknown hosts must fail closed before storage observation or transfer");
 }
 
 void no_slot_and_current_physical_factory_fail_before_transfer() {
@@ -1635,8 +1803,71 @@ void ram_backed_checkpoint_never_authorizes_persistent_slot_mutation() {
 
 }  // namespace
 
+void publication_precedes_checkpoint_discard_and_failure_keeps_recovery_record() {
+  Fixture fixture;auto dependencies=fixture.dependencies();bool published{};
+  dependencies.publish_completed_layout=[&](const auto&,const auto& report){
+    check(fixture.transfer_called && report.final_layout_committed && report.target_left_offline && fixture.slot.record && fixture.slot.discard_calls==0,
+        "publish only after verified/offline commit and before checkpoint disposal");published=true;return ytec::clonecore::success_status();};
+  auto done=ytec::winpeapp::control_direct_image_restore_resume_v1(fixture.request,start_command(),dependencies);
+  check(done && published && !fixture.slot.record,"completion must include publication before disposing recovery");
+  Fixture failed;auto failing=failed.dependencies();
+  failing.publish_completed_layout=[](const auto&,const auto&){return ytec::clonecore::Status::failure({.code=ytec::clonecore::ErrorCode::io_failed,.native_code=ERROR_GEN_FAILURE,.operation=L"synthetic cache refresh",.message=L"fail"});};
+  auto stopped=ytec::winpeapp::control_direct_image_restore_resume_v1(failed.request,start_command(),failing);
+  check(!stopped && failed.slot.record && failed.slot.discard_calls==0 &&
+      failed.slot.record->checkpoint.checkpoint.phase==ytec::operationcore::CheckpointPhase::commit_ready,
+      "publication failure must preserve verified commit-ready record for review/resume");
+}
+void publication_exception_retains_recovery_and_retry_skips_verified_payload() {
+  Fixture first;auto dependencies=first.dependencies();
+  dependencies.publish_completed_layout=[](const auto&,const auto&)->ytec::clonecore::Status{
+    throw std::runtime_error("synthetic publication exception");
+  };
+  auto interrupted=ytec::winpeapp::control_direct_image_restore_resume_v1(first.request,start_command(),dependencies);
+  check(!interrupted && interrupted.error().code==ytec::clonecore::ErrorCode::internal_error &&
+      first.slot.record && first.slot.discard_calls==0 &&
+      first.slot.record->checkpoint.checkpoint.phase==ytec::operationcore::CheckpointPhase::commit_ready,
+      "publication exception must retain the verified recovery checkpoint");
+  Fixture retry;retry.slot.record=*first.slot.record;
+  retry.target_state_override=ytec::winpeapp::DirectImageRestoreTargetResumeState::completed_layout_bound_to_operation;
+  retry.request.expected_target.disk_number=23U;
+  const auto prompt=inspect(retry);auto resumed_dependencies=retry.dependencies();bool published{};
+  resumed_dependencies.publish_completed_layout=[&](const auto&,const auto&){published=true;return ytec::clonecore::success_status();};
+  auto completed=ytec::winpeapp::control_direct_image_restore_resume_v1(retry.request,
+      {.action=ytec::winpeapp::DirectImageRestoreResumeAction::resume_existing,.reviewed_existing_slot=prompt.existing_slot},resumed_dependencies);
+  check(completed && published && retry.transfer_indices.empty() && retry.last_cursor &&
+      retry.last_cursor->verified_chunk_count==3U && !retry.slot.record,
+      "a new process must republish the committed target without rewriting authenticated payload");
+}
+
+void unsuccessful_transfer_never_publishes_or_discards_recovery() {
+  Fixture early;early.fail_before_first=true;auto dependencies=early.dependencies();bool published{};
+  dependencies.publish_completed_layout=[&](const auto&,const auto&){published=true;return ytec::clonecore::success_status();};
+  auto stopped=ytec::winpeapp::control_direct_image_restore_resume_v1(early.request,start_command(),dependencies);
+  check(!stopped && !published && early.slot.record && early.slot.discard_calls==0,
+      "an interrupted transfer must not publish a layout or erase its recovery record");
+  Fixture invalid;invalid.tamper_transfer_bad_ranges=true;invalid.image=rescue_image();invalid.request=request_for(invalid.image);
+  auto invalid_dependencies=invalid.dependencies();
+  invalid_dependencies.publish_completed_layout=dependencies.publish_completed_layout;
+  auto rejected=ytec::winpeapp::control_direct_image_restore_resume_v1(invalid.request,start_command(),invalid_dependencies);
+  check(!rejected && !published && invalid.slot.record && invalid.slot.discard_calls==0,
+      "an invalid final transfer proof must not publish or discard recovery");
+}
+
 int main() {
+  try {
+    windows_product_adapter_preserves_explicit_boot_medium_rejection();
+    windows_product_adapter_rejects_a_pe_checkpoint_before_storage_io();
+    windows_product_adapter_resumes_a_durable_checkpoint_in_a_new_session();
+    windows_checkpoint_binds_host_and_rejects_pe_reinterpretation();
+    unknown_resume_host_is_rejected_before_storage_or_transfer();
+  } catch (const std::exception& failure) {
+    std::cerr << "host-bound resume tests: FAIL: " << failure.what() << '\n';
+    return 1;
+  }
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"publication_exception_retains_recovery_and_retry_skips_verified_payload",publication_exception_retains_recovery_and_retry_skips_verified_payload},
+      {"unsuccessful_transfer_never_publishes_or_discards_recovery",unsuccessful_transfer_never_publishes_or_discards_recovery},
+      {"publication_precedes_checkpoint_discard_and_failure_keeps_recovery_record",publication_precedes_checkpoint_discard_and_failure_keeps_recovery_record},
       {"no_slot_and_current_physical_factory_fail_before_transfer",
        no_slot_and_current_physical_factory_fail_before_transfer},
       {"production_backend_verify_failure_performs_zero_target_calls",

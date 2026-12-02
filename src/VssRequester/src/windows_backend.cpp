@@ -1,5 +1,20 @@
 #include "ytec/vssrequester/windows_backend.h"
 
+#if defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL) && \
+    (!defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC) || \
+     !defined(YTEC_VSS_ESP_NTFS_DIAGNOSTIC))
+#error The isolated VM trial requires the full ESP and NTFS diagnostic capture
+#endif
+
+#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
+#include "asr_esp_internal.h"
+#include "esp_native_acquisition.h"
+#include "esp_source_observation.h"
+#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#include "esp_native_ntfs.h"
+#endif
+#endif
+
 #include <vss.h>
 #include <vsserror.h>
 #include <vswriter.h>
@@ -8,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cwctype>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -159,6 +175,78 @@ class Bstr final {
  private:
   BSTR value_{};
 };
+
+// Preserve BSTR lengths, including embedded NULs (which validators reject).
+// Never turn malformed metadata into a shorter, apparently valid path.
+bool copy_metadata_text(BSTR value, std::wstring& out) {
+  const auto length=SysStringLen(value);
+  if(length>4096U)return false;
+  out=value==nullptr?std::wstring{}:std::wstring(value,length);
+  return out.find(L'\0')==std::wstring::npos;
+}
+
+clonecore::Result<AsrBcdMetadata> collect_asr_bcd_metadata(
+    IVssExamineWriterMetadata& metadata, const GUID& instance,
+    const VSS_USAGE_TYPE usage, const VSS_SOURCE_TYPE source) {
+  using R=clonecore::Result<AsrBcdMetadata>;
+  const auto invalid=[](HRESULT hr) {
+    return R::failure(vss_error(clonecore::ErrorCode::verification_failed,hr,
+        L"VSS ASR BCD metadata",L"ASRメタデータを有界に取得できません。 / Cannot collect bounded ASR metadata."));
+  };
+  AsrBcdMetadata value{.writer_id=asr_writer_id,.instance_id=instance,.usage=usage,.source=source};
+  UINT included{},excluded{},count{};
+  auto hr=metadata.GetFileCounts(&included,&excluded,&count);
+  if(hr!=S_OK || count==0 || count>256U || included>256U || excluded>256U)
+    return invalid(hr==S_OK?E_INVALIDARG:hr);
+  value.excluded_file_count=excluded;
+  for(UINT i=0;i<count;++i) {
+    ComPtr<IVssWMComponent> component;
+    hr=metadata.GetComponent(i,component.put());
+    if(hr!=S_OK || component.get()==nullptr)return invalid(hr==S_OK?E_POINTER:hr);
+    struct Info final {
+      IVssWMComponent* owner;
+      PVSSCOMPONENTINFO value{};
+      ~Info(){if(value!=nullptr)static_cast<void>(owner->FreeComponentInfo(value));}
+    } info{component.get()};
+    hr=component->GetComponentInfo(&info.value);
+    if(hr!=S_OK || info.value==nullptr)return invalid(hr==S_OK?E_POINTER:hr);
+    AsrBcdComponent candidate;
+    if(!copy_metadata_text(info.value->bstrLogicalPath,candidate.logical_path) ||
+        !copy_metadata_text(info.value->bstrComponentName,candidate.name))return invalid(E_INVALIDARG);
+    if(!equals_case_insensitive(candidate.logical_path,L"BCD") &&
+        !equals_case_insensitive(candidate.name,L"BCD"))continue;
+    // Keep both candidates if ambiguous, so a later validator cannot silently
+    // choose a convenient component. No wildcard filesystem enumeration occurs.
+    if(value.bcd_components.size()>=2 || info.value->cFileCount>16U)return invalid(E_INVALIDARG);
+    candidate.type=info.value->type;
+    candidate.selectable=info.value->bSelectable;
+    candidate.flags=info.value->dwComponentFlags;
+    candidate.database_count=info.value->cDatabases;
+    candidate.log_count=info.value->cLogFiles;
+    candidate.dependency_count=info.value->cDependencies;
+    for(UINT file_index=0;file_index<info.value->cFileCount;++file_index) {
+      ComPtr<IVssWMFiledesc> file;
+      hr=component->GetFile(file_index,file.put());
+      if(hr!=S_OK || file.get()==nullptr)return invalid(hr==S_OK?E_POINTER:hr);
+      AsrBcdFile description;
+      Bstr path,spec,alternate;
+      hr=file->GetPath(path.put());
+      if(hr!=S_OK || !copy_metadata_text(path.get(),description.directory))return invalid(hr==S_OK?E_INVALIDARG:hr);
+      hr=file->GetFilespec(spec.put());
+      if(hr!=S_OK || !copy_metadata_text(spec.get(),description.filespec))return invalid(hr==S_OK?E_INVALIDARG:hr);
+      hr=file->GetAlternateLocation(alternate.put());
+      if((hr!=S_OK && hr!=S_FALSE) || !copy_metadata_text(alternate.get(),description.alternate_location))
+        return invalid(FAILED(hr)?hr:E_INVALIDARG);
+      hr=file->GetRecursive(&description.recursive);
+      if(hr!=S_OK)return invalid(hr);
+      hr=file->GetBackupTypeMask(&description.backup_type_mask);
+      if(hr!=S_OK)return invalid(hr);
+      candidate.files.push_back(std::move(description));
+    }
+    value.bcd_components.push_back(std::move(candidate));
+  }
+  return R::success(std::move(value));
+}
 
 class SnapshotProperties final {
  public:
@@ -414,6 +502,188 @@ class WindowsVssBackend::Impl final {
         L"VSSバックエンドが規定外の順序で呼び出されました");
   }
 
+
+  clonecore::Status revalidate_snapshot_generation(
+      const VSS_ID& pinned_set, const std::vector<SnapshotMapping>& pinned_mappings) const {
+    const auto active=require_step(Step::snapshotted,L"VSS Snapshot generation scope");
+    if(!active)return active;
+    if(!IsEqualGUID(pinned_set,snapshot_set_id) || guid_is_null(snapshot_set_id) ||
+        components.get() == nullptr || pinned_mappings.empty() || pinned_mappings != verified_mappings)
+      return fail(clonecore::ErrorCode::identity_mismatch,VSS_E_OBJECT_NOT_FOUND,
+          L"VSS Snapshot generation",L"Snapshot set changed");
+    for(const auto& pinned:pinned_mappings) {
+      GUID snapshot{};
+      if(FAILED(CLSIDFromString(pinned.snapshot_id.c_str(),&snapshot)))
+        return fail(clonecore::ErrorCode::identity_mismatch,E_INVALIDARG,L"VSS Snapshot generation",L"Invalid snapshot ID");
+      SnapshotProperties properties;
+      const auto status=components->GetSnapshotProperties(snapshot,properties.put());
+      if(FAILED(status))return fail(clonecore::ErrorCode::query_failed,status,
+          L"VSS Snapshot generation properties",L"Snapshot properties could not be re-read");
+      const auto& actual=properties.get();
+      if(!IsEqualGUID(actual.m_SnapshotId,snapshot) || !IsEqualGUID(actual.m_SnapshotSetId,pinned_set) ||
+          actual.m_pwszOriginalVolumeName==nullptr || actual.m_pwszSnapshotDeviceObject==nullptr ||
+          !equals_case_insensitive(actual.m_pwszOriginalVolumeName,pinned.original_volume_guid_path) ||
+          !equals_case_insensitive(actual.m_pwszSnapshotDeviceObject,pinned.snapshot_device_path) ||
+          !equals_case_insensitive(guid_to_string(actual.m_ProviderId),pinned.provider_id) ||
+          actual.m_tsCreationTimestamp!=pinned.creation_timestamp || actual.m_eStatus!=VSS_SS_CREATED)
+        return fail(clonecore::ErrorCode::identity_mismatch,VSS_E_OBJECT_NOT_FOUND,
+            L"VSS Snapshot generation identity",L"確認済みSnapshot世代が変わりました。 / Verified snapshot generation changed.");
+    }
+    return clonecore::success_status();
+  }
+
+#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
+  struct OwnedEspDiagnosticCapture final {
+    std::vector<std::byte> esp, bcd;
+    esp_native_acquisition::EspNtfsEvidence ntfs;
+    detail::EspSourceObservation source;
+    std::wstring asr_alias;
+    bool locked_log_uncompared{};
+  };
+
+  clonecore::Status diagnose_owned_esp_source(
+      OwnedEspDiagnosticCapture* output = nullptr) {
+    try {
+      const auto pinned_set = snapshot_set_id;
+      const auto pinned_mappings = verified_mappings;
+      const auto initial_generation = revalidate_snapshot_generation(pinned_set, pinned_mappings);
+      if (!initial_generation) return initial_generation;
+      const auto described = detail::describe_latched_asr_esp(guid_to_string(pinned_set),
+          pinned_mappings, asr_metadata, asr_after_prepare, asr_after_snapshot);
+      if (!described) return clonecore::Status::failure(described.error());
+      const auto& alias = described.value().volume_device_path;
+      const auto before = detail::observe_esp_source(alias, pinned_mappings);
+      if (!before) return clonecore::Status::failure(before.error());
+      const auto middle_generation = revalidate_snapshot_generation(pinned_set, pinned_mappings);
+      if (!middle_generation) return middle_generation;
+      esp_native_acquisition::Control read_control;
+      // Kept inside this diagnostic owner until the outer VSS/GPT checks finish.
+      // No product copy callback receives these bytes.
+      std::vector<std::byte> held_esp;
+      std::vector<std::byte> held_bcd;
+      constexpr std::size_t max_diagnostic_esp = 100U << 20;
+      if (before.value().esp.partition.length <= max_diagnostic_esp) {
+        held_esp.resize(static_cast<std::size_t>(before.value().esp.partition.length));
+      }
+#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+      struct EpochCheck {
+        const Impl& owner;
+        const VSS_ID& set;
+        const std::vector<SnapshotMapping>& mappings;
+        static bool run(void* context) noexcept {
+          const auto& self = *static_cast<const EpochCheck*>(context);
+          try {
+            return self.owner.revalidate_snapshot_generation(self.set, self.mappings).has_value();
+          } catch (...) {
+            return false;
+          }
+        }
+      } epoch{*this, pinned_set, pinned_mappings};
+      const detail::EspNtfsSnapshotSet ntfs{pinned_mappings, EpochCheck::run, &epoch};
+      esp_native_acquisition::EspNtfsEvidence held_ntfs_evidence{};
+      const auto captured = esp_native_acquisition::read_bound_esp_into(
+          before.value(), held_esp, read_control, alias, &ntfs, &held_bcd,
+          &held_ntfs_evidence);
+#else
+      const auto captured = esp_native_acquisition::read_bound_esp_into(
+          before.value(), held_esp, read_control, alias, nullptr, &held_bcd);
+#endif
+      if (!captured.io.ok) {
+        const auto error = captured.io.primary.native != ERROR_SUCCESS ?
+            captured.io.primary.native : ERROR_INVALID_DATA;
+        if (captured.io.primary.code == esp_native_acquisition::Code::invalid_bcd) {
+          return fail(clonecore::ErrorCode::verification_failed, HRESULT_FROM_WIN32(error),
+              L"VSS ESP BCD content",
+              L"保持BCDと取得前後のレジストリを照合できません。 / Retained BCD and both registry observations could not be matched.");
+        }
+        if (captured.io.primary.code == esp_native_acquisition::Code::uncompared_log) {
+          return fail(clonecore::ErrorCode::verification_failed, HRESULT_FROM_WIN32(error),
+              L"VSS ESP locked log assurance",
+              L"使用中のBCD.LOGの内容を照合できません。 / The content of the locked BCD.LOG could not be compared.");
+        }
+        if (captured.io.primary.code == esp_native_acquisition::Code::invalid_ledger) {
+          log_info(L"ESP_FILE_LEDGER_PHASE=" + std::to_wstring(captured.io.primary.slot));
+          return fail(clonecore::ErrorCode::verification_failed, HRESULT_FROM_WIN32(error),
+              L"VSS ESP file ledger",
+              L"EFIのファイルを保持したデータと照合できません。 / The EFI file view could not be matched to the retained data.");
+        }
+        if (captured.io.primary.code == esp_native_acquisition::Code::invalid_ntfs) {
+          log_info(L"ESP_NTFS_INPUTS_PHASE=" + std::to_wstring(captured.io.primary.slot));
+          return fail(clonecore::ErrorCode::verification_failed, HRESULT_FROM_WIN32(error),
+              L"VSS ESP NTFS inputs",
+              L"同じSnapshot世代の回復入力を保持できません。 / Recovery inputs from the same snapshot generation could not be retained.");
+        }
+        return fail(clonecore::ErrorCode::query_failed, HRESULT_FROM_WIN32(error),
+            L"VSS ESP physical capture",
+            L"EFIの同一ハンドル取得を確認できません。 / Same-handle EFI capture could not be verified.");
+      }
+      if (captured.io.bytes != before.value().esp.partition.length ||
+          captured.completed_reads == 0 || captured.io.outstanding != 0 || !captured.io.terminal ||
+          captured.fat_files == 0 || captured.fat_directories == 0 || captured.bcd_bytes == 0 ||
+          held_bcd.size() != captured.bcd_bytes ||
+          captured.bcd_keys == 0 || captured.bcd_values == 0) {
+        return fail(clonecore::ErrorCode::query_failed, E_UNEXPECTED, L"VSS ESP physical capture",
+            L"EFI取得の回収記録が不完全です。 / The EFI capture receipt is incomplete.");
+      }
+      if (captured.uncompared_log) {
+        log_info(L"ESP_DIAGNOSTIC_LOCKED_LOG_UNCOMPARED");
+      }
+      const auto captured_generation = revalidate_snapshot_generation(pinned_set, pinned_mappings);
+      if (!captured_generation) return captured_generation;
+      const auto after = detail::observe_esp_source(alias, pinned_mappings);
+      if (!after) return clonecore::Status::failure(after.error());
+      if (before.value() != after.value()) {
+        return fail(clonecore::ErrorCode::identity_mismatch, HRESULT_FROM_WIN32(ERROR_INVALID_DATA),
+            L"VSS ESP source binding",
+            L"観測中にGPT配置が変化しました。 / The GPT geometry changed during observation.");
+      }
+      const auto finished = revalidate_snapshot_generation(pinned_set, pinned_mappings);
+#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+      if (finished && (!captured.ntfs_inputs || !captured.winre_registration)) {
+        return fail(clonecore::ErrorCode::verification_failed, E_UNEXPECTED, L"VSS ESP NTFS inputs",
+            L"同世代の回復入力記録がありません。 / The same-generation recovery input receipt is missing.");
+      }
+      if (finished && (held_ntfs_evidence.files[0].length == 0U ||
+          held_ntfs_evidence.files[1].length == 0U ||
+          held_ntfs_evidence.files[2].length == 0U ||
+          std::memcmp(held_ntfs_evidence.esp_partition_id.data(),
+              &before.value().esp.partition.id,sizeof(GUID))!=0)) {
+        return fail(clonecore::ErrorCode::verification_failed, E_UNEXPECTED,
+            L"VSS ESP NTFS evidence",
+            L"同世代の回復入力の内容記録がありません。 / Same-generation recovery content evidence is missing.");
+      }
+      if (finished) {
+        log_info(L"ESP_DIAGNOSTIC_NTFS_INPUTS_HELD");
+        log_info(L"ESP_DIAGNOSTIC_GPT_WINRE_REGISTRATION_HELD");
+        log_info(L"ESP_DIAGNOSTIC_NTFS_EVIDENCE_EXPORTED");
+      }
+#endif
+      if (finished) log_info(L"ESP_DIAGNOSTIC_CAPTURE_EXPORTED");
+      if (finished) log_info(L"ESP_DIAGNOSTIC_BCD_EXPORTED");
+      if (finished && output) {
+#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+        OwnedEspDiagnosticCapture next;
+        next.source = before.value();
+        next.asr_alias = alias;
+        next.ntfs = held_ntfs_evidence;
+        next.locked_log_uncompared = captured.uncompared_log;
+        next.esp = std::move(held_esp);
+        next.bcd = std::move(held_bcd);
+        *output = std::move(next);
+#else
+        return fail(clonecore::ErrorCode::verification_failed, E_UNEXPECTED,
+            L"VSS ESP NTFS trial evidence",
+            L"同じVSS世代のNTFS入力がありません。 / Same-set NTFS inputs are absent.");
+#endif
+      }
+      return finished;
+    } catch (...) {
+      return fail(clonecore::ErrorCode::query_failed, E_UNEXPECTED, L"VSS ESP source binding",
+          L"EFIコピー元の観測に失敗しました。 / EFI source observation failed.");
+    }
+  }
+#endif
+
   void log_info(const std::wstring_view message) const {
     if (options.logger != nullptr) {
       options.logger->info(message);
@@ -434,7 +704,8 @@ class WindowsVssBackend::Impl final {
 
   clonecore::Status collect_writer_statuses(
       std::vector<WriterStatus>& writers,
-      const bool require_stable) {
+      const bool require_stable,
+      std::vector<AsrWriterObservation>* observations=nullptr) {
     ComPtr<IVssAsync> async;
     HRESULT result = components->GatherWriterStatus(async.put());
     if (FAILED(result)) {
@@ -449,16 +720,6 @@ class WindowsVssBackend::Impl final {
       return waited;
     }
 
-    UINT count = 0;
-    result = components->GetWriterStatusCount(&count);
-    if (FAILED(result)) {
-      return fail(
-          clonecore::ErrorCode::query_failed,
-          result,
-          L"VSS Writer状態件数取得",
-          L"GetWriterStatusCountに失敗しました");
-    }
-
     struct WriterStatusGuard final {
       IVssBackupComponents* components{};
       ~WriterStatusGuard() {
@@ -468,8 +729,19 @@ class WindowsVssBackend::Impl final {
       }
     } guard{components.get()};
 
+    UINT count = 0;
+    result = components->GetWriterStatusCount(&count);
+    if (FAILED(result) || count>256U) {
+      return fail(
+          clonecore::ErrorCode::query_failed,
+          FAILED(result)?result:E_INVALIDARG,
+          L"VSS Writer状態件数取得",
+          L"GetWriterStatusCountが有効な範囲を返しませんでした");
+    }
+
     writers.clear();
     writers.reserve(count);
+    if(observations!=nullptr)observations->clear();
     for (UINT index = 0; index < count; ++index) {
       VSS_ID instance_id = GUID_NULL;
       VSS_ID writer_id = GUID_NULL;
@@ -504,6 +776,7 @@ class WindowsVssBackend::Impl final {
           .state = mapped_state,
           .status_code = failure,
       });
+      if(observations!=nullptr)observations->push_back({writer_id,instance_id,state,failure});
 
       log_info(
           L"VSS Writer: name=" + writer_name +
@@ -638,6 +911,9 @@ class WindowsVssBackend::Impl final {
   VSS_ID snapshot_set_id{GUID_NULL};
   std::vector<SnapshotIdentity> snapshots;
   std::vector<SnapshotMapping> verified_mappings;
+  std::vector<AsrBcdMetadata> asr_metadata;
+  std::vector<AsrWriterObservation> asr_after_prepare;
+  std::vector<AsrWriterObservation> asr_after_snapshot;
 };
 
 WindowsVssBackend::WindowsVssBackend(WindowsVssBackendOptions options)
@@ -651,6 +927,7 @@ clonecore::Status WindowsVssBackend::initialize_components() {
   if (!ordered) {
     return ordered;
   }
+#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
   if (!impl_->options.copy_snapshot_data) {
     return fail(
         clonecore::ErrorCode::invalid_argument,
@@ -658,6 +935,7 @@ clonecore::Status WindowsVssBackend::initialize_components() {
         L"VSS Snapshotコピー境界確認",
         L"Snapshot専用コピーコールバックが設定されていません");
   }
+#endif
   if (impl_->options.async_wait.timeout_ms == 0 ||
       impl_->options.async_wait.timeout_ms == INFINITE ||
       impl_->options.async_wait.poll_interval_ms == 0 ||
@@ -789,7 +1067,7 @@ clonecore::Status WindowsVssBackend::gather_writer_metadata() {
 
   UINT writer_count = 0;
   result = impl_->components->GetWriterMetadataCount(&writer_count);
-  if (FAILED(result) || writer_count == 0) {
+  if (FAILED(result) || writer_count == 0 || writer_count>256U) {
     return fail(
         clonecore::ErrorCode::verification_failed,
         FAILED(result) ? result : VSS_E_BAD_STATE,
@@ -841,6 +1119,14 @@ clonecore::Status WindowsVssBackend::gather_writer_metadata() {
         std::to_wstring(static_cast<int>(usage)) +
         L", source=" +
         std::to_wstring(static_cast<int>(source)));
+    if(IsEqualGUID(writer_id,asr_writer_id)) {
+      if(impl_->asr_metadata.size()>=2U || guid_is_null(identity_instance))
+        return fail(clonecore::ErrorCode::verification_failed,E_INVALIDARG,
+            L"VSS ASR identity",L"ASR Writer identity is missing or ambiguous");
+      auto asr=collect_asr_bcd_metadata(*metadata.get(),identity_instance,usage,source);
+      if(!asr)return clonecore::Status::failure(asr.error());
+      impl_->asr_metadata.push_back(asr.take_value());
+    }
   }
 
   result = impl_->components->FreeWriterMetadata();
@@ -989,6 +1275,11 @@ clonecore::Status WindowsVssBackend::prepare_for_backup() {
   if (!waited) {
     return waited;
   }
+  if(!impl_->asr_metadata.empty()) {
+    std::vector<WriterStatus> prepared_writers;
+    const auto observed=impl_->collect_writer_statuses(prepared_writers,false,&impl_->asr_after_prepare);
+    if(!observed)return observed;
+  }
   impl_->step = Impl::Step::prepared;
   return clonecore::success_status();
 }
@@ -1031,7 +1322,13 @@ WindowsVssBackend::query_writer_statuses() {
         ordered.error());
   }
   std::vector<WriterStatus> writers;
-  const auto status = impl_->collect_writer_statuses(writers, false);
+  // Latch this observation once, in the actual requester sequence. A later
+  // poll must not renew or replace the Writer evidence used by the callback.
+  if(!impl_->asr_after_snapshot.empty())
+    return clonecore::Result<std::vector<WriterStatus>>::failure(vss_error(
+        clonecore::ErrorCode::invalid_argument,VSS_E_BAD_STATE,L"VSS Writer observation",
+        L"Snapshot Writer observation already latched"));
+  const auto status = impl_->collect_writer_statuses(writers, false,&impl_->asr_after_snapshot);
   if (!status) {
     return clonecore::Result<std::vector<WriterStatus>>::failure(
         status.error());
@@ -1170,16 +1467,99 @@ clonecore::Status WindowsVssBackend::copy_snapshot_data(
     }
   }
 
-  const auto copied = impl_->options.copy_snapshot_data(
-      SnapshotCopyContext{
+#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
+  Impl::OwnedEspDiagnosticCapture captured;
+  const auto observed = impl_->diagnose_owned_esp_source(&captured);
+#else
+  const auto observed = impl_->diagnose_owned_esp_source();
+#endif
+  if (!observed) return observed;
+#ifndef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
+  // This isolated target performs a read-only capture and never enters a writer callback.
+  impl_->step = Impl::Step::data_copied;
+  return clonecore::success_status();
+#endif
+#endif
+#if !defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC) || defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL)
+  // The capability borrows this same-thread callback scope. An escaped copy
+  // first checks the weak lease, before ever dereferencing the backend.
+  auto callback_lease=std::make_shared<char>();
+  const std::weak_ptr<char> weak_lease=callback_lease;
+  const auto owner_thread=GetCurrentThreadId();
+  const auto pinned_set=impl_->snapshot_set_id;
+  const auto pinned_mappings=impl_->verified_mappings;
+  const auto revalidate_generation=[this,weak_lease,owner_thread,pinned_set,pinned_mappings]() {
+    const auto lease=weak_lease.lock();
+    if(!lease || GetCurrentThreadId()!=owner_thread) {
+      return fail(clonecore::ErrorCode::access_denied,HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE),
+          L"VSS Snapshot callback lifetime",L"有効な所有callbackの範囲外です。 / Outside the active owning callback.");
+    }
+    return impl_->revalidate_snapshot_generation(pinned_set, pinned_mappings);
+  };
+  SnapshotCopyContext context{
           .snapshot_set_id = guid_to_string(impl_->snapshot_set_id),
           .mappings = impl_->verified_mappings,
-      });
+          .revalidate_snapshot_generation = revalidate_generation,
+          .asr_bcd = impl_->asr_metadata.empty()?std::nullopt:
+              std::optional<AsrBcdSnapshotEvidence>{{guid_to_string(impl_->snapshot_set_id),
+                  impl_->asr_metadata,impl_->asr_after_prepare,impl_->asr_after_snapshot}},
+      };
+#ifdef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
+  // The source geometry and ASR alias are independently pinned by this
+  // requester, not reconstructed from callback-supplied value records.
+  const auto esp_epoch = [this, revalidate_generation,
+      source=captured.source, alias=captured.asr_alias,
+      pinned_set, pinned_mappings]() -> clonecore::Status {
+    const auto active = revalidate_generation();
+    if (!active) return active;
+    const auto described = detail::describe_latched_asr_esp(
+        guid_to_string(pinned_set), pinned_mappings, impl_->asr_metadata,
+        impl_->asr_after_prepare, impl_->asr_after_snapshot);
+    if (!described) return clonecore::Status::failure(described.error());
+    if (!equals_case_insensitive(described.value().volume_device_path, alias))
+      return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
+          L"VSS ESP trial ASR alias",
+          L"EFIのASR参照が変わりました。 / ESP ASR alias changed.");
+    const auto current = detail::observe_esp_source(alias, pinned_mappings);
+    if (!current) return clonecore::Status::failure(current.error());
+    if (current.value() != source)
+      return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
+          L"VSS ESP trial source geometry",
+          L"EFIコピー元の構成が変わりました。 / ESP source geometry changed.");
+    return revalidate_generation();
+  };
+  auto owned = make_callback_esp_delivery(context.snapshot_set_id,
+      std::move(captured.esp), std::move(captured.bcd),
+      captured.source.logical_sector, weak_lease, owner_thread, esp_epoch,
+      captured.locked_log_uncompared);
+  if (!owned) return clonecore::Status::failure(owned.error());
+  context.acquire_owned_esp = owned.take_value();
+  context.owned_esp_ntfs_evidence = captured.ntfs;
+#endif
+  context.revalidate_asr_evidence=[revalidate_generation,
+      pinned_set_text=context.snapshot_set_id,pinned_asr=context.asr_bcd,
+      pinned_context_mappings=context.mappings,
+      pinned_ntfs=context.owned_esp_ntfs_evidence](const SnapshotCopyContext& supplied) {
+    // The live check rejects an expired lease before any backend access. No
+    // caller-provided function is used by this authority or used to renew it.
+    const auto active=revalidate_generation();
+    if(!active)return active;
+    if(!pinned_asr || supplied.snapshot_set_id!=pinned_set_text ||
+        supplied.asr_bcd!=pinned_asr || supplied.mappings!=pinned_context_mappings ||
+        supplied.owned_esp_ntfs_evidence!=pinned_ntfs)
+      return fail(clonecore::ErrorCode::identity_mismatch,E_INVALIDARG,
+          L"VSS ASR evidence identity",L"ASR observations do not belong to the owning snapshot callback");
+    return clonecore::success_status();
+  };
+  const auto copied = impl_->options.copy_snapshot_data(context);
+  callback_lease.reset();
   if (!copied) {
     return copied;
   }
   impl_->step = Impl::Step::data_copied;
   return clonecore::success_status();
+#endif
 }
 
 clonecore::Status WindowsVssBackend::backup_complete() {

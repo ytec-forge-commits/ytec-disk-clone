@@ -3,3 +3,7 @@ scripts/New-WinPEAppValidationMedia.ps1 text eol=lf
 
 # The license gate verifies the canonical Apache-2.0 text byte-for-byte.
 LICENSE text eol=lf
+
+# Independent metadata fixtures are regenerated and compared byte-for-byte.
+tests/MetadataFuzz/CORPUS-MANIFEST.txt text eol=lf
+tests/MetadataFuzz/Corpus/*.hex text eol=lf

@@ -121,6 +121,20 @@ ytec::diskmodel::DiskInfo make_bios_target() {
   return disk;
 }
 
+ytec::diskmodel::DiskInfo make_bios_recovery_target() {
+  auto disk = make_target();
+  disk.partition_style = ytec::diskmodel::PartitionStyle::mbr;
+  disk.disk_identifier = L"0x12345678";
+  disk.partitions[0].style = ytec::diskmodel::PartitionStyle::mbr;
+  disk.partitions[0].type = L"0x07";
+  disk.partitions[0].identifier = L"0x00000001";
+  disk.partitions[0].bootable = true;
+  disk.partitions[1].style = ytec::diskmodel::PartitionStyle::mbr;
+  disk.partitions[1].type = L"0x07";
+  disk.partitions[1].identifier = L"0x00000002";
+  return disk;
+}
+
 ytec::clonecore::StableDiskIdentity identity_for(
     const ytec::diskmodel::DiskInfo& disk) {
   const auto identity = ytec::diskmodel::make_stable_disk_identity(
@@ -238,6 +252,19 @@ class EfiOwnership final
 
 class Mounts final : public ytec::bootrepair::ISystemVolumeMountApi {
  public:
+  ytec::clonecore::Status flush_verified_volume(
+      const std::wstring& volume_name,
+      const ytec::bootrepair::BootRepairVolumeLocation& location) override {
+    check(attached.empty(), "Release temporary roots before final flush");
+    flushed.emplace_back(volume_name, location);
+    if (flushed.size() == fail_flush_call) {
+      return ytec::clonecore::Status::failure(test_error(L"対象filesystem flush"));
+    }
+    return ytec::clonecore::success_status();
+  }
+
+  std::vector<std::pair<std::wstring, ytec::bootrepair::BootRepairVolumeLocation>> flushed;
+  std::size_t fail_flush_call{};
   ytec::clonecore::Status attach(
       const std::wstring& root,
       const std::wstring& volume_name) override {
@@ -366,14 +393,16 @@ class BootRepair final
 };
 
 struct Fixture final {
-  Fixture() : target(make_target()), expected(identity_for(target)) {
+  explicit Fixture(bool bios_recovery=false)
+      : target(bios_recovery?make_bios_recovery_target():make_target()),
+        expected(identity_for(target)) {
     inventory.reports.push_back({.disks = {target}});
     volumes.observations = {
         volume_for(
             target,
             target.partitions[0],
             L"\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\",
-            L"FAT32"),
+            bios_recovery?L"NTFS":L"FAT32"),
         volume_for(
             target,
             target.partitions[1],
@@ -395,7 +424,7 @@ struct Fixture final {
   ytec::bootrepair::CloneBootFinalizationRequest request() const {
     return {
         .expected_target = expected,
-        .expected_style = ytec::diskmodel::PartitionStyle::gpt,
+        .expected_style = target.partition_style,
         .expected_windows_partition_offset = target.partitions[1].offset_bytes,
     };
   }
@@ -408,6 +437,129 @@ struct Fixture final {
   Mounts mounts;
 };
 
+ytec::bootrepair::CloneSourceWinReState source_winre_for(const Fixture& f) {
+  auto source=f.expected;source.disk_number=0;source.model=L"Synthetic source";
+  source.serial_suffix="12345678";source.device_instance_id=L"MOCK\\SOURCE";source.is_system_disk=true;
+  ytec::bootrepair::CloneSourceWinReSnapshotContent content;
+  content.snapshot_set_id=L"{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}";
+  content.files[0].length=128;content.files[0].sha256.fill(std::byte{0x11});
+  content.files[1].length=256;content.files[1].sha256.fill(std::byte{0x22});
+  content.files[2].length=512;content.files[2].sha256.fill(std::byte{0x33});
+  return {source,ytec::bootrepair::WinReEnablement::enabled,f.target.partitions[1].offset_bytes,
+      f.target.partitions[1].offset_bytes,ytec::bootrepair::WinReRegisteredPathKind::recovery_windows_re,content};
+}
+struct MetadataFinalizer final:ytec::bootrepair::ICloneWinReMetadataFinalizer {
+  Fixture& fixture;unsigned calls{};unsigned mode{};
+  explicit MetadataFinalizer(Fixture& f):fixture(f) {}
+  ytec::clonecore::Result<ytec::bootrepair::WinReMetadataReport> execute(
+      const ytec::bootrepair::CloneSourceWinReState& source,
+      const ytec::clonecore::StableDiskIdentity& target,const ytec::diskmodel::DiskInfo& reviewed,
+      std::uint64_t system_offset) override {
+    ++calls;
+    check(source.windows_partition_offset==fixture.target.partitions[1].offset_bytes &&
+        target.disk_number==fixture.expected.disk_number && reviewed.disk_number==fixture.target.disk_number &&
+        system_offset==fixture.target.partitions[0].offset_bytes && fixture.mounts.attached.empty(),
+        "metadata finalization must use reviewed selection after all temporary roots are released");
+    using ytec::bootrepair::WinReMetadataReport;using ytec::bootrepair::WinReMetadataOutcome;
+    using R=ytec::clonecore::Result<WinReMetadataReport>;
+    if(mode==5)return R::failure(test_error(L"WinRE prepare"));
+    if(mode==6)throw std::runtime_error("synthetic metadata backend exception");
+    WinReMetadataReport report{.outcome=WinReMetadataOutcome::committed,.prepared_record_verified=true,
+        .replacement_pair_verified=true,.terminal_record_verified=true,.target_revalidations=4};
+    if(mode==1)report.outcome=WinReMetadataOutcome::rolled_back;
+    if(mode==2)report.prepared_record_verified=false;
+    if(mode==3)report.replacement_pair_verified=false;
+    if(mode==4)report.terminal_record_verified=false;
+    if(mode==7)report.primary_failure=test_error(L"Ambiguous terminal write, independently resolved committed");
+    if(mode==8)fixture.inventory.reports.front().disks.front().disk_identifier=L"{11111111-2222-3333-4444-555555555555}";
+    return R::success(std::move(report));
+  }
+};
+void test_gpt_recovery_refuses_before_live_bcdboot() {
+  Fixture f;BootRepair boot(f.selection());MetadataFinalizer metadata(f);
+  auto request=f.request();request.source_winre=source_winre_for(f);
+  const auto result=ytec::bootrepair::finalize_cloned_windows_boot(
+      request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+  check(!result && f.mounts.attach_order.empty() && boot.execute_calls==0 &&
+      metadata.calls==0,
+      "GPT recovery must not change live ESP before a prepared five-role stage exists");
+}
+void test_clone_metadata_commit_is_required_and_retained() {
+  Fixture f(true);BootRepair boot(f.selection());MetadataFinalizer metadata(f);
+  auto request=f.request();request.source_winre=source_winre_for(f);
+  const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+  check(result && metadata.calls==1 && result.value().winre_metadata &&
+      result.value().winre_metadata->outcome==ytec::bootrepair::WinReMetadataOutcome::committed &&
+      result.value().winre_metadata->terminal_record_verified,"source-aware finalizer must execute and retain durable recovery commit proof");
+}
+void test_clone_metadata_failure_cannot_report_completion() {
+  for(unsigned mode=1;mode<=6;++mode) {
+    Fixture f(true);BootRepair boot(f.selection());MetadataFinalizer metadata(f);metadata.mode=mode;
+    auto request=f.request();request.source_winre=source_winre_for(f);
+    const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+    check(!result && metadata.calls==1 && f.mounts.attached.empty(),"rollback, missing durability or backend failure cannot report clone completion");
+  }
+}
+void test_clone_metadata_service_is_required_before_mounting() {
+  Fixture f(true);BootRepair boot(f.selection());auto request=f.request();request.source_winre=source_winre_for(f);
+  const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot);
+  check(!result && f.mounts.attach_order.empty() && boot.execute_calls==0,"missing recovery backend must stop before mounting or BCDBoot");
+}
+void test_clone_source_content_is_required_before_mounting() {
+  Fixture f(true);BootRepair boot(f.selection());MetadataFinalizer metadata(f);
+  auto request=f.request();request.source_winre=source_winre_for(f);
+  request.source_winre->snapshot_content.reset();
+  const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,
+      f.efi_ownership,f.mounts,boot,&metadata);
+  check(!result && f.mounts.attach_order.empty() && boot.execute_calls==0 && metadata.calls==0,
+      "Point-in-time source observation alone must not reach clone boot/metadata finalization");
+}
+void test_clone_metadata_source_policy_is_required_before_mounting() {
+  for(unsigned mode=0;mode<5;++mode) {
+    Fixture f(true);BootRepair boot(f.selection());MetadataFinalizer metadata(f);
+    auto request=f.request();request.source_winre=source_winre_for(f);
+    if(mode==0)request.source_winre->enablement=ytec::bootrepair::WinReEnablement::unknown;
+    if(mode==1)request.source_winre->enablement=ytec::bootrepair::WinReEnablement::disabled;
+    if(mode==2)request.source_winre->registered_partition_offset.reset();
+    if(mode==3)request.source_winre->windows_partition_offset+=512;
+    if(mode==4)request.source_winre->source.is_system_disk=false;
+    const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+    check(!result && f.mounts.attach_order.empty() && boot.execute_calls==0 && metadata.calls==0,
+        "unverified/unsupported recovery source policy cannot reach BCDBoot or metadata publication");
+  }
+}
+void test_verified_commit_warning_is_retained_and_disk_id_drift_is_rejected() {
+  for(unsigned mode: {7U,8U}) {
+    Fixture f(true);BootRepair boot(f.selection());MetadataFinalizer metadata(f);metadata.mode=mode;
+    auto request=f.request();request.source_winre=source_winre_for(f);
+    const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+    if(mode==7)check(result && result.value().winre_metadata && result.value().winre_metadata->primary_failure,
+        "independently verified commit must retain a resolved terminal-write warning, without reversing commit");
+    else check(!result,"disk signature/GUID drift after metadata commit cannot report finalization success");
+  }
+}
+void test_clone_recovery_volume_arrival_is_guarded_before_repair() {
+  for(unsigned mode=0;mode<3;++mode) {
+    Fixture f(true);
+    f.target.partitions.push_back({3,114ULL*1024*1024,8ULL*1024*1024,ytec::diskmodel::PartitionStyle::mbr,
+        L"0x07",L"0x00000003",L"Recovery",false});
+    f.inventory.reports.front().disks.front()=f.target;
+    auto recovery=volume_for(f.target,f.target.partitions[2],L"\\\\?\\Volume{00000000-0000-0000-0000-000000000003}\\",L"NTFS");
+    auto all=f.volumes.observations;all.push_back(recovery);
+    if(mode==0)f.volumes.observation_batches={f.volumes.observations,all};
+    if(mode==1){all.push_back(recovery);f.volumes.observations=all;}
+    if(mode==2){all.back().location.file_system=L"FAT32";f.volumes.observations=all;}
+    auto request=f.request();request.source_winre=source_winre_for(f);
+    request.source_winre->registered_partition_offset=f.target.partitions[2].offset_bytes;
+    BootRepair boot(f.selection());MetadataFinalizer metadata(f);
+    const auto result=ytec::bootrepair::finalize_cloned_windows_boot(request,f.inventory,f.volumes,f.efi_ownership,f.mounts,boot,&metadata);
+    if(mode==0)check(result && f.volumes.wait_calls==1 && metadata.calls==1,
+        "late recovery Volume GUID must be awaited with target reidentification before boot repair");
+    else check(!result && f.mounts.attach_order.empty() && boot.execute_calls==0 && metadata.calls==0,
+        "ambiguous or unsupported recovery volume must stop before mounts or boot repair");
+  }
+}
+
 void test_success_reidentifies_and_releases() {
   Fixture fixture;
   BootRepair boot(fixture.selection());
@@ -415,6 +567,13 @@ void test_success_reidentifies_and_releases() {
       fixture.request(), fixture.inventory, fixture.volumes,
       fixture.efi_ownership, fixture.mounts, boot);
   check(result.has_value(), "GPT finalization should succeed");
+  check(fixture.mounts.flushed.size() == 2U &&
+            fixture.mounts.flushed[0].first == fixture.volumes.observations[0].volume_name &&
+            fixture.mounts.flushed[1].first == fixture.volumes.observations[1].volume_name &&
+            fixture.mounts.flushed[0].second.disk_number == fixture.target.disk_number &&
+            fixture.mounts.flushed[0].second.starting_offset == fixture.target.partitions[0].offset_bytes &&
+            fixture.mounts.flushed[1].second.starting_offset == fixture.target.partitions[1].offset_bytes,
+        "Success must durably flush only the exact target system and Windows filesystems");
   check(result.value().temporary_mounts_released &&
             result.value().final_target_reidentified &&
             result.value().partition_layout_unchanged,
@@ -681,7 +840,7 @@ void test_delayed_volume_arrival_reidentifies_before_success() {
       fixture.efi_ownership, fixture.mounts, boot);
   check(result.has_value(), "A delayed newly-online volume should settle");
   check(fixture.volumes.observe_calls == 2U &&
-            fixture.volumes.wait_calls == 1U && fixture.inventory.calls == 3U,
+            fixture.volumes.wait_calls == 1U && fixture.inventory.calls == 5U,
         "Every retry must wait and reidentify before observing again");
 }
 
@@ -722,6 +881,47 @@ void test_layout_change_during_volume_wait_is_rejected() {
         "A layout change while settling must fail before mounting");
 }
 
+void test_filesystem_flush_failure_cannot_report_success() {
+  for (std::size_t failed_call : {1U, 2U}) {
+    Fixture fixture;
+    fixture.mounts.fail_flush_call = failed_call;
+    BootRepair boot(fixture.selection());
+    const auto result = ytec::bootrepair::finalize_cloned_windows_boot(
+        fixture.request(), fixture.inventory, fixture.volumes,
+        fixture.efi_ownership, fixture.mounts, boot);
+    check(!result && result.error().operation == L"対象filesystem flush" &&
+              fixture.mounts.flushed.size() == failed_call &&
+              fixture.mounts.attached.empty(),
+          "Either filesystem flush failure must fail after mount cleanup");
+  }
+}
+
+void test_target_drift_stops_each_filesystem_flush() {
+  for (std::size_t drift_call : {3U, 4U}) {
+    Fixture fixture;
+    auto changed = fixture.target;
+    changed.partitions[1].size_bytes -= 512U;
+    fixture.inventory.reports.assign(drift_call - 1U, {.disks = {fixture.target}});
+    fixture.inventory.reports.push_back({.disks = {changed}});
+    BootRepair boot(fixture.selection());
+    const auto result = ytec::bootrepair::finalize_cloned_windows_boot(
+        fixture.request(), fixture.inventory, fixture.volumes,
+        fixture.efi_ownership, fixture.mounts, boot);
+    check(!result && fixture.mounts.flushed.size() == drift_call - 3U &&
+              fixture.mounts.attached.empty(),
+          "Reidentify unchanged target layout before each filesystem flush");
+  }
+}
+
+void test_native_flush_rejects_non_volume_roots_without_opening_them() {
+  auto api = ytec::bootrepair::make_windows_system_volume_mount_api();
+  for (const auto* root : {L"C:\\", L"\\\\.\\PhysicalDrive0", L"\\\\server\\share\\"}) {
+    const auto result = api->flush_verified_volume(root, {.extent_length = 512U});
+    check(!result && result.error().code == ytec::clonecore::ErrorCode::invalid_argument,
+          "Native flush rejects file, raw disk and network paths before opening");
+  }
+}
+
 void test_volume_wait_failure_propagates_without_reenumeration() {
   Fixture fixture;
   fixture.volumes.observations.clear();
@@ -741,8 +941,22 @@ void test_volume_wait_failure_propagates_without_reenumeration() {
 
 int main() {
   const std::vector<std::pair<const char*, void (*)()>> tests{
+      {"gpt_recovery_refuses_before_live_bcdboot",test_gpt_recovery_refuses_before_live_bcdboot},
+      {"clone_source_content_is_required_before_mounting",test_clone_source_content_is_required_before_mounting},
+      {"clone_metadata_commit_is_required_and_retained",test_clone_metadata_commit_is_required_and_retained},
+      {"clone_metadata_failure_cannot_report_completion",test_clone_metadata_failure_cannot_report_completion},
+      {"clone_metadata_service_is_required_before_mounting",test_clone_metadata_service_is_required_before_mounting},
+      {"clone_metadata_source_policy_is_required_before_mounting",test_clone_metadata_source_policy_is_required_before_mounting},
+      {"verified_commit_warning_is_retained_and_disk_id_drift_is_rejected",test_verified_commit_warning_is_retained_and_disk_id_drift_is_rejected},
+      {"clone_recovery_volume_arrival_is_guarded_before_repair",test_clone_recovery_volume_arrival_is_guarded_before_repair},
       {"success_reidentifies_and_releases",
        test_success_reidentifies_and_releases},
+      {"filesystem_flush_failure_cannot_report_success",
+       test_filesystem_flush_failure_cannot_report_success},
+      {"target_drift_stops_each_filesystem_flush",
+       test_target_drift_stops_each_filesystem_flush},
+      {"native_flush_rejects_non_volume_roots_without_opening_them",
+       test_native_flush_rejects_non_volume_roots_without_opening_them},
       {"ambiguous_efi_is_rejected_before_mounting",
        test_ambiguous_efi_is_rejected_before_mounting},
       {"untrusted_efi_is_rejected_before_mounting",

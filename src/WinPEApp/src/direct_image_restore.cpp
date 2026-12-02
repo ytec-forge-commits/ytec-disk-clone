@@ -99,6 +99,18 @@ clonecore::Result<DirectImageRestoreReport> execute_direct_image_restore(
     return clonecore::Result<DirectImageRestoreReport>::failure(
         restored.error());
   }
+  if (dependencies.publish_verified_final_layout) {
+    try {
+      const auto published = dependencies.publish_verified_final_layout(request);
+      if (!published) {
+        return clonecore::Result<DirectImageRestoreReport>::failure(published.error());
+      }
+    } catch (...) {
+      return failure<DirectImageRestoreReport>(
+          clonecore::ErrorCode::internal_error, ERROR_UNHANDLED_EXCEPTION,
+          L"復元先構成情報の公開", L"構成情報更新中の例外により復元完了を確認できません");
+    }
+  }
   return clonecore::Result<DirectImageRestoreReport>::success({
       .physical = restored.take_value(),
       .active_rescue_media_checked = true,
@@ -189,6 +201,10 @@ make_direct_image_restore_windows_dependencies(
               },
       },
       .persistent_exact_resume_capable = false,
+      .publish_verified_final_layout = [](const DirectImageRestoreRequest& request) {
+        return diskmodel::refresh_verified_physical_target_layout_with_windows_apis(
+            request.expected_target, request.confirmation);
+      },
   };
 }
 

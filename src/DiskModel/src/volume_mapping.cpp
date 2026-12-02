@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <span>
@@ -101,7 +102,8 @@ Result<VOLUME_DISK_EXTENTS> query_single_extent(const HANDLE volume) {
     const DWORD device_number_error =
         device_number_available ? ERROR_SUCCESS : GetLastError();
     if (!device_number_available || device_bytes < sizeof(device_number) ||
-        device_number.DeviceType != FILE_DEVICE_DISK) {
+        device_number.DeviceType != FILE_DEVICE_DISK ||
+        device_number.DeviceNumber == MAXDWORD) {
       const DWORD native_code = !device_number_available
           ? device_number_error
           : ERROR_INVALID_DATA;
@@ -161,47 +163,30 @@ Result<VOLUME_DISK_EXTENTS> query_single_extent(const HANDLE volume) {
     single.Extents[0].DiskNumber = device_number.DeviceNumber;
     single.Extents[0].StartingOffset = partition.StartingOffset;
     single.Extents[0].ExtentLength = partition.PartitionLength;
+    const auto decoded = decode_single_physical_volume_extent(
+        std::as_bytes(std::span(&single, 1U)));
+    if (!decoded) {
+      return Result<VOLUME_DISK_EXTENTS>::failure(decoded.error());
+    }
     return Result<VOLUME_DISK_EXTENTS>::success(single);
   }
-  constexpr std::size_t header_size =
-      offsetof(VOLUME_DISK_EXTENTS, Extents);
-  if (bytes_returned < header_size) {
+  if (bytes_returned > buffer.size()) {
     return Result<VOLUME_DISK_EXTENTS>::failure(mapping_error(
-        ErrorCode::invalid_data,
-        ERROR_INVALID_DATA,
-        L"ボリュームの物理ディスク対応検証",
-        L"ディスク範囲応答が短すぎます"));
+        ErrorCode::invalid_data, ERROR_INVALID_DATA,
+        L"ボリュームの物理ディスク対応検証", L"応答長が有界bufferを超えています"));
   }
-  const auto* extents =
-      reinterpret_cast<const VOLUME_DISK_EXTENTS*>(buffer.data());
-  if (extents->NumberOfDiskExtents == 0 ||
-      extents->NumberOfDiskExtents > kMaximumExtentCount) {
-    return Result<VOLUME_DISK_EXTENTS>::failure(mapping_error(
-        ErrorCode::invalid_data,
-        ERROR_INVALID_DATA,
-        L"ボリュームの物理ディスク対応検証",
-        L"ディスク範囲件数が不正です"));
-  }
-  const std::size_t required = header_size +
-      static_cast<std::size_t>(extents->NumberOfDiskExtents) *
-          sizeof(DISK_EXTENT);
-  if (required > bytes_returned) {
-    return Result<VOLUME_DISK_EXTENTS>::failure(mapping_error(
-        ErrorCode::invalid_data,
-        ERROR_INVALID_DATA,
-        L"ボリュームの物理ディスク対応検証",
-        L"ディスク範囲応答に全要素がありません"));
-  }
-  if (extents->NumberOfDiskExtents != 1) {
-    return Result<VOLUME_DISK_EXTENTS>::failure(mapping_error(
-        ErrorCode::unsupported_layout,
-        ERROR_NOT_SUPPORTED,
-        L"ボリュームの物理ディスク対応検証",
-        L"複数ディスクへまたがるボリュームは対応しません"));
+  const auto decoded = decode_single_physical_volume_extent(
+      std::span<const std::byte>(buffer.data(), bytes_returned));
+  if (!decoded) {
+    return Result<VOLUME_DISK_EXTENTS>::failure(decoded.error());
   }
   VOLUME_DISK_EXTENTS single{};
   single.NumberOfDiskExtents = 1;
-  single.Extents[0] = extents->Extents[0];
+  single.Extents[0].DiskNumber = decoded.value().disk_number;
+  single.Extents[0].StartingOffset.QuadPart =
+      static_cast<LONGLONG>(decoded.value().offset_bytes);
+  single.Extents[0].ExtentLength.QuadPart =
+      static_cast<LONGLONG>(decoded.value().length_bytes);
   return Result<VOLUME_DISK_EXTENTS>::success(single);
 }
 
@@ -319,6 +304,46 @@ Result<std::uint64_t> checked_partition_offset(
 }
 
 }  // namespace
+
+Result<PhysicalVolumeExtent> decode_single_physical_volume_extent(
+    const std::span<const std::byte> bytes) {
+  const auto rejected = [](const ErrorCode code, const DWORD native) {
+    return Result<PhysicalVolumeExtent>::failure(mapping_error(
+        code, native, L"ボリュームの物理ディスク対応検証",
+        L"1つの有効な物理ディスク番号と完全な正の範囲が必要です"));
+  };
+  constexpr std::size_t header = offsetof(VOLUME_DISK_EXTENTS, Extents);
+  if (bytes.size() < header || bytes.size() > kExtentBufferBytes) {
+    return rejected(ErrorCode::invalid_data, ERROR_INVALID_DATA);
+  }
+  DWORD count{};
+  std::memcpy(&count, bytes.data(), sizeof(count));
+  if (count == 0U || count > kMaximumExtentCount) {
+    return rejected(ErrorCode::invalid_data, ERROR_INVALID_DATA);
+  }
+  if (count != 1U) {
+    return rejected(ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED);
+  }
+  if (bytes.size() < header + sizeof(DISK_EXTENT)) {
+    return rejected(ErrorCode::invalid_data, ERROR_INVALID_DATA);
+  }
+  DISK_EXTENT extent{};
+  std::memcpy(&extent, bytes.data() + header, sizeof(extent));
+  if (extent.DiskNumber == MAXDWORD) {
+    return rejected(ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED);
+  }
+  if (extent.StartingOffset.QuadPart < 0 || extent.ExtentLength.QuadPart <= 0) {
+    return rejected(ErrorCode::invalid_data, ERROR_INVALID_DATA);
+  }
+  if (extent.StartingOffset.QuadPart >
+      std::numeric_limits<LONGLONG>::max() - extent.ExtentLength.QuadPart) {
+    return rejected(ErrorCode::invalid_data, ERROR_ARITHMETIC_OVERFLOW);
+  }
+  return Result<PhysicalVolumeExtent>::success({
+      .disk_number = extent.DiskNumber,
+      .offset_bytes = static_cast<std::uint64_t>(extent.StartingOffset.QuadPart),
+      .length_bytes = static_cast<std::uint64_t>(extent.ExtentLength.QuadPart)});
+}
 
 Result<std::uint32_t> query_single_disk_number_for_local_path(
     const std::wstring& candidate_path) {
@@ -533,7 +558,8 @@ query_windows_volume_bindings_by_offset(
 Result<std::vector<VolumeBitmapBinding>>
 query_windows_volume_bitmap_bindings(
     const DiskInfo& source_disk,
-    const clonecore::GptDisk& source_gpt) {
+    const clonecore::GptDisk& source_gpt,
+    const bool include_recovery_partitions) {
   if (source_gpt.logical_sector_size == 0 ||
       source_gpt.sector_count >
           std::numeric_limits<std::uint64_t>::max() /
@@ -551,7 +577,9 @@ query_windows_volume_bitmap_bindings(
 
   std::vector<ExpectedVolumePartition> expected;
   for (const auto& partition : source_gpt.partitions) {
-    if (partition.type_guid != clonecore::gpt_type_basic_data()) {
+    if (partition.type_guid != clonecore::gpt_type_basic_data() &&
+        !(include_recovery_partitions &&
+          partition.type_guid == clonecore::gpt_type_windows_recovery())) {
       continue;
     }
     const auto offset = checked_partition_offset(
@@ -572,7 +600,8 @@ query_windows_volume_bitmap_bindings(
 Result<std::vector<VolumeBitmapBinding>>
 query_windows_volume_bitmap_bindings(
     const DiskInfo& source_disk,
-    const clonecore::MbrDisk& source_mbr) {
+    const clonecore::MbrDisk& source_mbr,
+    const bool include_recovery_partitions) {
   if (source_mbr.logical_sector_size == 0 ||
       source_mbr.sector_count >
           std::numeric_limits<std::uint64_t>::max() /
@@ -590,7 +619,8 @@ query_windows_volume_bitmap_bindings(
 
   std::vector<ExpectedVolumePartition> expected;
   for (const auto& partition : source_mbr.partitions) {
-    const bool snapshot_or_locked_basic = partition.type == 0x07;
+    const bool snapshot_or_locked_basic = partition.type == 0x07 ||
+        (include_recovery_partitions && partition.type == 0x27 && !partition.active);
     const bool locked_non_system_fat32 =
         (partition.type == 0x0B || partition.type == 0x0C) &&
         !partition.active;

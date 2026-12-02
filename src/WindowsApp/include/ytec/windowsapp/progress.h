@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ytec/clonecore/operation_progress.h"
+#include "ytec/windowsapp/localization.h"
 
 #include <chrono>
 #include <cstdint>
@@ -55,14 +56,23 @@ struct OnlineImageProgressView final {
   bool pause_allowed{};
 };
 
+enum class TransferProgressOperation : std::uint8_t {
+  image_create,
+  image_restore,
+  drive_clone,
+};
+
 [[nodiscard]] ProgressView calculate_progress(const ProgressInput& input);
 
 [[nodiscard]] OnlineImageProgressView build_online_image_progress_view(
     const clonecore::DiskOperationProgress& progress,
-    std::chrono::milliseconds elapsed);
+    std::chrono::milliseconds elapsed,
+    TransferProgressOperation operation = TransferProgressOperation::image_create,
+    UiLanguage language = UiLanguage::japanese);
 
 [[nodiscard]] std::wstring format_bytes(std::uint64_t bytes);
 
-[[nodiscard]] std::wstring format_duration(std::chrono::seconds duration);
+[[nodiscard]] std::wstring format_duration(
+    std::chrono::seconds duration, UiLanguage language = UiLanguage::japanese);
 
 }  // namespace ytec::windowsapp

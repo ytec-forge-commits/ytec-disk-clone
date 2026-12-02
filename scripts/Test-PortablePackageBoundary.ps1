@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([string]$BuildRoot = '')
+$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -34,7 +35,7 @@ function Assert-Rejected {
     )
 
     try {
-        & $scriptPath -OutputRoot $OutputRoot
+        & $scriptPath -OutputRoot $OutputRoot -BuildRoot $BuildRoot
         throw "拒否されるべき出力先が許可されました: $OutputRoot"
     } catch {
         if ($_.Exception.Message -notlike "*$ExpectedMessage*") {
@@ -58,7 +59,7 @@ $preflightOutput = Join-Path $env:TEMP `
         [guid]::NewGuid().ToString('N'))
 $preflightZip = $preflightOutput + '.zip'
 $preflightZipSha256 = $preflightZip + '.sha256'
-$result = & $scriptPath -OutputRoot $preflightOutput
+$result = & $scriptPath -OutputRoot $preflightOutput -BuildRoot $BuildRoot
 if ($result -notlike 'TSUMUGI_PORTABLE_PREFLIGHT_PASS=*') {
     throw "事前検証の成功マーカーがありません: $result"
 }
@@ -84,6 +85,7 @@ if ($preflight.outputRoot -ne [IO.Path]::GetFullPath($preflightOutput) -or
 $requiredFiles = @(
     'windowsApp',
     'environment',
+    'rescueWimBridge',
     'winpeCli',
     'winpeGui',
     'builderScript',
@@ -121,6 +123,10 @@ $expectedExecutableMetadata = [ordered]@{
     environment = [ordered]@{
         originalFilename = 'ytec-winpe-environment.exe'
         fileDescription = 'Y-TEC Tsumugi Drive WinPE Environment'
+    }
+    rescueWimBridge = [ordered]@{
+        originalFilename = 'ytec-rescue-wim-bridge.dll'
+        fileDescription = 'Y-TEC Tsumugi Drive Rescue WIM Bridge'
     }
     winpeCli = [ordered]@{
         originalFilename = 'ytec-winpe-app.exe'
@@ -260,6 +266,7 @@ $artifactZipSha256 = $artifactZip + '.sha256'
 try {
     $packageResult = & $scriptPath `
         -OutputRoot $artifactRoot `
+        -BuildRoot $BuildRoot `
         -BuildPackage
     $packageMarker = @($packageResult |
         Where-Object {

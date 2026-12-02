@@ -55,8 +55,79 @@ foreach ($networkPattern in $networkApiPatterns) {
         }
     }
 }
+# Target-only filesystem durability after BCDBoot. This adapter has one volume
+# write-capable open solely for FlushFileBuffers; file/raw mutation stays denied.
+$auditedBootVolumeFlushPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'BootRepair\src\system_volume_mount.cpp'))
+$bootVolumeFlushText = Get-Content -LiteralPath $auditedBootVolumeFlushPath -Raw
+if ([regex]::Matches($bootVolumeFlushText, '\bGENERIC_WRITE\b').Count -ne 1 -or
+    [regex]::Matches($bootVolumeFlushText, '\bFlushFileBuffers\s*\(').Count -ne 1 -or
+    $bootVolumeFlushText -notmatch 'query_volume_location\(handle\.get\(\), volume_name\)' -or
+    $bootVolumeFlushText -notmatch 'same_location\(observed\.value\(\), expected_location\)') {
+    $failures += 'Boot filesystem flush must retain one volume write-capable open, one flush, and independent opened-handle extent binding without trusted fallback'
+}
+
 $auditedPhysicalWriterPath = [IO.Path]::GetFullPath(
     (Join-Path $sourceRoot 'DiskModel\src\physical_disk.cpp'))
+# Source bytes are retained read-only; this writer creates only a new owned
+# boot.wim below newly created, held non-reparse directories. It flushes and
+# hashes the same output handle before handing it to servicing. No replacement,
+# delete, raw disk access or broad file-level exemption is approved here.
+$auditedOwnedWimStagingPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'MediaBuilder\src\owned_media_wim.cpp'))
+$ownedWimStagingText = Get-Content -LiteralPath $auditedOwnedWimStagingPath -Raw
+$auditedRescueBridgeWriterPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'MediaBuilder\src\rescue_wim_bridge.cpp'))
+$rescueBridgeWriterText = Get-Content -LiteralPath $auditedRescueBridgeWriterPath -Raw
+# Two bounded writers only: held/pinned input copy and fixed recipe text.
+# Every destination is CREATE_NEW with held parents, flush and readback.
+foreach ($pattern in @(
+    'input\.file=ordinary\(path,false,GENERIC_READ,FILE_SHARE_READ\)'
+    'pin\.sha256'
+    'create_owned_media_wim_from_installed_adk'
+    'auto parents=held_parents\(destination\)'
+    'auto parents=held_parents\(path\)'
+    'observed\.sha256!=source\.seal\.sha256'
+    'observed!=text'
+    'revalidate_mounted_wim'
+    'commit_owned_rescue_wim'
+    'quarantine_binding_until_process_exit'
+)) {
+    if ($rescueBridgeWriterText -notmatch $pattern) {
+        $failures += "Rescue bridge must retain audited writer boundary: $pattern"
+    }
+}
+foreach ($pattern in @('\bWriteFile\s*\(', '\bGENERIC_WRITE\b', '\bCREATE_NEW\b', '\bFlushFileBuffers\s*\(')) {
+    if ([regex]::Matches($rescueBridgeWriterText, $pattern).Count -ne 2) {
+        $failures += "Rescue bridge must retain exactly two bounded writer tokens: $pattern"
+    }
+}
+$ownedWimStagingRequiredPatterns = @(
+    'hold_source_wim\('
+    'open_path\(path,false,FILE_SHARE_READ\)'
+    'FILE_FLAG_OPEN_REPARSE_POINT'
+    'standard\.NumberOfLinks!=1U'
+    'GetFinalPathNameByHandleW'
+    'within_path\(source\.value\(\)->path\.parent_path\(\),new_root\)'
+    'CreateDirectoryW\(root\.c_str\(\),nullptr\)'
+    'CreateDirectoryW\(directory\.c_str\(\),nullptr\)'
+    'open_path\(directory,true,FILE_SHARE_READ\|FILE_SHARE_WRITE\)'
+    'GENERIC_READ\|GENERIC_WRITE,FILE_SHARE_READ,\s*nullptr,CREATE_NEW'
+    'FlushFileBuffers\(output\.get\(\)\)'
+    'hash_wim_handle\(output\.get\(\)\)'
+    'copied\.value\(\)\.sha256!=source_->seal\.sha256'
+    'capture_staged_wim\(source_->seal\)'
+)
+foreach ($pattern in $ownedWimStagingRequiredPatterns) {
+    if ($ownedWimStagingText -notmatch $pattern) {
+        $failures += "Owned WIM staging must retain audited boundary: $pattern"
+    }
+}
+if ([regex]::Matches($ownedWimStagingText, '\bWriteFile\s*\(').Count -ne 1 -or
+    [regex]::Matches($ownedWimStagingText, '\bGENERIC_WRITE\b').Count -ne 1 -or
+    [regex]::Matches($ownedWimStagingText, '\bCREATE_NEW\b').Count -ne 1) {
+    $failures += 'Owned WIM staging must retain exactly one WriteFile, one GENERIC_WRITE and one CREATE_NEW'
+}
 $auditedPhysicalWriterPatterns = @(
     '\bWriteFile\s*\('
     '\bGENERIC_WRITE\b'
@@ -91,6 +162,27 @@ $auditedBcdStoreTransactionPatterns = @(
     '\bSetFileInformationByHandle\s*\('
     '\bDELETE\b'
 )
+# Owned WinRE context: target-bound file/volume flush and no-replace rename.
+# The record-store path creates only a fixed tx-derived journal with CREATE_NEW,
+# retains its exact handle and writes one canonical 384-byte prepare followed by
+# at most one terminal append. It never adopts, truncates or deletes a journal.
+# Independent handle readback follows file and verified target-volume flushes.
+# The NTFS BCD preparer additionally CREATE_NEW-copies the held reviewed input
+# in a fresh protected transaction directory. Only signed current-System32
+# BCDEdit may update that owned copy, with explicit /store on every fixed child.
+# Physical bindings and same-object continuity are checked around every child;
+# the sealed complete generated profile is read back before same-handle transfer
+# to the fixed .new name. Handoff moves both exact BCD handles into publication
+# and retains physical/ancestor holds; it never closes/reopens them for adoption.
+# Neither preparation nor handoff writes live BCD content or creates a journal.
+# DELETE access remains limited to the reviewed metadata file rename.
+$auditedWinReMetadataSessionPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'BootRepair\src\winre_metadata_windows.cpp'))
+$auditedWinReMetadataSessionPatterns = @(
+    '\bGENERIC_WRITE\b'
+    '\bDELETE\b'
+    '\bWriteFile\s*\('
+)
 $auditedBcdStoreTransactionText = Get-Content `
     -LiteralPath $auditedBcdStoreTransactionPath `
     -Raw
@@ -107,7 +199,8 @@ $auditedBcdStoreTransactionRequiredPatterns = [ordered]@{
     'BcdBootStorePolicy::rebuild_fresh' = 'fresh first registration policy'
     'BcdBootStorePolicy::preserve_existing' = 'later registration append policy'
     '\brename_bcd_handle_no_replace\s*\(' = 'source-handle and destination-parent-handle rename'
-    '\bFileRenameInfo\b' = 'handle-bound BCD rename'
+    '\bkFileRenameInformation\b' = 'native handle-bound BCD rename'
+    'GetProcAddress\(ntdll, "NtSetInformationFile"\)' = 'native rename entrypoint without path-only fallback'
     'ReplaceIfExists\s*=\s*FALSE' = 'no-replace BCD rename'
     '\bsource_after_failure\b' = 'failed-rename source identity readback'
     '\bdestination_after_failure\b' = 'failed-rename destination absence readback'
@@ -857,6 +950,21 @@ $auditedFirstRunGuidanceWriterPatterns = @(
 foreach ($pattern in $forbiddenSourcePatterns.Keys) {
     $matches = $sourceFiles | Select-String -Pattern $pattern -CaseSensitive
     foreach ($match in $matches) {
+        if ($pattern -eq '\bGENERIC_WRITE\b' -and
+            [IO.Path]::GetFullPath($match.Path).Equals(
+                $auditedBootVolumeFlushPath, [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if ($pattern -in @('\bWriteFile\s*\(', '\bGENERIC_WRITE\b') -and
+            [IO.Path]::GetFullPath($match.Path).Equals(
+                $auditedOwnedWimStagingPath, [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if ($pattern -in @('\bWriteFile\s*\(', '\bGENERIC_WRITE\b') -and
+            [IO.Path]::GetFullPath($match.Path).Equals(
+                $auditedRescueBridgeWriterPath, [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
         $isAuditedPhysicalWriter = [IO.Path]::GetFullPath($match.Path).Equals(
             $auditedPhysicalWriterPath,
             [StringComparison]::OrdinalIgnoreCase)
@@ -889,6 +997,14 @@ foreach ($pattern in $forbiddenSourcePatterns.Keys) {
                 [StringComparison]::OrdinalIgnoreCase)
         if ($isAuditedBcdStoreTransaction -and
             $auditedBcdStoreTransactionPatterns -contains $pattern) {
+            continue
+        }
+        $isAuditedWinReMetadataSession =
+            [IO.Path]::GetFullPath($match.Path).Equals(
+                $auditedWinReMetadataSessionPath,
+                [StringComparison]::OrdinalIgnoreCase)
+        if ($isAuditedWinReMetadataSession -and
+            $auditedWinReMetadataSessionPatterns -contains $pattern) {
             continue
         }
         $isAuditedEfiDeleteWindows =
@@ -3091,8 +3207,10 @@ foreach ($pattern in $productMbr2GptVerifierRequiredPatterns.Keys) {
 $tsumugiResumeEnginePath = [IO.Path]::GetFullPath(
     (Join-Path $sourceRoot 'ImageFormat\src\tsumugi_physical_restore_resume.cpp'))
 $winPeResumeControllerPath = [IO.Path]::GetFullPath(
-    (Join-Path $sourceRoot 'WinPEApp\src\direct_image_restore_resume.cpp'))
+    (Join-Path $sourceRoot 'RestoreResume\src\controller.cpp'))
 $winPeResumeBackendPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'RestoreResume\src\backend.cpp'))
+$winPeResumeNativeBackendPath = [IO.Path]::GetFullPath(
     (Join-Path $sourceRoot 'WinPEApp\src\direct_image_restore_resume_backend.cpp'))
 $winPeResumeStoragePath = [IO.Path]::GetFullPath(
     (Join-Path $sourceRoot 'WinPEApp\src\direct_image_restore_resume_storage.cpp'))
@@ -3121,12 +3239,17 @@ $winPeResumeControllerText = Get-Content `
 $winPeResumeBackendText = Get-Content `
     -LiteralPath $winPeResumeBackendPath `
     -Raw
+$winPeResumeNativeBackendText = Get-Content `
+    -LiteralPath $winPeResumeNativeBackendPath `
+    -Raw
 $winPeResumeStorageText = Get-Content `
     -LiteralPath $winPeResumeStoragePath `
     -Raw
+$winPeResumeStorageText += "`n" + (Get-Content -LiteralPath (Join-Path $sourceRoot 'RestoreResume\src\storage.cpp') -Raw)
 $winPeResumeStorageHeaderText = Get-Content `
     -LiteralPath $winPeResumeStorageHeaderPath `
     -Raw
+$winPeResumeStorageHeaderText += "`n" + (Get-Content -LiteralPath (Join-Path $sourceRoot 'RestoreResume\include\ytec\restoreresume\storage.h') -Raw)
 $winPeResumeGuiText = Get-Content `
     -LiteralPath $winPeResumeGuiPath `
     -Raw
@@ -3213,6 +3336,33 @@ foreach ($pattern in $winPeResumeStorageRequiredPatterns.Keys) {
     }
 }
 
+$windowsResumeStorageNativeText = Get-Content -Raw -LiteralPath (
+    Join-Path $sourceRoot 'WindowsApp\src\windows_online_restore_resume_storage.cpp')
+$windowsResumeStoragePolicyText = Get-Content -Raw -LiteralPath (
+    Join-Path $sourceRoot 'WindowsApp\src\online_restore_resume_storage.cpp')
+$windowsResumeStorageRequiredPatterns = [ordered]@{
+    '\bMiniNT\b' = 'actual normal-Windows host gate'
+    '\bCheckTokenMembership\s*\(' = 'actual effective administrator proof'
+    'SELECT DeviceID, DriveType, BootVolume, SystemVolume, PageFilePresent FROM Win32_Volume' = 'complete local protected-volume classification'
+    'status\s*==\s*static_cast<HRESULT>\(WBEM_S_FALSE\)\s*&&\s*returned\s*==\s*0U\s*&&\s*!row' = 'bounded enumeration distinguishes genuine end from timeout'
+    'status\s*!=\s*static_cast<HRESULT>\(WBEM_S_NO_ERROR\)\s*\|\|\s*returned\s*!=\s*1U\s*\|\|\s*!row' = 'timeout and incomplete WMI enumeration rejected'
+    'role\.boot_volume\s*=\s*boot\.take_value' = 'typed boot-volume observation'
+    'role\.system_volume\s*=\s*system\.take_value' = 'typed system-volume observation'
+    'role\.pagefile_present\s*=\s*pagefile\.take_value' = 'typed active pagefile-volume observation'
+    '\bIOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS\b' = 'held protected volume extents'
+    '\bIOCTL_STORAGE_GET_DEVICE_NUMBER\b' = 'independent held-volume device number'
+    'before\.value\(\)\.ExtentLength\.QuadPart\s*!=\s*after\.value\(\)\.ExtentLength\.QuadPart' = 'held volume range recheck after physical identity proof'
+    '!host\.all_protected_identities_from_open_handles' = 'opened protected identities required'
+    '!boot_found\s*\|\|\s*!system_found' = 'running OS and boot volume must both be classified'
+    'current\.value\(\)\.protected_storage\s*!=\s*bound\.protected_storage' = 'protected storage set drift rejection'
+    '\bstd::binary_search\s*\(protected_storage' = 'all protected physical domains excluded as target'
+}
+foreach ($pattern in $windowsResumeStorageRequiredPatterns.Keys) {
+    if (($windowsResumeStorageNativeText + "`n" + $windowsResumeStoragePolicyText) -notmatch $pattern) {
+        $failures += "Windows persistent restore storage must retain $($windowsResumeStorageRequiredPatterns[$pattern])"
+    }
+}
+
 $winPeResumeGuiRequiredPatterns = [ordered]@{
     '\binspect_restore_resume_on_startup\s*\(' = 'startup fixed-slot inspection'
     '\bformat_direct_image_restore_resume_startup_review_v1\s*\(' = 'bounded public summary rendering'
@@ -3293,7 +3443,6 @@ $winPeResumeBackendRequiredPatterns = [ordered]@{
     '\bmake_tsumugi_physical_resume_payload_segments_v1\s*\(' = 'authenticated payload mapping construction'
     '\bexecute_tsumugi_physical_whole_disk_resume_engine_v1\s*\(' = 'low-level persistent transfer engine'
     '\bERROR_UNHANDLED_EXCEPTION\b' = 'exception-to-failure checkpoint retention path'
-    '\bmake_direct_image_restore_windows_resume_backend_v1\s*\(' = 'production Windows dependency factory'
     'const bool exact[\s\S]*?TsumugiManifestMode::exact[\s\S]*?TsumugiPayloadKind::exact_disk' = 'exact whole-disk product gate'
     'const bool rescue[\s\S]*?TsumugiManifestMode::rescue[\s\S]*?TsumugiPayloadKind::rescue_disk' = 'rescue whole-disk product gate'
     '\(exact\s*&&[\s\S]*?image\.partial_loss[\s\S]*?image\.unreadable_ranges\.empty\(\)\)' = 'exact result cannot carry rescue loss evidence'
@@ -3303,6 +3452,17 @@ $winPeResumeBackendRequiredPatterns = [ordered]@{
 foreach ($pattern in $winPeResumeBackendRequiredPatterns.Keys) {
     if ($winPeResumeBackendText -notmatch $pattern) {
         $failures += "WinPE persistent resume backend must retain $($winPeResumeBackendRequiredPatterns[$pattern])"
+    }
+}
+
+$winPeResumeNativeBackendRequiredPatterns = [ordered]@{
+    '\bmake_direct_image_restore_windows_resume_backend_v1\s*\(' = 'production Windows dependency factory'
+    '\bmake_direct_image_restore_windows_dependencies\s*\(' = 'native physical dependency composition'
+    '\bmake_direct_image_restore_resume_backend_v1\s*\(' = 'shared persistent backend delegation'
+}
+foreach ($pattern in $winPeResumeNativeBackendRequiredPatterns.Keys) {
+    if ($winPeResumeNativeBackendText -notmatch $pattern) {
+        $failures += "WinPE persistent resume native adapter must retain $($winPeResumeNativeBackendRequiredPatterns[$pattern])"
     }
 }
 
@@ -3317,6 +3477,7 @@ foreach ($pathAndText in @(
         @($tsumugiResumeEnginePath, $tsumugiResumeEngineText),
         @($winPeResumeControllerPath, $winPeResumeControllerText),
         @($winPeResumeBackendPath, $winPeResumeBackendText),
+        @($winPeResumeNativeBackendPath, $winPeResumeNativeBackendText),
         @($tsumugiResumeTestPath, $tsumugiResumeTestText),
         @($winPeResumeTestPath, $winPeResumeTestText))) {
     foreach ($pattern in $persistentResumeForbiddenPatterns.Keys) {
@@ -3741,7 +3902,36 @@ foreach ($pattern in $firstRunGuidanceTestForbiddenPatterns.Keys) {
     }
 }
 
+$auditedDriverProcessPath = [IO.Path]::GetFullPath(
+    (Join-Path $sourceRoot 'MediaBuilder\src\windows_driver_execution.cpp'))
+$driverProcessText = Get-Content -LiteralPath $auditedDriverProcessPath -Raw
+# The sole added launcher is the native-owned offline driver adapter. Other
+# paths retain the existing prohibition; these guards supplement runtime tests.
+$driverProcessRequiredPatterns = [ordered]@{
+    '\binspect_adk_candidate\s*\(' = 'fresh native ADK inspection'
+    '\breserve_servicing\s*\(' = 'concrete WIM servicing reservation'
+    '\bhold_driver_injection_sources\s*\(' = 'retained selected input exclusions'
+    '\bmake_windows_wim_mount_inspector\s*\(' = 'native typed mount inspection'
+    '\bcreate_owned_driver_process_workspace\s*\(' = 'exclusive native log and scratch ownership'
+    'spec\.environment\.data\s*\(' = 'explicit child environment'
+    '\bCREATE_UNICODE_ENVIRONMENT\b' = 'Unicode child environment'
+    '\bWAIT_OBJECT_0\b' = 'original process terminal observation'
+    '\bGetExitCodeProcess\s*\(' = 'terminal exit-code observation'
+    'inspector_->close\s*\(' = 'confirmed native SDK shutdown'
+    '\bquarantine_binding_until_process_exit\s*\(' = 'unknown-state WIM retention'
+}
+foreach ($pattern in $driverProcessRequiredPatterns.Keys) {
+    if ($driverProcessText -notmatch $pattern) {
+        $failures += "Owned driver adapter must retain $($driverProcessRequiredPatterns[$pattern])"
+    }
+}
+if ([regex]::Matches($driverProcessText, '\bCreateProcessW\s*\(').Count -ne 1 -or
+    $driverProcessText -match '\b(?:ShellExecute[A-Za-z0-9_]*|TerminateProcess|CreateProcessAsUser[A-Za-z0-9_]*)\s*\(' -or
+    $driverProcessText -match 'L"/(?:Online|ForceUnsigned|Recurse)') {
+    $failures += 'Owned driver adapter must contain one fixed offline launcher without shell, forced termination or bulk/unsigned options'
+}
 $allowedCreateProcessPaths = @(
+    $auditedDriverProcessPath
     [IO.Path]::GetFullPath(
         (Join-Path $sourceRoot 'BootRepair\src\bcdboot.cpp'))
     $auditedAdkAcquisitionPlatformPath
@@ -4043,7 +4233,8 @@ $windowsResumeProductRequiredPatterns = [ordered]@{
     'catch\s*\(const std::length_error&\)' = 'length failure converted to Result'
     '\brequire_path_absent\s*\(' = 'read-only absent child proof'
     'active\.checkpoint\.new' = 'fixed stage-object absence proof'
-    '\.resume_action_available\s*=\s*false' = 'no fake Windows resume action'
+    '\bmake_windows_restore_resume_review_v1\s*\(' = 'validated native Windows restore eligibility'
+    '\.resume_action_available\s*=\s*restore_review\.value\(\)\.has_value\(\)' = 'resume action only for the validated durable review'
 }
 foreach ($pattern in $windowsResumeProductRequiredPatterns.Keys) {
     if ($windowsResumeProductSource -notmatch $pattern) {
@@ -4083,9 +4274,11 @@ foreach ($pattern in $windowsResumeProductTestRequiredPatterns.Keys) {
 
 $windowsResumeStartupRequiredPatterns = [ordered]@{
     '\bshow_startup_resume_slot_review\s*\(' = 'startup active-slot review entry point'
-    'view\.resume_action_available\s*\|\|' = 'resume-action contract rejection'
+    'view\.resume_action_available\s*&&\s*!view\.restore_review' = 'unbound resume-action contract rejection'
+    '\bmake_windows_restore_resume_execution_v1\s*\(' = 'fresh complete slot and target rebinding before native resume'
+    '\bexecute_online_image_restore_resume_with_windows_apis_v1\s*\(' = 'native persistent restore controller'
     '所有対象の破棄確認へ' = 'first explicit discard review'
-    '\.token\s*=\s*L"破棄"' = 'second typed discard confirmation'
+    '\.token\s*=\s*english\s*\?\s*L"DISCARD"\s*:\s*L"破棄"' = 'second typed localized discard confirmation'
     '\bdiscard_current_windows_resume_slot\s*\(' = 'fresh exact-binding discard wrapper'
     'user_confirmed=2stage' = 'two-stage confirmation evidence log'
 }

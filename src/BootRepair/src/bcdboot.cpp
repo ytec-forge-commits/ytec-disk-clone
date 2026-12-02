@@ -1,4 +1,5 @@
 #include "ytec/bootrepair/bcdboot.h"
+#include "windows_metadata_primitives.h"
 
 #include "ytec/clonecore/unique_handle.h"
 
@@ -7,6 +8,7 @@
 #include <Wincrypt.h>
 #include <Wintrust.h>
 #include <Mscat.h>
+#include <winternl.h>
 
 #include <algorithm>
 #include <array>
@@ -92,6 +94,29 @@ bool equals_case_insensitive(
       _wcsnicmp(left.data(), right.data(), left.size()) == 0;
 }
 
+std::wstring bcd_identity_drift_details(
+    const std::wstring& path,
+    const BcdStoreFileIdentity& expected,
+    const BcdStoreFileIdentity& observed) {
+  // Only fixed roles and equality flags enter copied diagnostics. Never emit
+  // a path, disk identifier, file identifier or untrusted file content.
+  const auto flag = [](const bool same) { return same ? L"1" : L"0"; };
+  std::wstring details = L"\r\nBCD identity: role=";
+  details += ends_with_case_insensitive(path, L".ytec-rebuild-backup")
+      ? L"backup" : L"store";
+  details += L" volume_same=";
+  details += flag(expected.volume_serial_number == observed.volume_serial_number);
+  details += L" file_id_same=";
+  details += flag(expected.file_id == observed.file_id);
+  details += L" length_same=";
+  details += flag(expected.length == observed.length);
+  details += L" last_write_same=";
+  details += flag(expected.last_write_time == observed.last_write_time);
+  details += L" change_same=";
+  details += flag(expected.change_time == observed.change_time);
+  return details;
+}
+
 Status validate_system_directory(const std::wstring& directory) {
   if (!is_drive_absolute_path(directory) || has_forbidden_path_text(directory) ||
       !ends_with_case_insensitive(
@@ -158,8 +183,10 @@ Status validate_bcdboot_paths(const BcdBootRequest& request) {
 
 Result<std::string> read_pipe_to_string(
     const HANDLE pipe,
-    const ProcessOutputCallback& callback = {}) {
+    const ProcessOutputCallback& callback = {},
+    const bool drain_after_limit = false) {
   std::string output;
+  bool overflow{};
   std::array<char, 4096> buffer{};
   for (;;) {
     DWORD bytes_read = 0;
@@ -180,7 +207,8 @@ Result<std::string> read_pipe_to_string(
     if (bytes_read == 0) {
       break;
     }
-    if (output.size() > kMaximumCapturedBytes - bytes_read) {
+    if (overflow || output.size() > kMaximumCapturedBytes - bytes_read) {
+      if(drain_after_limit){overflow=true;continue;}
       return Result<std::string>::failure(boot_error(
           ErrorCode::invalid_data,
           ERROR_BUFFER_OVERFLOW,
@@ -196,6 +224,9 @@ Result<std::string> read_pipe_to_string(
       }
     }
   }
+  if(overflow){return Result<std::string>::failure(boot_error(
+      ErrorCode::invalid_data,ERROR_BUFFER_OVERFLOW,L"外部ツール出力上限",
+      L"外部ツールの終了は確認しましたが、出力が安全な取得上限を超えました"));}
   return Result<std::string>::success(std::move(output));
 }
 
@@ -528,8 +559,8 @@ class WindowsAuthenticodeVerifier final : public IExecutableTrustVerifier {
 
 class WindowsProcessRunner final : public IProcessRunner {
  public:
-  explicit WindowsProcessRunner(const DWORD timeout_milliseconds)
-      : timeout_milliseconds_(timeout_milliseconds) {}
+  explicit WindowsProcessRunner(const DWORD timeout_milliseconds,const bool servicing=false)
+      : timeout_milliseconds_(timeout_milliseconds),servicing_(servicing) {}
 
   Result<ProcessResult> run(
       const std::wstring& executable_path,
@@ -557,6 +588,32 @@ class WindowsProcessRunner final : public IProcessRunner {
       const std::vector<std::wstring>& arguments,
       const std::wstring& working_directory,
       const ProcessOutputCallback& standard_output_callback) {
+    const auto separator = executable_path.find_last_of(L"\\/");
+    const std::wstring_view executable_name(executable_path.data() +
+        (separator == std::wstring::npos ? 0U : separator + 1U),
+        executable_path.size() -
+        (separator == std::wstring::npos ? 0U : separator + 1U));
+    if (equals_case_insensitive(executable_name, L"reagentc.exe")) {
+      // /enable and /disable do not support /target. Never let those legacy
+      // calls (or their preceding /setreimage) reach the running source OS.
+      // Native mutation remains closed until a target-bound offline protocol
+      // and its rollback have independent Windows/WinPE acceptance evidence.
+      const bool read_only_info =
+          (arguments.size() == 1U ||
+           (arguments.size() == 3U &&
+            equals_case_insensitive(arguments[1], L"/target") &&
+            is_drive_absolute_path(arguments[2]) &&
+            !has_forbidden_path_text(arguments[2]))) &&
+          equals_case_insensitive(arguments[0], L"/info");
+      if (!read_only_info) {
+        return Result<ProcessResult>::failure(boot_error(
+            ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+            L"WinREオフライン登録の対象制限 / Offline WinRE target boundary",
+            L"対象OSに限定できるWinRE登録手順が未検証のため実行しません。"
+            L" / WinRE registration is unavailable until its offline target "
+            L"and rollback are verified."));
+      }
+    }
     SECURITY_ATTRIBUTES security{};
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
@@ -610,6 +667,13 @@ class WindowsProcessRunner final : public IProcessRunner {
     startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     startup.hStdOutput = stdout_write.get();
     startup.hStdError = stderr_write.get();
+    // Allocate fallback errors before creating a child. Reader allocation
+    // failure must not escape a thread and terminate the servicing owner.
+    auto stdout_exception=Result<std::string>::failure(boot_error(
+        ErrorCode::io_failed,ERROR_NOT_ENOUGH_MEMORY,L"外部ツール出力取得",
+        L"出力の取得に失敗しました。元の処理終了を確認してから失敗を返します"));
+    auto stderr_exception=Result<std::string>::failure(stdout_exception.error());
+    static_assert(std::is_nothrow_move_assignable_v<Result<std::string>>);
     PROCESS_INFORMATION process_info{};
     if (!CreateProcessW(
             executable_path.c_str(),
@@ -629,6 +693,19 @@ class WindowsProcessRunner final : public IProcessRunner {
     }
     UniqueHandle process(process_info.hProcess);
     UniqueHandle thread(process_info.hThread);
+    struct TerminalGuard final {
+      HANDLE process;bool enabled;
+      ~TerminalGuard() noexcept {
+        if(!enabled){return;}
+        // Installed before reader allocation/thread construction. Unknown
+        // wait state is fail-stop; never unwind the caller's servicing holds.
+        for(;;){
+          const DWORD observed=WaitForSingleObject(process,1000U);
+          if(observed==WAIT_OBJECT_0){return;}
+          if(observed!=WAIT_TIMEOUT){Sleep(1000U);}
+        }
+      }
+    } terminal{process.get(),servicing_};
     stdout_write.reset();
     stderr_write.reset();
 
@@ -636,16 +713,35 @@ class WindowsProcessRunner final : public IProcessRunner {
         Result<std::string>::success(std::string{});
     Result<std::string> stderr_result =
         Result<std::string>::success(std::string{});
-    std::thread stdout_thread([&] {
-      stdout_result = read_pipe_to_string(
-          stdout_read.get(), standard_output_callback);
+    std::jthread stdout_thread([&] {
+      try{
+        stdout_result = read_pipe_to_string(stdout_read.get(),standard_output_callback,servicing_);
+      }catch(...){
+        if(servicing_){
+          std::array<char,4096U> discard{};DWORD read{};
+          while(ReadFile(stdout_read.get(),discard.data(),static_cast<DWORD>(discard.size()),&read,nullptr)&&read!=0U){}
+        }
+        stdout_result=std::move(stdout_exception);
+      }
     });
-    std::thread stderr_thread([&] {
-      stderr_result = read_pipe_to_string(stderr_read.get());
+    std::jthread stderr_thread([&] {
+      try{
+        stderr_result = read_pipe_to_string(stderr_read.get(),{},servicing_);
+      }catch(...){
+        if(servicing_){
+          std::array<char,4096U> discard{};DWORD read{};
+          while(ReadFile(stderr_read.get(),discard.data(),static_cast<DWORD>(discard.size()),&read,nullptr)&&read!=0U){}
+        }
+        stderr_result=std::move(stderr_exception);
+      }
     });
-    const DWORD wait_result =
-        WaitForSingleObject(process.get(), timeout_milliseconds_);
-    if (wait_result == WAIT_TIMEOUT) {
+    DWORD wait_result{};
+    for(;;){
+      wait_result=WaitForSingleObject(process.get(),timeout_milliseconds_);
+      if(!servicing_||wait_result==WAIT_OBJECT_0){break;}
+      if(wait_result!=WAIT_TIMEOUT){Sleep(1000U);}
+    }
+    if (!servicing_ && wait_result == WAIT_TIMEOUT) {
       TerminateProcess(process.get(), ERROR_TIMEOUT);
       WaitForSingleObject(process.get(), 30'000);
     }
@@ -679,9 +775,11 @@ class WindowsProcessRunner final : public IProcessRunner {
   }
 
   DWORD timeout_milliseconds_{};
+  bool servicing_{};
 };
 
-Result<BcdStoreFileIdentity> bcd_identity_from_handle(const HANDLE file) {
+Result<BcdStoreFileIdentity> bcd_identity_from_handle(const HANDLE file,
+                                                     bool allow_empty = false) {
   FILE_ATTRIBUTE_TAG_INFO attributes{};
   FILE_STANDARD_INFO standard{};
   FILE_ID_INFO id{};
@@ -708,7 +806,8 @@ Result<BcdStoreFileIdentity> bcd_identity_from_handle(const HANDLE file) {
   if ((attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
       (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
       standard.NumberOfLinks != 1U || standard.DeletePending != FALSE ||
-      standard.EndOfFile.QuadPart <= 0 ||
+       (standard.EndOfFile.QuadPart < 0 ||
+        (!allow_empty && standard.EndOfFile.QuadPart == 0)) ||
       basic.LastWriteTime.QuadPart < 0 || basic.ChangeTime.QuadPart < 0) {
     return Result<BcdStoreFileIdentity>::failure(boot_error(
         ErrorCode::invalid_data,
@@ -854,22 +953,48 @@ Status rename_bcd_handle_no_replace(
   }
   const DWORD name_bytes = static_cast<DWORD>(
       destination_name.size() * sizeof(wchar_t));
-  std::vector<std::byte> buffer(
-      offsetof(FILE_RENAME_INFO, FileName) + name_bytes);
+  std::vector<std::byte> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
   auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
   rename->ReplaceIfExists = FALSE;
   rename->RootDirectory = destination_parent;
   rename->FileNameLength = name_bytes;
   std::memcpy(rename->FileName, destination_name.data(), name_bytes);
-  if (SetFileInformationByHandle(
-          source,
-          FileRenameInfo,
-          rename,
-          static_cast<DWORD>(buffer.size())) == FALSE) {
+  // The Win32 facade rewrites file names and does not preserve this relative
+  // directory-handle contract consistently. Send the documented native
+  // FileRenameInformation request without translating the verified parent
+  // into a path. Both handles and the no-replace policy remain bound.
+  using SetInformationFunction = NTSTATUS(NTAPI*)(
+      HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+  using StatusToErrorFunction = ULONG(WINAPI*)(NTSTATUS);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto set_information = ntdll == nullptr ? nullptr :
+      reinterpret_cast<SetInformationFunction>(GetProcAddress(ntdll, "NtSetInformationFile"));
+  const auto status_to_error = ntdll == nullptr ? nullptr :
+      reinterpret_cast<StatusToErrorFunction>(GetProcAddress(ntdll, "RtlNtStatusToDosError"));
+  if (set_information == nullptr || status_to_error == nullptr) {
+    return Status::failure(boot_error(
+        ErrorCode::unsupported_platform, ERROR_PROC_NOT_FOUND,
+        L"BCDストアhandle-bound rename API", L"必要なWindows native APIを確認できません"));
+  }
+  IO_STATUS_BLOCK completion{};
+  // winternl.h exposes only a subset of FILE_INFORMATION_CLASS values.
+  constexpr auto kFileRenameInformation = static_cast<FILE_INFORMATION_CLASS>(10);
+  NTSTATUS status = set_information(source, &completion, rename,
+      static_cast<ULONG>(buffer.size()), kFileRenameInformation);
+  constexpr NTSTATUS kPending = static_cast<NTSTATUS>(0x00000103L);
+  if (status == kPending) {
+    // These source handles are synchronous. If the OS nonetheless reports a
+    // pending request, retain its buffer and both handles until terminal IO.
+    while (WaitForSingleObject(source, 1000U) != WAIT_OBJECT_0) {
+      Sleep(100U);
+    }
+    status = completion.Status;
+  }
+  if (status < 0) {
     return Status::failure(clonecore::make_win32_error(
         ErrorCode::io_failed,
         L"BCDストアhandle-bound no-replace rename",
-        GetLastError()));
+        status_to_error(status)));
   }
   return clonecore::success_status();
 }
@@ -1039,7 +1164,8 @@ class WindowsBcdStoreFileSystem final : public IBcdStoreFileSystem {
           ErrorCode::identity_mismatch,
           ERROR_DEVICE_NOT_CONNECTED,
           L"BCDストア移動元identity",
-          L"確認後にBCD移動元が差し替えまたは変更されました"));
+          L"確認後にBCD移動元が差し替えまたは変更されました" +
+              bcd_identity_drift_details(source, expected_source, source_identity.value())));
     }
     const auto destination_identity =
         observe_regular_file_identity(destination);
@@ -1187,7 +1313,8 @@ class WindowsBcdStoreFileSystem final : public IBcdStoreFileSystem {
           ErrorCode::identity_mismatch,
           ERROR_DEVICE_NOT_CONNECTED,
           L"BCDストア所有handle削除identity",
-          L"確認後にBCDファイルが差し替えまたは変更されたため削除しません"));
+          L"確認後にBCDファイルが差し替えまたは変更されたため削除しません" +
+              bcd_identity_drift_details(path, expected, observed.value())));
     }
     FILE_DISPOSITION_INFO disposition{TRUE};
     if (!SetFileInformationByHandle(
@@ -1378,7 +1505,10 @@ Result<BcdBootReport> execute_bcdboot_with_store_transaction(
   }
 
   const std::wstring store_path = store_path_result.value();
-  const std::wstring backup_path = store_path + L".ytec-rebuild-backup";
+  // BCDBoot changes metadata recursively within its serviced Boot tree.
+  // Preserve the prior store outside that tree, on the same verified volume.
+  const std::wstring backup_path = normalize_slashes(
+      request.target_system_partition_root) + L"BCD.ytec-rebuild-backup";
   const auto existing = file_system.observe_regular_file_identity(store_path);
   if (!existing) {
     return Result<BcdBootReport>::failure(existing.error());
@@ -1388,7 +1518,12 @@ Result<BcdBootReport> execute_bcdboot_with_store_transaction(
   if (!backup_exists) {
     return Result<BcdBootReport>::failure(backup_exists.error());
   }
-  if (backup_exists.value().has_value()) {
+  const auto legacy_backup = file_system.observe_regular_file_identity(
+      store_path + L".ytec-rebuild-backup");
+  if (!legacy_backup) {
+    return Result<BcdBootReport>::failure(legacy_backup.error());
+  }
+  if (backup_exists.value().has_value() || legacy_backup.value().has_value()) {
     return Result<BcdBootReport>::failure(boot_error(
         ErrorCode::invalid_data,
         ERROR_ALREADY_EXISTS,
@@ -1631,7 +1766,8 @@ execute_multi_windows_bcdboot_with_store_transaction(
   }
 
   const std::wstring store_path = store_path_result.value();
-  const std::wstring backup_path = store_path + L".ytec-rebuild-backup";
+  const std::wstring backup_path = normalize_slashes(
+      first.target_system_partition_root) + L"BCD.ytec-rebuild-backup";
   const auto existing = file_system.observe_regular_file_identity(store_path);
   if (!existing) {
     return Result<MultiWindowsBcdBootReport>::failure(existing.error());
@@ -1642,7 +1778,12 @@ execute_multi_windows_bcdboot_with_store_transaction(
     return Result<MultiWindowsBcdBootReport>::failure(
         backup_exists.error());
   }
-  if (backup_exists.value().has_value()) {
+  const auto legacy_backup = file_system.observe_regular_file_identity(
+      store_path + L".ytec-rebuild-backup");
+  if (!legacy_backup) {
+    return Result<MultiWindowsBcdBootReport>::failure(legacy_backup.error());
+  }
+  if (backup_exists.value().has_value() || legacy_backup.value().has_value()) {
     return Result<MultiWindowsBcdBootReport>::failure(boot_error(
         ErrorCode::invalid_data,
         ERROR_ALREADY_EXISTS,
@@ -1872,9 +2013,28 @@ std::unique_ptr<IProcessRunner> make_windows_process_runner(
   return std::make_unique<WindowsProcessRunner>(bounded_timeout);
 }
 
+std::unique_ptr<IProcessRunner> make_windows_servicing_process_runner(
+    const std::uint32_t observation_milliseconds) {
+  const DWORD interval=(std::max)(1U,(std::min)(observation_milliseconds,4U*60U*60U*1000U));
+  return std::make_unique<WindowsProcessRunner>(interval,true);
+}
+
 std::unique_ptr<IBcdStoreFileSystem>
 make_windows_bcd_store_file_system() {
   return std::make_unique<WindowsBcdStoreFileSystem>();
 }
+
+namespace detail {
+clonecore::Result<BcdStoreFileIdentity> metadata_file_identity(HANDLE file) {
+  return bcd_identity_from_handle(file);
+}
+clonecore::Result<BcdStoreFileIdentity> metadata_file_identity_allow_empty(HANDLE file) {
+  return bcd_identity_from_handle(file, true);
+}
+clonecore::Status metadata_rename_no_replace(
+    HANDLE file,HANDLE parent,std::wstring_view name) {
+  return rename_bcd_handle_no_replace(file,parent,name);
+}
+}  // namespace detail
 
 }  // namespace ytec::bootrepair

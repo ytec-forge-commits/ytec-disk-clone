@@ -1,6 +1,8 @@
 #include "ytec/bootrepair/clone_boot_finalization.h"
 
 #include "ytec/bootrepair/offline_windows.h"
+#include "ytec/bootrepair/clone_winre_target.h"
+#include "ytec/bootrepair/clone_source_winre_snapshot.h"
 
 #include <Windows.h>
 
@@ -365,14 +367,38 @@ clonecore::Result<LocatedCloneVolumes> wait_for_cloned_volumes(
                     L"クローン後システム領域のファイルシステム検証",
                     L"ESPはFAT32、BIOS Active領域はNTFSである必要があります"));
           }
-          auto system_volume_observation = *system_volume.value();
-          return clonecore::Result<LocatedCloneVolumes>::success({
-              .target = std::move(target),
-              .volumes = volumes.take_value(),
-              .windows = windows.take_value(),
-              .system_partition = system_partition.take_value(),
-              .system_volume = std::move(system_volume_observation),
-          });
+          bool recovery_ready=true;
+          if(request.source_winre) {
+            const diskmodel::PartitionInfo* recovery=nullptr;
+            for(const auto& partition:target.partitions)if(partition.offset_bytes==*request.source_winre->registered_partition_offset) {
+              if(recovery)return clonecore::Result<LocatedCloneVolumes>::failure(finalization_error(
+                  clonecore::ErrorCode::identity_mismatch,ERROR_INVALID_DATA,L"Clone recovery partition",
+                  L"回復領域を一意に特定できません。 / Recovery partition is ambiguous."));
+              recovery=&partition;
+            }
+            if(!recovery)return clonecore::Result<LocatedCloneVolumes>::failure(finalization_error(
+                clonecore::ErrorCode::unsupported_layout,ERROR_INVALID_DATA,L"Clone recovery partition",
+                L"登録された回復領域がコピー先構成にありません。 / Registered recovery partition is absent from the target layout."));
+            auto recovery_volume=exact_volume_for_partition(target,*recovery,volumes.value(),L"Clone recovery volume");
+            if(!recovery_volume) {
+              if(recovery_volume.error().native_code!=ERROR_NOT_FOUND)
+                return clonecore::Result<LocatedCloneVolumes>::failure(recovery_volume.error());
+              pending_error=recovery_volume.error();recovery_ready=false;
+            }else if(!equals_case_insensitive(recovery_volume.value()->location.file_system,L"NTFS"))
+              return clonecore::Result<LocatedCloneVolumes>::failure(finalization_error(
+                  clonecore::ErrorCode::unsupported_layout,ERROR_NOT_SUPPORTED,L"Clone recovery filesystem",
+                  L"回復領域はNTFSである必要があります。 / Recovery volume must use NTFS."));
+          }
+          if(recovery_ready) {
+            auto system_volume_observation = *system_volume.value();
+            return clonecore::Result<LocatedCloneVolumes>::success({
+                .target = std::move(target),
+                .volumes = volumes.take_value(),
+                .windows = windows.take_value(),
+                .system_partition = system_partition.take_value(),
+                .system_volume = std::move(system_volume_observation),
+            });
+          }
         }
       }
     }
@@ -391,7 +417,7 @@ clonecore::Result<LocatedCloneVolumes> wait_for_cloned_volumes(
               clonecore::ErrorCode::verification_failed,
               ERROR_TIMEOUT,
               L"クローン後ボリューム到着待機",
-              L"コピー先をオンラインにした後、Windows領域またはシステム領域の認識が30秒以内に完了しませんでした"));
+              L"コピー先をオンラインにした後、Windows・システム・回復領域の認識が30秒以内に完了しませんでした。 / Required target volumes were not published within 30 seconds."));
     }
 
     const auto waited = volume_provider.wait_before_volume_retry();
@@ -637,6 +663,49 @@ class WindowsCloneBootFinalizationVolumeProvider final
   }
 };
 
+class WindowsCloneWinReMetadataFinalizer final:public ICloneWinReMetadataFinalizer {
+ public:
+  explicit WindowsCloneWinReMetadataFinalizer(diskmodel::IDiskInventoryProvider& inventory):inventory_(inventory) {}
+  clonecore::Result<WinReMetadataReport> execute(const CloneSourceWinReState& source,
+      const clonecore::StableDiskIdentity& expected_target,const diskmodel::DiskInfo& reviewed_target,
+      std::uint64_t system_partition_offset) override {
+    if(!source.snapshot_content)
+      return clonecore::Result<WinReMetadataReport>::failure(finalization_error(
+          clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,L"Clone source snapshot content",
+          L"保持中のSnapshot入力を確認できません。 / Retained source snapshot inputs are not verified."));
+    const auto content_valid=validate_clone_source_winre_snapshot_content(*source.snapshot_content);
+    if(!content_valid)return clonecore::Result<WinReMetadataReport>::failure(content_valid.error());
+    class Guard final:public IWinReRegistrationTargetGuard {
+     public:
+      Guard(diskmodel::IDiskInventoryProvider& inventory,const clonecore::StableDiskIdentity& expected,
+          const diskmodel::DiskInfo& reviewed):inventory_(inventory),expected_(expected),reviewed_(reviewed) {}
+      clonecore::Status revalidate_target() override {
+        const auto observed=inventory_.enumerate();if(!observed)return clonecore::Status::failure(observed.error());
+        const auto target=resolve_target(expected_,observed.value(),L"Clone WinRE metadata target");
+        if(!target)return clonecore::Status::failure(target.error());
+        const auto checked=validate_online_target(target.value(),reviewed_.partition_style);if(!checked)return checked;
+        if(target.value().disk_number!=reviewed_.disk_number || !same_partition_layout(reviewed_,target.value()) ||
+            !equals_case_insensitive(reviewed_.disk_identifier,target.value().disk_identifier) ||
+            reviewed_.physical_sector_size!=target.value().physical_sector_size || reviewed_.bus_type!=target.value().bus_type)
+          return clonecore::Status::failure(finalization_error(clonecore::ErrorCode::identity_mismatch,ERROR_DEVICE_NOT_CONNECTED,
+              L"Clone WinRE metadata layout",L"コピー先構成が変更されました。 / Target layout changed."));
+        return clonecore::success_status();
+      }
+     private:
+      diskmodel::IDiskInventoryProvider& inventory_;
+      const clonecore::StableDiskIdentity& expected_;
+      const diskmodel::DiskInfo& reviewed_;
+    } guard(inventory_,expected_target,reviewed_target);
+    auto prepared=prepare_windows_cloned_winre_target_from_selection(source,expected_target,reviewed_target,
+        system_partition_offset,guard);
+    if(!prepared)return clonecore::Result<WinReMetadataReport>::failure(prepared.error());
+    auto& transaction=*prepared.value().transaction;
+    return publish_winre_metadata_pair(prepared.value().plan,transaction,transaction.record_store(),guard);
+  }
+ private:
+  diskmodel::IDiskInventoryProvider& inventory_;
+};
+
 class WindowsCloneBootFinalizationService final
     : public ICloneBootFinalizationService {
  public:
@@ -649,13 +718,14 @@ class WindowsCloneBootFinalizationService final
             make_windows_efi_boot_ownership_inspector()),
         mount_api_(make_windows_system_volume_mount_api()),
         boot_repair_service_(
-            make_windows_standalone_boot_repair_service(inventory)) {}
+            make_windows_standalone_boot_repair_service(inventory)),
+        winre_finalizer_(make_windows_clone_winre_metadata_finalizer(inventory)) {}
 
   clonecore::Result<CloneBootFinalizationReport> execute(
       const CloneBootFinalizationRequest& request) override {
     if (volume_provider_ == nullptr ||
         efi_ownership_inspector_ == nullptr || mount_api_ == nullptr ||
-        boot_repair_service_ == nullptr) {
+        boot_repair_service_ == nullptr || winre_finalizer_ == nullptr) {
       return clonecore::Result<CloneBootFinalizationReport>::failure(
           finalization_error(
               clonecore::ErrorCode::internal_error,
@@ -669,7 +739,7 @@ class WindowsCloneBootFinalizationService final
         *volume_provider_,
         *efi_ownership_inspector_,
         *mount_api_,
-        *boot_repair_service_);
+        *boot_repair_service_,winre_finalizer_.get());
   }
 
  private:
@@ -678,6 +748,7 @@ class WindowsCloneBootFinalizationService final
   std::unique_ptr<IEfiBootOwnershipInspector> efi_ownership_inspector_;
   std::unique_ptr<ISystemVolumeMountApi> mount_api_;
   std::unique_ptr<IStandaloneBootRepairService> boot_repair_service_;
+  std::unique_ptr<ICloneWinReMetadataFinalizer> winre_finalizer_;
 };
 
 }  // namespace
@@ -689,7 +760,17 @@ finalize_cloned_windows_boot(
     ICloneBootFinalizationVolumeProvider& volume_provider,
     IEfiBootOwnershipInspector& efi_ownership_inspector,
     ISystemVolumeMountApi& mount_api,
-    IStandaloneBootRepairService& boot_repair_service) {
+    IStandaloneBootRepairService& boot_repair_service,
+    ICloneWinReMetadataFinalizer* winre_finalizer) {
+  if(request.source_winre && (!winre_finalizer ||
+      request.source_winre->enablement!=WinReEnablement::enabled || !request.source_winre->snapshot_content ||
+      !validate_clone_source_winre_snapshot_content(*request.source_winre->snapshot_content) ||
+      !request.source_winre->source.is_system_disk || !request.source_winre->registered_partition_offset ||
+      !request.source_winre->registered_path_kind || !request.expected_windows_partition_offset ||
+      request.expected_windows_partition_offset!=request.source_winre->windows_partition_offset))
+    return clonecore::Result<CloneBootFinalizationReport>::failure(finalization_error(
+        clonecore::ErrorCode::unsupported_layout,ERROR_NOT_SUPPORTED,L"Clone WinRE metadata policy",
+        L"回復環境の状態・更新サービスを確認できません。 / Recovery state or metadata service is not verified."));
   if (request.expected_style != diskmodel::PartitionStyle::gpt &&
       request.expected_style != diskmodel::PartitionStyle::mbr) {
     return clonecore::Result<CloneBootFinalizationReport>::failure(
@@ -698,6 +779,15 @@ finalize_cloned_windows_boot(
             ERROR_INVALID_PARAMETER,
             L"クローン後起動再構築の形式指定",
             L"GPTまたはMBRを明示する必要があります"));
+  }
+  if (request.expected_style == diskmodel::PartitionStyle::gpt &&
+      request.source_winre) {
+    return clonecore::Result<CloneBootFinalizationReport>::failure(
+        finalization_error(
+            clonecore::ErrorCode::unsupported_layout,
+            ERROR_NOT_SUPPORTED,
+            L"UEFI回復情報の五役事前準備",
+            L"対象ESPのBCDと回復XMLを同一取引で準備するまでは、起動情報を変更できません。 / Boot metadata cannot be changed until the target ESP BCD and recovery XML are prepared as one transaction."));
   }
 
   const auto initial_inventory = inventory.enumerate();
@@ -718,6 +808,13 @@ finalize_cloned_windows_boot(
   if (!target_status) {
     return clonecore::Result<CloneBootFinalizationReport>::failure(
         target_status.error());
+  }
+  if(request.source_winre) {
+    const auto target_identity=diskmodel::make_stable_disk_identity(initial_target.value(),false);
+    if(!target_identity)return clonecore::Result<CloneBootFinalizationReport>::failure(target_identity.error());
+    const auto separated=clonecore::validate_clone_selection(request.source_winre->source,request.source_winre->source,
+        request.expected_target,target_identity.value());
+    if(!separated)return clonecore::Result<CloneBootFinalizationReport>::failure(separated.error());
   }
 
   const BcdBootFirmware firmware =
@@ -925,6 +1022,25 @@ finalize_cloned_windows_boot(
         cleanup.error());
   }
 
+  std::optional<WinReMetadataReport> winre_metadata;
+  if(request.source_winre) {
+    try {
+      auto finalized=winre_finalizer->execute(*request.source_winre,request.expected_target,target,system_partition.offset_bytes);
+      if(!finalized)return clonecore::Result<CloneBootFinalizationReport>::failure(finalized.error());
+      const auto& proof=finalized.value();
+      if(proof.outcome!=WinReMetadataOutcome::committed || !proof.prepared_record_verified ||
+          !proof.replacement_pair_verified || !proof.terminal_record_verified)
+        return clonecore::Result<CloneBootFinalizationReport>::failure(proof.primary_failure.value_or(finalization_error(
+            clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,L"Clone WinRE metadata completion",
+            L"BCDと回復設定の更新完了を検証できません。 / BCD and recovery metadata commit is not verified.")));
+      winre_metadata=finalized.take_value();
+    }catch(...) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(finalization_error(
+          clonecore::ErrorCode::internal_error,ERROR_UNHANDLED_EXCEPTION,L"Clone WinRE metadata exception",
+          L"回復設定の処理中に例外が発生しました。 / Recovery metadata finalization raised an exception."));
+    }
+  }
+
   const auto final_inventory = inventory.enumerate();
   if (!final_inventory) {
     return clonecore::Result<CloneBootFinalizationReport>::failure(
@@ -944,13 +1060,43 @@ finalize_cloned_windows_boot(
     return clonecore::Result<CloneBootFinalizationReport>::failure(
         final_status.error());
   }
-  if (!same_partition_layout(initial_target.value(), final_target.value())) {
+  if (!same_partition_layout(initial_target.value(), final_target.value()) ||
+      !equals_case_insensitive(initial_target.value().disk_identifier,final_target.value().disk_identifier)) {
     return clonecore::Result<CloneBootFinalizationReport>::failure(
         finalization_error(
             clonecore::ErrorCode::identity_mismatch,
             ERROR_DEVICE_NOT_CONNECTED,
             L"クローン後起動再構築の最終レイアウト再識別",
             L"起動再構築の前後で対象パーティション構成が変化しました"));
+  }
+
+  // Raw disk offlining does not commit cached filesystem metadata. BCDBoot
+  // changes both the system volume and the target Windows installation.
+  // Release all temporary roots first, then bind and flush those two volumes.
+  for (const auto* volume : {&system_volume, &windows.volume}) {
+    const auto current_inventory = inventory.enumerate();
+    if (!current_inventory) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(current_inventory.error());
+    }
+    const auto current = resolve_target(
+        request.expected_target, current_inventory.value(), L"起動再構築flush直前");
+    if (!current) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(current.error());
+    }
+    const auto online = validate_online_target(current.value(), request.expected_style);
+    if (!online) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(online.error());
+    }
+    if (!same_partition_layout(initial_target.value(), current.value()) ||
+        !equals_case_insensitive(initial_target.value().disk_identifier,current.value().disk_identifier)) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(finalization_error(
+          clonecore::ErrorCode::identity_mismatch, ERROR_DEVICE_NOT_CONNECTED,
+          L"起動再構築flush直前レイアウト", L"対象区画が変更されたためflushしません"));
+    }
+    const auto flushed = mount_api.flush_verified_volume(volume->volume_name, volume->location);
+    if (!flushed) {
+      return clonecore::Result<CloneBootFinalizationReport>::failure(flushed.error());
+    }
   }
 
   return clonecore::Result<CloneBootFinalizationReport>::success(
@@ -963,6 +1109,7 @@ finalize_cloned_windows_boot(
           .temporary_mounts_released = true,
           .final_target_reidentified = true,
           .partition_layout_unchanged = true,
+          .winre_metadata = std::move(winre_metadata),
       });
 }
 
@@ -970,6 +1117,11 @@ std::unique_ptr<ICloneBootFinalizationService>
 make_windows_clone_boot_finalization_service(
     diskmodel::IDiskInventoryProvider& inventory) {
   return std::make_unique<WindowsCloneBootFinalizationService>(inventory);
+}
+
+std::unique_ptr<ICloneWinReMetadataFinalizer>
+make_windows_clone_winre_metadata_finalizer(diskmodel::IDiskInventoryProvider& inventory) {
+  return std::make_unique<WindowsCloneWinReMetadataFinalizer>(inventory);
 }
 
 }  // namespace ytec::bootrepair

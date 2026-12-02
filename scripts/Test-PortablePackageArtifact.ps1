@@ -56,6 +56,7 @@ $expectedFiles = @(
     'ytec-tsumugi-drive.exe',
     'tools\New-WinPEAppValidationMedia.ps1',
     'tools\ytec-winpe-environment.exe',
+    'tools\ytec-rescue-wim-bridge.dll',
     'winpe\ytec-winpe-app.exe',
     'winpe\ytec-winpe-gui.exe',
     'はじめに.txt',
@@ -122,6 +123,11 @@ $expectedExecutableMetadata = [ordered]@{
         path = 'tools\ytec-winpe-environment.exe'
         originalFilename = 'ytec-winpe-environment.exe'
         fileDescription = 'Y-TEC Tsumugi Drive WinPE Environment'
+    }
+    rescueWimBridge = [ordered]@{
+        path = 'tools\ytec-rescue-wim-bridge.dll'
+        originalFilename = 'ytec-rescue-wim-bridge.dll'
+        fileDescription = 'Y-TEC Tsumugi Drive Rescue WIM Bridge'
     }
     winpeCli = [ordered]@{
         path = 'winpe\ytec-winpe-app.exe'

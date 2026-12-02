@@ -302,6 +302,7 @@ ytec::clonecore::StableDiskIdentity identity(
     const std::uint64_t size,
     const bool source) {
   return ytec::clonecore::StableDiskIdentity{
+      .disk_number = source ? 0U : 1U,
       .model = L"Synthetic MBR",
       .size_bytes = size,
       .logical_sector_size = 512,

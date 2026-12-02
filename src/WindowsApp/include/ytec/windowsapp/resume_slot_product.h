@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ytec/operationcore/resume_slot.h"
+#include "ytec/windowsapp/restore_resume_product.h"
 
 #include <cstdint>
 #include <optional>
@@ -39,11 +40,13 @@ struct WindowsResumeSlotStartupView final {
   std::wstring details;
   std::wstring owned_discard_summary;
   std::optional<operationcore::ResumeSlotBinding> binding;
+  // Internal durable review data; never render identity or record digests.
+  std::optional<WindowsRestoreResumeReviewV1> restore_review;
+  std::optional<operationcore::ResumeSlotRecord> restore_record;
 };
 
-// Pure projection for an already validated slot record.  Windows currently
-// has no product resume controller, so an active record never enables a fake
-// resume action; it remains available only for exact-bound owned discard.
+// Only recognized Windows whole-disk restore records enable reselection.
+// Unsupported capabilities remain available for exact-bound owned discard.
 [[nodiscard]] clonecore::Result<WindowsResumeSlotStartupView>
 make_windows_resume_slot_startup_view(
     const std::optional<operationcore::ResumeSlotRecord>& record);

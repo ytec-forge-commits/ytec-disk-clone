@@ -14,6 +14,14 @@
 
     [string]$WinPEGuiPath = '',
 
+    [string]$RescueBridgePath = '',
+    [UInt64]$ExpectedRescueBridgeBytes = 0,
+    [ValidatePattern('^$|^[0-9A-Fa-f]{64}$')]
+    [string]$ExpectedRescueBridgeSha256 = '',
+    [ValidateRange(0,3)][UInt32]$DriverIntent = 0,
+    [string]$SelectedDriverIds = '',
+    [string]$ManufacturerRoot = '',
+
     [string]$FinalIsoPath = '',
 
     [ValidatePattern('^$|^[A-Za-z]:$')]
@@ -45,6 +53,193 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+function New-YtecResidentBridge {
+    param([string]$Path, [UInt64]$Bytes, [string]$Sha256)
+    if (-not ('YTec.Rescue.ResidentBridge' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+using System.Diagnostics;
+using System.Threading.Tasks;
+namespace YTec.Rescue {
+ public sealed class NativeChild {
+  static readonly List<NativeChild> originals=new List<NativeChild>();
+  readonly Process process=new Process(); bool terminal; int exitCode;
+  string stdout=String.Empty,stderr=String.Empty;
+  sealed class Captured {public string Text;public bool Exceeded;}
+  static Captured Drain(StreamReader reader) {
+   const int maximum=4*1024*1024;StringBuilder text=new StringBuilder();char[] buffer=new char[4096];bool exceeded=false;
+   for(;;){int read=reader.Read(buffer,0,buffer.Length);if(read==0)break;
+    int copy=Math.Min(read,maximum-text.Length);if(copy>0)text.Append(buffer,0,copy);if(copy<read)exceeded=true;
+   }
+   return new Captured {Text=text.ToString(),Exceeded=exceeded};
+  }
+  static string Quote(string value) {
+   if(value==null||value.IndexOf('\0')>=0)throw new ArgumentException("Native argument must be bounded text");
+   StringBuilder quoted=new StringBuilder("\"");int slashes=0;
+   foreach(char ch in value){if(ch=='\\'){++slashes;continue;}
+    if(ch=='\"'){quoted.Append('\\',slashes*2+1);quoted.Append(ch);}else{quoted.Append('\\',slashes);quoted.Append(ch);}slashes=0;
+   }
+   quoted.Append('\\',slashes*2);quoted.Append('"');return quoted.ToString();
+  }
+  public static NativeChild Run(string executable,string[] arguments) {
+   if(String.IsNullOrEmpty(executable)||!Path.IsPathRooted(executable)||arguments==null)throw new ArgumentException("Exact native executable and argument values required");
+   NativeChild child=new NativeChild();lock(originals)originals.Add(child);
+   StringBuilder command=new StringBuilder();foreach(string value in arguments){if(command.Length!=0)command.Append(' ');command.Append(Quote(value));}
+   if(command.Length>=32767)throw new ArgumentException("Native command exceeds Windows bounds");
+   child.process.StartInfo=new ProcessStartInfo {FileName=executable,Arguments=command.ToString(),UseShellExecute=false,CreateNoWindow=true,
+       RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+   // Never kill/restart on an observation interval. Retain the original object
+   // even when launch/wait/output state is unknown; AllTerminal stays false.
+   if(!child.process.Start())throw new IOException("Native consumer did not start");
+   Task<Captured> output=Task.Run(()=>Drain(child.process.StandardOutput));
+   Task<Captured> error=Task.Run(()=>Drain(child.process.StandardError));
+   child.process.WaitForExit();
+   if(!child.process.HasExited)throw new IOException("Original native consumer is not terminal");
+   child.exitCode=child.process.ExitCode;Captured a=output.GetAwaiter().GetResult(),b=error.GetAwaiter().GetResult();
+   child.stdout=a.Text;child.stderr=b.Text;child.terminal=true;
+   if(a.Exceeded||b.Exceeded)throw new IOException("Native consumer output exceeded bounds after terminal completion");
+   return child;
+  }
+  public int ExitCode {get {if(!terminal)throw new InvalidOperationException("Original child is not terminal");return exitCode;}}
+  public string StandardOutput {get {return stdout;}}
+  public string StandardError {get {return stderr;}}
+  public bool Terminal {get {return terminal;}}
+  public static bool AllTerminal {get {lock(originals){foreach(NativeChild child in originals)if(!child.terminal)return false;return true;}}}
+ }
+ public sealed class ResidentBridge {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct Request {
+   public uint Bytes,Version,Intent,Reserved;
+   [MarshalAs(UnmanagedType.LPWStr)] public string Root,Adk,Package,Manufacturer;
+   [MarshalAs(UnmanagedType.LPStr)] public string Ids;
+   public uint IdBytes,Reserved2,Profile,Reserved3;
+   [MarshalAs(UnmanagedType.LPStr)] public string MediaId;
+  }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+  struct Result {
+   public uint Bytes,Version,Drivers,Reserved; public ulong WimBytes;
+   [MarshalAs(UnmanagedType.ByValTStr,SizeConst=65)] public string Sha256;
+   [MarshalAs(UnmanagedType.ByValTStr,SizeConst=37)] public string MediaId;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Tag {public uint Attributes,ReparseTag;}
+  [StructLayout(LayoutKind.Sequential)] struct Standard {
+   public long Allocation,Length; public uint Links;
+   [MarshalAs(UnmanagedType.U1)] public bool DeletePending,Directory;
+  }
+  [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate uint Create(ref Request request,out ulong handle);
+  [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate uint Query(ulong handle,ref Result result);
+  [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate uint Close(ulong handle);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFileW(string p,uint a,uint s,IntPtr security,uint disposition,uint flags,IntPtr template);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int c,out Tag info,uint size);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int c,out Standard info,uint size);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder b,uint size,uint flags);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern uint GetDriveTypeW(string root);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr LoadLibraryExW(string p,IntPtr file,uint flags);
+  [DllImport("kernel32.dll",CharSet=CharSet.Ansi,ExactSpelling=true,SetLastError=true)] static extern IntPtr GetProcAddress(IntPtr module,string name);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern uint GetModuleFileNameW(IntPtr module,StringBuilder b,uint size);
+  // A builder runs in a separate PowerShell process. The loaded module and
+  // its original file/ancestor holds intentionally survive until process exit,
+  // including a native failure with unknown SDK state. There is no FreeLibrary.
+  static readonly List<ResidentBridge> roots=new List<ResidentBridge>();
+  readonly List<SafeFileHandle> parents=new List<SafeFileHandle>();
+  FileStream original; IntPtr module; Create create; Query query; Close close;
+  ulong retained; bool attempted,ready; Result completed;
+  static Exception NativeError(string operation) {return new Win32Exception(Marshal.GetLastWin32Error(),operation);}
+  static string Full(string path) {
+   if(String.IsNullOrEmpty(path)||path.Length>32767)throw new ArgumentException("Bounded absolute local path required");
+   string full=Path.GetFullPath(path),root=Path.GetPathRoot(full);
+   if(root.Length!=3||root[1]!=':'||!((root[0]>='A'&&root[0]<='Z')||(root[0]>='a'&&root[0]<='z')))throw new ArgumentException("Local drive path required");
+   uint type=GetDriveTypeW(root);if(type<2||type==4||type>6)throw new ArgumentException("Network/unknown drives are not allowed");
+   return full;
+  }
+  static SafeFileHandle Hold(string path,bool directory) {
+   SafeFileHandle handle=CreateFileW(path,0x80000000U,directory?3U:1U,IntPtr.Zero,3U,0x00200000U|(directory?0x02000000U:0U),IntPtr.Zero);
+   try {
+    if(handle.IsInvalid)throw NativeError("Hold original bridge path");
+    Tag tag;Standard standard;
+    if(!GetFileInformationByHandleEx(handle,9,out tag,8U)||!GetFileInformationByHandleEx(handle,1,out standard,(uint)Marshal.SizeOf(typeof(Standard))))throw NativeError("Identify original bridge path");
+    if(((tag.Attributes&0x10U)!=0)!=directory||(tag.Attributes&(0x400U|0x40U))!=0||(!directory&&standard.Links!=1))throw new IOException("Ordinary single-link bridge paths required");
+    StringBuilder final=new StringBuilder(32768);uint count=GetFinalPathNameByHandleW(handle,final,(uint)final.Capacity,0);
+    if(count==0||count>=final.Capacity)throw NativeError("Read final bridge path");
+    string value=final.ToString();if(value.StartsWith("\\\\?\\",StringComparison.Ordinal))value=value.Substring(4);
+    if(!String.Equals(value.TrimEnd('\\'),path.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))throw new IOException("Original bridge path changed");
+    return handle;
+   }catch{handle.Dispose();throw;}
+  }
+  Delegate Entry(string name,Type type) {IntPtr address=GetProcAddress(module,name);if(address==IntPtr.Zero)throw NativeError("Required resident ABI export is missing");return Marshal.GetDelegateForFunctionPointer(address,type);}
+  public ResidentBridge(string path,ulong bytes,string sha256) {
+   if(IntPtr.Size!=8||Marshal.SizeOf(typeof(Request))!=80||Marshal.SizeOf(typeof(Result))!=128)throw new PlatformNotSupportedException("Exact x64 resident ABI required");
+   if(bytes<512||bytes>134217728UL||sha256==null||sha256.Length!=64)throw new ArgumentException("Bounded embedded bridge identity required");
+   foreach(char ch in sha256)if(!((ch>='0'&&ch<='9')||(ch>='a'&&ch<='f')||(ch>='A'&&ch<='F')))throw new ArgumentException("Invalid embedded bridge digest");
+   string full=Full(path);
+   try {
+    Stack<string> ancestors=new Stack<string>();
+    for(string parent=Path.GetDirectoryName(full);!String.IsNullOrEmpty(parent);parent=Path.GetDirectoryName(parent))ancestors.Push(parent);
+    while(ancestors.Count!=0)parents.Add(Hold(ancestors.Pop(),true));
+    original=new FileStream(Hold(full,false),FileAccess.Read);
+    if((ulong)original.Length!=bytes)throw new IOException("Resident bridge length differs from embedded identity");
+    string digest;using(SHA256 hash=SHA256.Create())digest=BitConverter.ToString(hash.ComputeHash(original)).Replace("-","");
+    if(!String.Equals(digest,sha256,StringComparison.OrdinalIgnoreCase))throw new IOException("Resident bridge bytes differ from embedded identity");
+    module=LoadLibraryExW(full,IntPtr.Zero,0x100U|0x800U);if(module==IntPtr.Zero)throw NativeError("Load verified resident bridge");
+    lock(roots)roots.Add(this);
+    StringBuilder loaded=new StringBuilder(32768);uint count=GetModuleFileNameW(module,loaded,(uint)loaded.Capacity);
+    if(count==0||count>=loaded.Capacity||!String.Equals(loaded.ToString(),full,StringComparison.OrdinalIgnoreCase))throw new IOException("Loaded bridge module differs from held identity");
+    create=(Create)Entry("YTecCreateRescueWimV2",typeof(Create));query=(Query)Entry("YTecQueryRescueWimV1",typeof(Query));close=(Close)Entry("YTecCloseRescueWimV1",typeof(Close));
+   }catch{if(module==IntPtr.Zero){if(original!=null)original.Dispose();foreach(SafeFileHandle parent in parents)parent.Dispose();}throw;}
+  }
+  public bool IsBound { get { return module!=IntPtr.Zero&&create!=null&&query!=null&&close!=null; } }
+  public void Build(string root,string adk,string package,string manufacturer,uint intent,string ids,uint profile,string mediaId) {
+   if(!IsBound||attempted)throw new InvalidOperationException("A resident build is single-use");
+   if(intent>3||profile>1)throw new ArgumentException("Unknown driver or boot intent");
+   ids=ids??String.Empty;manufacturer=manufacturer??String.Empty;
+   string[] selected=ids.Length==0?new string[0]:ids.Split(new char[]{'\n'});
+   if((intent==0)!=(selected.Length==0)||selected.Length>64||ids.Length>16384)throw new ArgumentException("Explicit driver selection was lost or exceeds bounds");
+   HashSet<string> unique=new HashSet<string>(StringComparer.Ordinal);
+   foreach(string id in selected){
+    if(id.Length==0||id.Length>128||!unique.Add(id))throw new ArgumentException("Empty, duplicate or oversized driver ID");
+    foreach(char ch in id)if(ch<33||ch>126)throw new ArgumentException("Driver IDs must be bounded ASCII values");
+   }
+   if((intent<2&&manufacturer.Length!=0)||(intent>=2&&manufacturer.Length==0))throw new ArgumentException("Manufacturer root does not match driver intent");
+   Guid guid;
+   if(mediaId!=null&&(!Guid.TryParseExact(mediaId,"D",out guid)||mediaId!=guid.ToString("D")))throw new ArgumentException("Exact lowercase media GUID required");
+   Request request=new Request {Bytes=80,Version=2,Intent=intent,Root=Full(root),Adk=Full(adk),Package=Full(package),
+       Manufacturer=manufacturer.Length==0?null:Full(manufacturer),Ids=ids,IdBytes=(uint)ids.Length,Profile=profile,MediaId=mediaId};
+   attempted=true;
+   uint code=create(ref request,out retained);
+   if(code!=0)throw new Win32Exception((int)code,"Resident WIM creation failed; no media was accepted");
+   if(retained==0)throw new IOException("Resident build returned no owner");
+   completed=new Result {Bytes=128,Version=1};code=query(retained,ref completed);
+   if(code!=0)throw new Win32Exception((int)code,"Resident WIM query failed; original holds are retained");
+   if(completed.Reserved!=0||completed.Drivers!=selected.Length||completed.WimBytes==0||completed.Sha256==null||
+       completed.Sha256.Length!=64||completed.MediaId==null||!Guid.TryParseExact(completed.MediaId,"D",out guid)||
+       completed.MediaId!=guid.ToString("D")||(mediaId!=null&&mediaId!=completed.MediaId))throw new IOException("Native completion metadata is inconsistent");
+   foreach(char ch in completed.Sha256)if(!((ch>='0'&&ch<='9')||(ch>='A'&&ch<='F')))throw new IOException("Native WIM digest is malformed");
+   ready=true;
+  }
+  public ulong WimBytes {get {if(!ready)throw new InvalidOperationException("No completed WIM");return completed.WimBytes;}}
+  public string WimSha256 {get {if(!ready)throw new InvalidOperationException("No completed WIM");return completed.Sha256;}}
+  public string MediaId {get {if(!ready)throw new InvalidOperationException("No completed WIM");return completed.MediaId;}}
+  public uint CompletedDrivers {get {if(!ready)throw new InvalidOperationException("No completed WIM");return completed.Drivers;}}
+  public bool IsReady {get {return ready;}}
+  public void CloseAfterConsumers() {
+   if(!ready||retained==0||!NativeChild.AllTerminal)throw new InvalidOperationException("Original build/consumers are not confirmed terminal; retain original holds");
+   uint code=close(retained);if(code!=0)throw new Win32Exception((int)code,"Native release failed; original holds retained");
+   retained=0;ready=false;
+  }
+ }
+}
+'@
+    }
+    return [YTec.Rescue.ResidentBridge]::new($Path,$Bytes,$Sha256)
+}
 
 $script:RescueUsbMinimumBytes = [UInt64](8GB)
 $script:RescueUsbBootPartitionBytes = [UInt64](4GB)
@@ -370,9 +565,11 @@ function Invoke-CheckedNative {
         [string]$Operation
     )
 
-    & $Command @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Operation が終了コード $LASTEXITCODE で失敗しました。"
+    $child = [YTec.Rescue.NativeChild]::Run($Command,$Arguments)
+    if (-not [string]::IsNullOrEmpty($child.StandardOutput)) { Write-Output $child.StandardOutput }
+    if (-not [string]::IsNullOrEmpty($child.StandardError)) { [Console]::Error.Write($child.StandardError) }
+    if ($child.ExitCode -ne 0) {
+        throw "$Operation が終了コード $($child.ExitCode) で失敗しました。"
     }
 }
 
@@ -2053,6 +2250,7 @@ $winpeGui = if ([string]::IsNullOrWhiteSpace($WinPEGuiPath)) {
 $cliDependencies = @(
     'ADVAPI32.dll', 'bcrypt.dll', 'KERNEL32.dll', 'SETUPAPI.dll')
 $guiDependencies = @(
+    'api-ms-win-core-synch-l1-2-0.dll',
     'ADVAPI32.dll', 'bcrypt.dll', 'COMCTL32.dll', 'COMDLG32.dll',
     'CRYPT32.dll', 'GDI32.dll', 'KERNEL32.dll', 'ole32.dll',
     'POWRPROF.dll', 'SETUPAPI.dll', 'USER32.dll', 'WINTRUST.dll')
@@ -2201,374 +2399,95 @@ if ($null -ne $sourceReparse) {
 
 $workingRoot = Join-Path $outputFullPath 'working'
 $mediaRoot = Join-Path $workingRoot 'media'
-$sourcesRoot = Join-Path $mediaRoot 'sources'
 $mountRoot = Join-Path $workingRoot 'mount'
 $bootBinsRoot = Join-Path $workingRoot 'bootbins'
-$bootWim = Join-Path $sourcesRoot 'boot.wim'
-$isoBaseName = 'YDC-WinPEApp'
-$isoPath = Join-Path $outputFullPath `
-    "$isoBaseName-amd64-$CertificateGeneration.iso"
+$bootWim = Join-Path $mediaRoot 'sources\boot.wim'
+$isoPath = Join-Path $outputFullPath "YDC-WinPEApp-amd64-$CertificateGeneration.iso"
 $manifestPath = Join-Path $outputFullPath 'winpe-app-media-manifest.json'
 $rescueMediaMarkerRelativePath = 'YtecDiskClone\rescue-media-id.txt'
-$rescueMediaId = if ($UsbOperation -eq 'Refresh') {
-    $initialUsbOwnership.mediaId
-} else {
-    [Guid]::NewGuid().ToString('D')
+$rescueMediaId = if ($UsbOperation -eq 'Refresh') { $initialUsbOwnership.mediaId } else { [Guid]::NewGuid().ToString('D') }
+if ($rescueMediaId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+    throw 'レスキュー媒体の既存／新規IDが有界GUID形式ではありません。'
 }
-$rescueMediaMarkerBytes = [Text.Encoding]::ASCII.GetBytes($rescueMediaId)
-if ($rescueMediaMarkerBytes.Length -ne 36 -or
-    $rescueMediaId -notmatch
-        '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
-    throw 'レスキュー媒体の一意マーカーを有界ASCII GUID形式で生成できませんでした。'
+if ([string]::IsNullOrWhiteSpace($RescueBridgePath) -or $ExpectedRescueBridgeBytes -lt 512 -or
+    $ExpectedRescueBridgeBytes -gt 128MB -or $ExpectedRescueBridgeSha256.Length -ne 64) {
+    throw 'WIM作成DLLのビルド時照合値が必要です。同じビルドのパッケージから実行してください。'
 }
-
-New-Item -ItemType Directory -Path $outputFullPath | Out-Null
-New-Item -ItemType Directory -Path $workingRoot | Out-Null
-New-Item -ItemType Directory -Path $bootBinsRoot | Out-Null
-Write-MediaProgress -Percent 12 -Stage 'created-working-area'
-Copy-Item -LiteralPath $sourceMedia -Destination $mediaRoot -Recurse
-$mediaMarkerPath = Join-Path $mediaRoot $rescueMediaMarkerRelativePath
-$mediaMarkerDirectory = Split-Path -Parent $mediaMarkerPath
-if (Test-Path -LiteralPath $mediaMarkerPath) {
-    throw "標準WinPE媒体の予約マーカー先が既に存在します: $mediaMarkerPath"
-}
-if (-not (Test-Path -LiteralPath $mediaMarkerDirectory)) {
-    New-Item -ItemType Directory -Path $mediaMarkerDirectory | Out-Null
-}
-$mediaMarkerDirectoryItem = Get-Item `
-    -LiteralPath $mediaMarkerDirectory -Force
-if (-not $mediaMarkerDirectoryItem.PSIsContainer -or
-    ($mediaMarkerDirectoryItem.Attributes -band
-        [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "レスキュー媒体マーカーの親は通常フォルダーである必要があります: $mediaMarkerDirectory"
-}
-[IO.File]::WriteAllBytes($mediaMarkerPath, $rescueMediaMarkerBytes)
-Assert-RegularNonReparseFile `
-    -Path $mediaMarkerPath `
-    -Description '媒体ルートのレスキュー媒体マーカー'
-$rescueMediaMarkerReport = [ordered]@{
-    relativePath = $rescueMediaMarkerRelativePath
-    length = (Get-Item -LiteralPath $mediaMarkerPath).Length
-    sha256 = (Get-FileHash -LiteralPath $mediaMarkerPath `
-        -Algorithm SHA256).Hash
-}
-$mediaPayloadRoot = $mediaMarkerDirectory
-$unexpectedMediaPayload = @(
-    Get-ChildItem -LiteralPath $mediaPayloadRoot -Force |
-        Where-Object {
-            -not $_.Name.Equals(
-                'rescue-media-id.txt',
-                [StringComparison]::OrdinalIgnoreCase)
-        }
-)
-if ($unexpectedMediaPayload.Count -ne 0) {
-    throw '標準WinPE媒体の製品payload予約先に未知の項目があります。'
-}
-$mediaPayloadApp = Join-Path $mediaPayloadRoot 'ytec-winpe-app.exe'
-$mediaPayloadGui = Join-Path $mediaPayloadRoot 'ytec-winpe-gui.exe'
-$mediaPayloadProjectLicense = Join-Path $mediaPayloadRoot 'LICENSE'
-$mediaPayloadProjectNotice = Join-Path $mediaPayloadRoot 'NOTICE'
-$mediaPayloadNotices = Join-Path `
-    $mediaPayloadRoot 'THIRD-PARTY-NOTICES.txt'
-$mediaPayloadSbom = Join-Path $mediaPayloadRoot 'SBOM.spdx.json'
-$mediaPayloadLicenses = Join-Path $mediaPayloadRoot 'licenses'
-$mediaPayloadLicenseReadme = Join-Path $mediaPayloadLicenses 'README.md'
-$mediaPayloadLineSeedLicense = Join-Path $mediaPayloadLicenses `
-    'LINE-Seed-JP-OFL-1.1.txt'
-$mediaPayloadZstandardLicense = Join-Path $mediaPayloadLicenses `
-    'Zstandard-BSD-3-Clause.txt'
-$mediaPayloadArgon2License = Join-Path $mediaPayloadLicenses `
-    'Argon2-Apache-2.0.txt'
-$mediaPayloadData = Join-Path $mediaPayloadRoot 'data'
-$mediaPayloadDataReadme = Join-Path $mediaPayloadData 'README.txt'
-New-Item -ItemType Directory -Path $mediaPayloadLicenses | Out-Null
-New-Item -ItemType Directory -Path $mediaPayloadData | Out-Null
-Copy-Item -LiteralPath $winpeApp -Destination $mediaPayloadApp
-Copy-Item -LiteralPath $winpeGui -Destination $mediaPayloadGui
-Copy-Item -LiteralPath $projectLicense -Destination $mediaPayloadProjectLicense
-Copy-Item -LiteralPath $projectNotice -Destination $mediaPayloadProjectNotice
-Copy-Item -LiteralPath $thirdPartyNotices -Destination $mediaPayloadNotices
-Copy-Item -LiteralPath $sbom -Destination $mediaPayloadSbom
-Copy-Item -LiteralPath $licenseReadme -Destination $mediaPayloadLicenseReadme
-Copy-Item -LiteralPath $lineSeedLicense `
-    -Destination $mediaPayloadLineSeedLicense
-Copy-Item -LiteralPath $zstandardLicense `
-    -Destination $mediaPayloadZstandardLicense
-Copy-Item -LiteralPath $argon2License `
-    -Destination $mediaPayloadArgon2License
-[IO.File]::WriteAllText(
-    $mediaPayloadDataReadme,
-    @'
-Y-TEC Tsumugi Drive WinPE resume data directory.
-USB media keeps active.checkpoint across reboot. ISO/CD-ROM media does not support persistent resume.
-'@,
-    [Text.UTF8Encoding]::new($false))
-$mediaPayloadFiles = [ordered]@{
-    winpeApp = $mediaPayloadApp
-    winpeGui = $mediaPayloadGui
-    projectLicense = $mediaPayloadProjectLicense
-    projectNotice = $mediaPayloadProjectNotice
-    notices = $mediaPayloadNotices
-    sbom = $mediaPayloadSbom
-    licenseReadme = $mediaPayloadLicenseReadme
-    lineSeedLicense = $mediaPayloadLineSeedLicense
-    zstandardLicense = $mediaPayloadZstandardLicense
-    argon2License = $mediaPayloadArgon2License
-    dataReadme = $mediaPayloadDataReadme
-}
-$mediaRootProductPayloadManifest = @(
-    foreach ($entry in $mediaPayloadFiles.GetEnumerator()) {
-        Assert-RegularNonReparseFile `
-            -Path $entry.Value `
-            -Description "媒体ルート製品payload $($entry.Key)"
-        [ordered]@{
-            name = $entry.Key
-            relativePath = $entry.Value.Substring(
-                $mediaRoot.Length).TrimStart('\')
-            length = (Get-Item -LiteralPath $entry.Value).Length
-            sha256 = (Get-FileHash -LiteralPath $entry.Value `
-                -Algorithm SHA256).Hash
-        }
-    }
-)
-if ((Get-FileHash -LiteralPath $mediaPayloadApp -Algorithm SHA256).Hash -ne
-        $appReport.sha256 -or
-    (Get-FileHash -LiteralPath $mediaPayloadGui -Algorithm SHA256).Hash -ne
-        $guiReport.sha256) {
-    throw '媒体ルートへコピーしたWinPE製品EXEのSHA-256が一致しません。'
-}
-$mediaThirdPartyPayload = [ordered]@{
-    projectLicense = $mediaPayloadProjectLicense
-    projectNotice = $mediaPayloadProjectNotice
-    notices = $mediaPayloadNotices
-    sbom = $mediaPayloadSbom
-    licenseReadme = $mediaPayloadLicenseReadme
-    lineSeedLicense = $mediaPayloadLineSeedLicense
-    zstandardLicense = $mediaPayloadZstandardLicense
-    argon2License = $mediaPayloadArgon2License
-}
-foreach ($entry in $mediaThirdPartyPayload.GetEnumerator()) {
-    if ((Get-FileHash -LiteralPath $entry.Value -Algorithm SHA256).Hash -ne
-        $thirdPartyPayloadReport[$entry.Key].sha256) {
-        throw "媒体ルートへコピーしたライセンス資料のSHA-256が一致しません: $($entry.Key)"
-    }
-}
-$mediaPayloadDataItem = Get-Item -LiteralPath $mediaPayloadData -Force
-if (-not $mediaPayloadDataItem.PSIsContainer -or
-    ($mediaPayloadDataItem.Attributes -band
-        [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw '媒体ルートのEXE隣dataは通常フォルダーである必要があります。'
-}
-if (-not (Test-Path -LiteralPath $sourcesRoot)) {
-    New-Item -ItemType Directory -Path $sourcesRoot | Out-Null
-}
-Copy-Item -LiteralPath $sourceWim -Destination $bootWim
-New-Item -ItemType Directory -Path $mountRoot | Out-Null
-Write-MediaProgress -Percent 24 -Stage 'staged-adk-media'
-
-$stagedWimBefore = [ordered]@{
-    length = (Get-Item -LiteralPath $bootWim).Length
-    sha256 = (Get-FileHash -LiteralPath $bootWim -Algorithm SHA256).Hash
-}
-
-$mounted = $false
-$uefiBootManagers = @()
+$bridgePath = [IO.Path]::GetFullPath($RescueBridgePath)
+$bridge = New-YtecResidentBridge -Path $bridgePath -Bytes $ExpectedRescueBridgeBytes -Sha256 $ExpectedRescueBridgeSha256
+$nativeInputs = $repoRoot
+$stagedWimBefore = $preflight.sourceWim
+$profile = if ($CertificateGeneration -eq '2023CA') { [UInt32]1 } else { [UInt32]0 }
 try {
-    Invoke-CheckedNative `
-        -Command $dism `
-        -Arguments @(
-            '/Mount-Image',
-            "/ImageFile:$bootWim",
-            '/Index:1',
-            "/MountDir:$mountRoot"
-        ) `
-        -Operation 'WinPE boot.wimのマウント'
-    $mounted = $true
+    # Standalone development callers may supply EXEs outside a portable layout.
+    # Stage only the fixed ten self-authored inputs; native embedded pins must
+    # independently accept these bytes before it creates a working WIM.
+    if (-not $winpeApp.Equals((Join-Path $repoRoot 'winpe\ytec-winpe-app.exe'),[StringComparison]::OrdinalIgnoreCase) -or
+        -not $winpeGui.Equals((Join-Path $repoRoot 'winpe\ytec-winpe-gui.exe'),[StringComparison]::OrdinalIgnoreCase)) {
+        $adkPrefix=$adkRoot.TrimEnd('\')+'\'
+        if ($outputFullPath.StartsWith($adkPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            throw '実ADK入力の配下には出力・試験用payloadを作成しません。'
+        }
+        $nativeInputs=Assert-ExternalNewOutputPath -RepositoryRoot $repoRoot -CandidatePath ($outputFullPath+'.payload-'+[Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $nativeInputs | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $nativeInputs 'winpe') | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $nativeInputs 'licenses') | Out-Null
+        $copies=[ordered]@{
+            'winpe\ytec-winpe-app.exe'=$winpeApp; 'winpe\ytec-winpe-gui.exe'=$winpeGui
+            'LICENSE'=$projectLicense; 'NOTICE'=$projectNotice
+            'THIRD-PARTY-NOTICES.txt'=$thirdPartyNotices; 'SBOM.spdx.json'=$sbom
+            'licenses\README.md'=$licenseReadme; 'licenses\LINE-Seed-JP-OFL-1.1.txt'=$lineSeedLicense
+            'licenses\Zstandard-BSD-3-Clause.txt'=$zstandardLicense; 'licenses\Argon2-Apache-2.0.txt'=$argon2License
+        }
+        foreach($entry in $copies.GetEnumerator()){
+            $destination=Join-Path $nativeInputs $entry.Key
+            if(Test-Path -LiteralPath $destination){throw '新規payload入力を上書きしません。'}
+            Copy-Item -LiteralPath $entry.Value -Destination $destination
+            if((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -cne
+                (Get-FileHash -LiteralPath $entry.Value -Algorithm SHA256).Hash){throw '試験payloadの全byte照合が一致しません。'}
+        }
+    }
+    Write-MediaProgress -Percent 24 -Stage 'staged-adk-media'
     Write-MediaProgress -Percent 38 -Stage 'mounted-wim'
-
-    $normalBootManager = Join-Path `
-        $mountRoot 'Windows\Boot\EFI\bootmgfw.efi'
-    $uefiBootManagers += Copy-VerifiedMountedWimEfiFile `
-        -MountRoot $mountRoot `
-        -SourcePath $normalBootManager `
-        -DestinationPath (Join-Path $bootBinsRoot 'bootmgfw.efi') `
-        -FsutilPath $fsutil `
-        -Description 'WinPE 2011 CA UEFIブートマネージャー'
-    if ($CertificateGeneration -eq '2023CA') {
-        $bootExManager = Join-Path `
-            $mountRoot 'Windows\Boot\EFI_EX\bootmgfw_EX.efi'
-        $uefiBootManagers += Copy-VerifiedMountedWimEfiFile `
-            -MountRoot $mountRoot `
-            -SourcePath $bootExManager `
-            -DestinationPath (Join-Path $bootBinsRoot 'bootmgfw_EX.efi') `
-            -FsutilPath $fsutil `
-            -Description 'WinPE 2023 CA UEFIブートマネージャー'
+    $bridge.Build($outputFullPath,$adkRoot,$nativeInputs,$ManufacturerRoot,$DriverIntent,$SelectedDriverIds,$profile,$rescueMediaId)
+    $stagedWimAfter=[ordered]@{length=$bridge.WimBytes;sha256=$bridge.WimSha256}
+    if ((Get-Item -LiteralPath $bootWim).Length -ne $bridge.WimBytes -or
+        (Get-FileHash -LiteralPath $bootWim -Algorithm SHA256).Hash -cne $bridge.WimSha256 -or
+        $bridge.MediaId -cne $rescueMediaId) { throw '保持した完成WIM・媒体IDと実ファイルが一致しません。' }
+    $nativeWimRecipe=[ordered]@{
+        abiVersion=2;driverIntent=$DriverIntent;completedDrivers=$bridge.CompletedDrivers
+        selectedIds=[string[]]@(if($SelectedDriverIds.Length -ne 0){$SelectedDriverIds.Split([char]10)})
+        wimLength=$bridge.WimBytes;wimSha256=$bridge.WimSha256;mediaId=$bridge.MediaId
+        bridgeLength=$ExpectedRescueBridgeBytes;bridgeSha256=$ExpectedRescueBridgeSha256
+        retainedPayloadInput=$nativeInputs;verificationScope='resident fixed recipe and pre-commit payload readback'
     }
-
-    Invoke-CheckedNative `
-        -Command $dism `
-        -Arguments @(
-            "/Image:$mountRoot",
-            '/Add-Package',
-            "/PackagePath:$japaneseFontSupport"
-        ) `
-        -Operation 'WinPE日本語フォントサポートの追加'
-    Write-MediaProgress -Percent 50 -Stage 'added-japanese-font'
-
-    $payloadRoot = Join-Path $mountRoot 'YtecDiskClone'
-    $mountedApp = Join-Path $payloadRoot 'ytec-winpe-app.exe'
-    $mountedGui = Join-Path $payloadRoot 'ytec-winpe-gui.exe'
-    $mountedProjectLicense = Join-Path $payloadRoot 'LICENSE'
-    $mountedProjectNotice = Join-Path $payloadRoot 'NOTICE'
-    $mountedNotices = Join-Path $payloadRoot 'THIRD-PARTY-NOTICES.txt'
-    $mountedSbom = Join-Path $payloadRoot 'SBOM.spdx.json'
-    $mountedLicenses = Join-Path $payloadRoot 'licenses'
-    $mountedLicenseReadme = Join-Path $mountedLicenses 'README.md'
-    $mountedLineSeedLicense = Join-Path $mountedLicenses `
-        'LINE-Seed-JP-OFL-1.1.txt'
-    $mountedZstandardLicense = Join-Path $mountedLicenses `
-        'Zstandard-BSD-3-Clause.txt'
-    $mountedArgon2License = Join-Path $mountedLicenses `
-        'Argon2-Apache-2.0.txt'
-    $mountedRescueMediaMarker = Join-Path $payloadRoot `
-        'rescue-media-id.txt'
-    $mountedData = Join-Path $payloadRoot 'data'
-    $mountedDataReadme = Join-Path $mountedData 'README.txt'
-    $launchScript = Join-Path $payloadRoot 'launch.cmd'
-    $winpeshl = Join-Path $mountRoot 'Windows\System32\winpeshl.ini'
-    foreach ($reserved in @($payloadRoot, $winpeshl)) {
-        if (Test-Path -LiteralPath $reserved) {
-            throw "標準WIM内の予約先が既に存在するため上書きしません: $reserved"
-        }
+    $mediaPayloadRoot=Join-Path $mediaRoot 'YtecDiskClone'
+    $mediaMarkerPath=Join-Path $mediaPayloadRoot 'rescue-media-id.txt'
+    if([IO.File]::ReadAllText($mediaMarkerPath) -cne $rescueMediaId){throw '実媒体rootのマーカーが要求と一致しません。'}
+    $rescueMediaMarkerReport=[ordered]@{relativePath=$rescueMediaMarkerRelativePath;length=36;sha256=(Get-FileHash -LiteralPath $mediaMarkerPath).Hash}
+    $files=[ordered]@{
+        winpeApp='ytec-winpe-app.exe';winpeGui='ytec-winpe-gui.exe';projectLicense='LICENSE';projectNotice='NOTICE'
+        notices='THIRD-PARTY-NOTICES.txt';sbom='SBOM.spdx.json';licenseReadme='licenses\README.md'
+        lineSeedLicense='licenses\LINE-Seed-JP-OFL-1.1.txt';zstandardLicense='licenses\Zstandard-BSD-3-Clause.txt'
+        argon2License='licenses\Argon2-Apache-2.0.txt';dataReadme='data\README.txt'
     }
-
-    Copy-Item `
-        -LiteralPath $mediaPayloadRoot `
-        -Destination $mountRoot `
-        -Recurse
-    $mountedDataItem = Get-Item -LiteralPath $mountedData -Force
-    if (-not $mountedDataItem.PSIsContainer -or
-        ($mountedDataItem.Attributes -band
-            [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw 'WIM内のEXE隣dataは通常フォルダーである必要があります。'
-    }
-    @(
-        '@echo off',
-        'chcp 65001 >nul',
-        'echo Y-TEC WinPE read-only disk inventory',
-        '%SYSTEMDRIVE%\YtecDiskClone\ytec-winpe-app.exe --text',
-        'echo.',
-        'echo Read-only diagnostics completed. Use the Tsumugi GUI for verified clone/restore operations.'
-    ) | Set-Content -LiteralPath $launchScript -Encoding ascii
-    @(
-        '[LaunchApps]',
-        '%SYSTEMROOT%\System32\wpeinit.exe',
-        '%SYSTEMDRIVE%\YtecDiskClone\ytec-winpe-app.exe, --launch-gui-from-media'
-    ) | Set-Content -LiteralPath $winpeshl -Encoding ascii
-
-    $mountedHash = (Get-FileHash -LiteralPath $mountedApp `
-        -Algorithm SHA256).Hash
-    if ($mountedHash -ne $appReport.sha256) {
-        throw 'WIM内へコピーしたWinPEAppのSHA-256が元ファイルと一致しません。'
-    }
-    $mountedGuiHash = (Get-FileHash -LiteralPath $mountedGui `
-        -Algorithm SHA256).Hash
-    if ($mountedGuiHash -ne $guiReport.sha256) {
-        throw 'WIM内へコピーしたWinPE GUIのSHA-256が元ファイルと一致しません。'
-    }
-    $mountedThirdPartyPayload = [ordered]@{
-        projectLicense = $mountedProjectLicense
-        projectNotice = $mountedProjectNotice
-        notices = $mountedNotices
-        sbom = $mountedSbom
-        licenseReadme = $mountedLicenseReadme
-        lineSeedLicense = $mountedLineSeedLicense
-        zstandardLicense = $mountedZstandardLicense
-        argon2License = $mountedArgon2License
-    }
-    foreach ($entry in $mountedThirdPartyPayload.GetEnumerator()) {
-        Assert-RegularNonReparseFile `
-            -Path $entry.Value `
-            -Description "WIM内ライセンス資料 $($entry.Key)"
-        if ((Get-FileHash -LiteralPath $entry.Value `
-                -Algorithm SHA256).Hash -ne
-            $thirdPartyPayloadReport[$entry.Key].sha256) {
-            throw "WIM内へコピーしたライセンス資料のSHA-256が一致しません: $($entry.Key)"
-        }
-    }
-    $thirdPartyPayloadManifest = @(
-        foreach ($entry in $mountedThirdPartyPayload.GetEnumerator()) {
-            [ordered]@{
-                name = $entry.Key
-                relativePath = $entry.Value.Substring(
-                    $mountRoot.Length).TrimStart('\')
-                length = (Get-Item -LiteralPath $entry.Value).Length
-                sha256 = (Get-FileHash -LiteralPath $entry.Value `
-                    -Algorithm SHA256).Hash
-            }
-        }
-    )
-    Assert-RegularNonReparseFile `
-        -Path $mountedRescueMediaMarker `
-        -Description 'WIM内レスキュー媒体マーカー'
-    if ((Get-Item -LiteralPath $mountedRescueMediaMarker).Length -ne
-            $rescueMediaMarkerReport.length -or
-        (Get-FileHash -LiteralPath $mountedRescueMediaMarker `
-            -Algorithm SHA256).Hash -ne
-            $rescueMediaMarkerReport.sha256) {
-        throw 'WIM内と媒体ルートのレスキュー媒体マーカーが一致しません。'
-    }
-    Write-MediaProgress -Percent 62 -Stage 'verified-product-payload'
-
-    $payloadFiles = @(
-        $mountedApp,
-        $mountedGui,
-        $mountedNotices,
-        $mountedSbom,
-        $mountedLicenseReadme,
-        $mountedLineSeedLicense,
-        $mountedZstandardLicense,
-        $mountedArgon2License,
-        $mountedDataReadme,
-        $mountedRescueMediaMarker,
-        $launchScript,
-        $winpeshl)
-    $addedFiles = @(
-        foreach ($file in $payloadFiles) {
-            [ordered]@{
-                relativePath = $file.Substring($mountRoot.Length).TrimStart('\')
-                length = (Get-Item -LiteralPath $file).Length
-                sha256 = (Get-FileHash -LiteralPath $file `
-                    -Algorithm SHA256).Hash
-            }
-        }
-    )
-
-    Invoke-CheckedNative `
-        -Command $dism `
-        -Arguments @(
-            '/Unmount-Image',
-            "/MountDir:$mountRoot",
-            '/Commit',
-            '/CheckIntegrity'
-        ) `
-        -Operation 'WinPE boot.wimのコミット'
-    $mounted = $false
+    $mediaRootProductPayloadManifest=@(foreach($entry in $files.GetEnumerator()){
+        $path=Join-Path $mediaPayloadRoot $entry.Value
+        Assert-RegularNonReparseFile -Path $path -Description 'native媒体rootの製品payload'
+        [ordered]@{name=$entry.Key;relativePath=('YtecDiskClone\'+$entry.Value);length=(Get-Item -LiteralPath $path).Length;sha256=(Get-FileHash -LiteralPath $path).Hash}
+    })
+    $thirdPartyPayloadManifest=@($mediaRootProductPayloadManifest|Where-Object {$_.name -notin @('winpeApp','winpeGui','dataReadme')})
+    $addedFiles=@($mediaRootProductPayloadManifest)+@($rescueMediaMarkerReport)
+    $uefiBootManagers=@(foreach($name in @('bootmgfw.efi','bootmgfw_EX.efi')){
+        if($name -eq 'bootmgfw_EX.efi' -and $CertificateGeneration -ne '2023CA'){continue}
+        $path=Join-Path $bootBinsRoot $name
+        Assert-MicrosoftSignature -Path $path -Description 'native保持boot manager'
+        [ordered]@{sourceRelativePath=if($name -eq 'bootmgfw.efi'){'Windows\Boot\EFI\bootmgfw.efi'}else{'Windows\Boot\EFI_EX\bootmgfw_EX.efi'}
+            length=(Get-Item -LiteralPath $path).Length;sha256=(Get-FileHash -LiteralPath $path).Hash
+            machine='AMD64';optionalHeader='PE32+';subsystem='EFI Application';microsoftSignatureVerified=$true
+            trustAnchor='native owned WIM, all in-mount aliases, original source identity and full readback'}
+    })
     Write-MediaProgress -Percent 74 -Stage 'committed-wim'
-} catch {
-    if ($mounted) {
-        & $dism '/Unmount-Image' "/MountDir:$mountRoot" '/Discard'
-    }
-    throw
-}
-
-$stagedWimAfter = [ordered]@{
-    length = (Get-Item -LiteralPath $bootWim).Length
-    sha256 = (Get-FileHash -LiteralPath $bootWim -Algorithm SHA256).Hash
-}
-if ($stagedWimAfter.sha256 -eq $stagedWimBefore.sha256) {
-    throw 'WinPEApp追加後もboot.wimのSHA-256が変化していません。'
-}
 
 if ($BuildUsb) {
     $writeTarget = Get-VerifiedUsbTarget `
@@ -2724,6 +2643,7 @@ if ($BuildUsb) {
         stagedWimBefore = $stagedWimBefore
         addedFiles = $addedFiles
         stagedWimAfter = $stagedWimAfter
+        nativeWimRecipe = $nativeWimRecipe
         winpeApp = $appReport
         verifiedFileCount = $verifiedFiles.Count
         verifiedFiles = $verifiedFiles
@@ -2780,6 +2700,7 @@ $manifest = [ordered]@{
     stagedWimBefore = $stagedWimBefore
     addedFiles = $addedFiles
     stagedWimAfter = $stagedWimAfter
+    nativeWimRecipe = $nativeWimRecipe
     winpeApp = $appReport
     iso = [ordered]@{
         path = $publishedIsoPath
@@ -2812,3 +2733,7 @@ if (-not [string]::IsNullOrWhiteSpace($finalIsoFullPath)) {
 
 Write-MediaProgress -Percent 100 -Stage 'completed-iso'
 Write-Output "WINPE_APP_MEDIA_PASS=$publishedManifestPath"
+
+} finally {
+    if ($bridge.IsReady) { $bridge.CloseAfterConsumers() }
+}

@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ytec::windowsapp {
 
@@ -49,8 +50,22 @@ struct ProductMediaPayloadPaths final {
   std::wstring winpe_gui;
   std::wstring powershell;
   std::wstring package_root;
+  std::wstring rescue_wim_bridge;
 };
 
+enum class RescueMediaDriverIntent : std::uint32_t {
+  no_drivers=0U, current_pc=1U, manufacturer=2U, combined=3U,
+};
+struct RescueMediaDriverSelection final {
+  RescueMediaDriverIntent intent{RescueMediaDriverIntent::no_drivers};
+  std::wstring manufacturer_root;
+  std::vector<std::string> selected_ids;
+  [[nodiscard]] bool operator==(const RescueMediaDriverSelection&) const = default;
+};
+// Bounded typed selection transport. No shell command fragments or caller
+// executable/SDK/flags are accepted.
+[[nodiscard]] clonecore::Result<std::vector<std::wstring>>
+build_rescue_media_driver_arguments(const RescueMediaDriverSelection&);
 struct RescueMediaCreationRequest final {
   RescueMediaKind kind{RescueMediaKind::iso_file};
   RescueMediaBootProfile boot_profile{
@@ -59,6 +74,7 @@ struct RescueMediaCreationRequest final {
   bool administrator{};
   std::optional<RescueUsbTargetAuthorization> usb_authorization;
   std::optional<RescueUsbDriveLetterResolution> usb_mapping;
+  RescueMediaDriverSelection driver_selection;
   RescueMediaCreationCallbacks callbacks;
 };
 
@@ -68,6 +84,7 @@ struct RescueMediaIsoExecutionRequest final {
   std::wstring final_iso_path;
   std::wstring work_root;
   ProductMediaPayloadPaths payload;
+  RescueMediaDriverSelection driver_selection;
   RescueMediaCreationCallbacks callbacks;
 };
 
@@ -78,6 +95,7 @@ struct RescueMediaUsbExecutionRequest final {
   ProductMediaPayloadPaths payload;
   RescueUsbTargetAuthorization authorization;
   RescueUsbDriveLetterResolution mapping;
+  RescueMediaDriverSelection driver_selection;
   RescueMediaCreationCallbacks callbacks;
 };
 
@@ -119,6 +137,8 @@ class IRescueMediaUsbExecutor {
 [[nodiscard]] bool matches_embedded_media_builder_identity(
     std::uint64_t length,
     std::string_view sha256) noexcept;
+[[nodiscard]] bool matches_embedded_rescue_bridge_identity(
+    std::uint64_t length,std::string_view sha256) noexcept;
 
 // Produces a bounded, display-safe diagnostic from captured PowerShell output.
 // Standard error is preferred so a failed media build does not collapse into

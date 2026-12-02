@@ -47,6 +47,8 @@ struct WinReDiagnosticRequest final {
   bool allow_mismatched_registered_location_as_cloned_source_stale{};
 };
 
+enum class WinReEnablement : std::uint8_t { unknown, disabled, enabled };
+
 struct WinReDiagnosticReport final {
   std::wstring executable_path;
   std::wstring inspected_image_path;
@@ -66,6 +68,7 @@ struct WinReDiagnosticReport final {
   bool registered_location_mismatch_classified_as_cloned_source_stale{};
   bool registered_image_present{};
   bool fallback_image_present{};
+  WinReEnablement enablement{WinReEnablement::unknown};
 };
 
 class IWinReDiagnosticService {
@@ -85,6 +88,12 @@ class IWinReDiagnosticService {
 [[nodiscard]] clonecore::Result<
     std::optional<WinReRegisteredLocation>>
 parse_reagentc_registered_location(std::string_view standard_output);
+
+// Independent of location/WIM presence. Bounded to 64 KiB of ASCII/UTF-8,
+// UTF-16LE capture, or Japanese CP932. Missing/unsupported labels yield unknown;
+// duplicate/malformed status or invalid encoding fails closed.
+[[nodiscard]] clonecore::Result<WinReEnablement>
+parse_reagentc_enablement(std::string_view standard_output);
 
 [[nodiscard]] clonecore::Result<std::vector<std::wstring>>
 build_reagentc_info_arguments(

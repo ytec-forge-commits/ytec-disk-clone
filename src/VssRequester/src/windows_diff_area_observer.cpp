@@ -205,6 +205,11 @@ class SnapshotObject final {
     reset();
     return &value_;
   }
+  [[nodiscard]] VSS_SNAPSHOT_PROP* put_snapshot() noexcept {
+    reset();
+    value_.Type = VSS_OBJECT_SNAPSHOT;
+    return &value_.Obj.Snap;
+  }
   [[nodiscard]] const VSS_OBJECT_PROP& get() const noexcept {
     return value_;
   }
@@ -276,7 +281,7 @@ struct SnapshotIdentity final {
 };
 
 clonecore::Result<SnapshotIdentity> query_and_validate_snapshot(
-    IVssSnapshotMgmt& management,
+    IVssBackupComponents& components,
     const GUID& expected_snapshot_id,
     const GUID& expected_snapshot_set_id,
     const VssDiffAreaSnapshotBinding& expected) {
@@ -287,59 +292,23 @@ clonecore::Result<SnapshotIdentity> query_and_validate_snapshot(
     return clonecore::Result<SnapshotIdentity>::failure(
         expected_provider.error());
   }
-  ComPtr<IVssEnumObject> enumeration;
-  HRESULT result = management.QuerySnapshotsByVolume(
-      const_cast<VSS_PWSZ>(expected.original_volume_guid_path.c_str()),
-      GUID_NULL,
-      enumeration.put());
-  if (FAILED(result) || enumeration.get() == nullptr) {
+  SnapshotObject object;
+  const HRESULT result = components.GetSnapshotProperties(
+      expected_snapshot_id, object.put_snapshot());
+  if (FAILED(result)) {
     return clonecore::Result<SnapshotIdentity>::failure(observer_error(
         result == VSS_E_OBJECT_NOT_FOUND
             ? clonecore::ErrorCode::identity_mismatch
             : clonecore::ErrorCode::query_failed,
-        FAILED(result) ? result : E_POINTER,
+        result,
         L"VSS差分領域Snapshot属性取得",
         result == VSS_E_OBJECT_NOT_FOUND
             ? L"監視対象Snapshotが存在しません"
-            : L"QuerySnapshotsByVolumeに失敗しました"));
+            : L"GetSnapshotPropertiesに失敗しました"));
   }
 
-  std::optional<SnapshotIdentity> identity;
-  std::size_t enumerated_count = 0U;
-  for (;;) {
-    SnapshotObject object;
-    ULONG fetched = 0U;
-    result = enumeration->Next(1U, object.put(), &fetched);
-    if (result == S_FALSE && fetched == 0U) {
-      break;
-    }
-    if (FAILED(result) || fetched != 1U || result != S_OK ||
-        object.get().Type != VSS_OBJECT_SNAPSHOT) {
-      return clonecore::Result<SnapshotIdentity>::failure(observer_error(
-          clonecore::ErrorCode::query_failed,
-          FAILED(result) ? result : E_UNEXPECTED,
-          L"VSS差分領域Snapshot列挙",
-          L"Snapshot列挙が正規の単一Snapshot要素を返しませんでした"));
-    }
-    ++enumerated_count;
-    if (enumerated_count > 4'096U) {
-      return clonecore::Result<SnapshotIdentity>::failure(observer_error(
-          clonecore::ErrorCode::verification_failed,
-          VSS_E_BAD_STATE,
-          L"VSS差分領域Snapshot列挙上限",
-          L"Source VolumeのSnapshot件数が安全上限を超えました"));
-    }
+  {
     const auto& candidate = object.get().Obj.Snap;
-    if (!IsEqualGUID(candidate.m_SnapshotId, expected_snapshot_id)) {
-      continue;
-    }
-    if (identity.has_value()) {
-      return clonecore::Result<SnapshotIdentity>::failure(observer_error(
-          clonecore::ErrorCode::identity_mismatch,
-          VSS_E_BAD_STATE,
-          L"VSS差分領域Snapshot一意性検証",
-          L"同じSnapshot IDが一意に列挙されませんでした"));
-    }
 
     const std::wstring original =
         candidate.m_pwszOriginalVolumeName == nullptr
@@ -349,7 +318,8 @@ clonecore::Result<SnapshotIdentity> query_and_validate_snapshot(
         candidate.m_pwszSnapshotDeviceObject == nullptr
         ? L""
         : std::wstring(candidate.m_pwszSnapshotDeviceObject);
-    if (!IsEqualGUID(candidate.m_SnapshotSetId, expected_snapshot_set_id) ||
+    if (!IsEqualGUID(candidate.m_SnapshotId, expected_snapshot_id) ||
+        !IsEqualGUID(candidate.m_SnapshotSetId, expected_snapshot_set_id) ||
         guid_is_null(candidate.m_ProviderId) ||
         !IsEqualGUID(candidate.m_ProviderId, expected_provider.value()) ||
         candidate.m_tsCreationTimestamp != expected.creation_timestamp ||
@@ -365,7 +335,7 @@ clonecore::Result<SnapshotIdentity> query_and_validate_snapshot(
           L"VSS差分領域Snapshot Identity検証",
           L"Snapshot属性が固定済みSet、Source Volume、デバイス、または作成済み状態と一致しません"));
     }
-    identity = SnapshotIdentity{
+    return clonecore::Result<SnapshotIdentity>::success(SnapshotIdentity{
         .snapshot_id = candidate.m_SnapshotId,
         .snapshot_set_id = candidate.m_SnapshotSetId,
         .provider_id = candidate.m_ProviderId,
@@ -374,18 +344,9 @@ clonecore::Result<SnapshotIdentity> query_and_validate_snapshot(
         .attributes = candidate.m_lSnapshotAttributes,
         .creation_timestamp = candidate.m_tsCreationTimestamp,
         .state = candidate.m_eStatus,
-    };
+    });
   }
 
-  if (!identity.has_value()) {
-    return clonecore::Result<SnapshotIdentity>::failure(observer_error(
-        clonecore::ErrorCode::identity_mismatch,
-        VSS_E_OBJECT_NOT_FOUND,
-        L"VSS差分領域Snapshot存在検証",
-        L"固定済みSource Volumeに監視対象Snapshotが存在しません"));
-  }
-  return clonecore::Result<SnapshotIdentity>::success(
-      std::move(*identity));
 }
 
 bool same_snapshot_identity(
@@ -1027,6 +988,27 @@ WindowsVssDiffAreaObserver::observe(
           L"Snapshot属性のread-only management query境界を作成できません"));
     }
 
+    // QuerySnapshotsByVolume is reserved for system use. Query the exact
+    // bound snapshot through the documented requester API instead. This
+    // reader never creates or deletes a snapshot; the owning backend retains
+    // its backup context and lifetime. ALL exposes existing contexts only.
+    ComPtr<IVssBackupComponents> properties_reader;
+    HRESULT reader_result = CreateVssBackupComponents(properties_reader.put());
+    if (SUCCEEDED(reader_result) && properties_reader.get() != nullptr) {
+      reader_result = properties_reader->InitializeForBackup(nullptr);
+      if (SUCCEEDED(reader_result)) {
+        reader_result = properties_reader->SetContext(VSS_CTX_ALL);
+      }
+    }
+    if (FAILED(reader_result) || properties_reader.get() == nullptr) {
+      return clonecore::Result<
+          std::vector<VssDiffAreaObservation>>::failure(observer_error(
+          clonecore::ErrorCode::query_failed,
+          FAILED(reader_result) ? reader_result : E_POINTER,
+          L"VSS差分領域Snapshot属性reader初期化",
+          L"公開APIによるread-only Snapshot属性queryを初期化できません"));
+    }
+
     std::vector<VssDiffAreaObservation> observations;
     observations.reserve(binding.snapshots.size());
     for (std::size_t index = 0U; index < binding.snapshots.size(); ++index) {
@@ -1041,7 +1023,7 @@ WindowsVssDiffAreaObserver::observe(
             source_before.error());
       }
       auto snapshot_before = query_and_validate_snapshot(
-          *management.get(),
+          *properties_reader.get(),
           snapshot_id,
           snapshot_set_id.value(),
           expected);
@@ -1064,7 +1046,7 @@ WindowsVssDiffAreaObserver::observe(
       }
 
       auto snapshot_after = query_and_validate_snapshot(
-          *management.get(),
+          *properties_reader.get(),
           snapshot_id,
           snapshot_set_id.value(),
           expected);

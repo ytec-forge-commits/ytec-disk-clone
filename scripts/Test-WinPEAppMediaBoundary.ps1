@@ -1,7 +1,31 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    [string]$BuildRoot = ''
+)
+$ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repoRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
+    $BuildRoot = Join-Path $repoRoot 'out\build\resume-20261201-vm-static'
+}
+$BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
+$diagnosticPath = Join-Path $BuildRoot 'src\MediaBuilder\ytec-winpe-environment.exe'
+$winpeAppPath = Join-Path $BuildRoot 'src\WinPEApp\ytec-winpe-app.exe'
+$winpeGuiPath = Join-Path $BuildRoot 'src\WinPEApp\ytec-winpe-gui.exe'
+$bridgePath = Join-Path $BuildRoot 'src\MediaBuilder\ytec-rescue-wim-bridge.dll'
+foreach ($file in @($diagnosticPath,$winpeAppPath,$winpeGuiPath,$bridgePath)) {
+    if (-not [IO.File]::Exists($file)) { throw "現在の媒体用buildに必要なファイルがありません: $file" }
+}
+$bridgeItem = Get-Item -LiteralPath $bridgePath
+$bridgeSha256 = (Get-FileHash -LiteralPath $bridgePath -Algorithm SHA256).Hash
+$mediaBuild = @{
+    DiagnosticPath = $diagnosticPath
+    WinPEAppPath = $winpeAppPath
+    WinPEGuiPath = $winpeGuiPath
+    RescueBridgePath = $bridgePath
+    ExpectedRescueBridgeBytes = [UInt64]$bridgeItem.Length
+    ExpectedRescueBridgeSha256 = $bridgeSha256
+}
 $scriptPath = Join-Path $PSScriptRoot 'New-WinPEAppValidationMedia.ps1'
 $elevatedWrapper = Join-Path $PSScriptRoot 'Invoke-WinPEAppMediaElevated.ps1'
 $activeMediaHeader = Join-Path $repoRoot `
@@ -35,34 +59,6 @@ foreach ($requiredSafetyMarker in @(
         'sourceHashBefore -ne $sourceHashAfter')) {
     if (-not $builderSource.Contains($requiredSafetyMarker)) {
         throw "WIM投影ファイル検証の安全条件がありません: $requiredSafetyMarker"
-    }
-}
-
-foreach ($requiredThirdPartyPayloadMarker in @(
-        "'LICENSE'",
-        "'NOTICE'",
-        "'THIRD-PARTY-NOTICES.txt'",
-        "'SBOM.spdx.json'",
-        "'licenses\README.md'",
-        "'LINE-Seed-JP-OFL-1.1.txt'",
-        "'Zstandard-BSD-3-Clause.txt'",
-        "'Argon2-Apache-2.0.txt'",
-        '$thirdPartyPayloadReport[$entry.Key].sha256',
-        'thirdPartyPayload = $thirdPartyPayloadManifest')) {
-    if (-not $builderSource.Contains($requiredThirdPartyPayloadMarker)) {
-        throw "WinPE自己作成payloadのライセンス境界がありません: $requiredThirdPartyPayloadMarker"
-    }
-}
-
-foreach ($requiredPersistentPayloadMarker in @(
-        '$mediaPayloadData = Join-Path $mediaPayloadRoot ''data''',
-        '$mountedData = Join-Path $payloadRoot ''data''',
-        'mediaRootProductPayload = $mediaRootProductPayloadManifest',
-        'USB media keeps active.checkpoint across reboot.',
-        'ISO/CD-ROM media does not support persistent resume.',
-        '%SYSTEMDRIVE%\YtecDiskClone\ytec-winpe-app.exe, --launch-gui-from-media')) {
-    if (-not $builderSource.Contains($requiredPersistentPayloadMarker)) {
-        throw "WinPEのEXE隣persistent data／媒体root launcher契約がありません: $requiredPersistentPayloadMarker"
     }
 }
 
@@ -515,8 +511,6 @@ Assert-Rejected `
     -OutputRoot $env:TEMP `
     -ExpectedMessage '既存の出力先'
 
-$diagnosticPath = Join-Path $repoRoot `
-    'out\build\msvc-x64\src\MediaBuilder\ytec-winpe-environment.exe'
 $diagnosticText = (& $diagnosticPath --json | Out-String)
 $diagnosticExit = $LASTEXITCODE
 try {
@@ -705,7 +699,7 @@ $usbPreflightOutput = Join-Path $env:LOCALAPPDATA `
 if ($adkReady) {
 $preflightOutput = Join-Path $env:LOCALAPPDATA `
     ('YTEC\ytec-disk-clone\preflight-only\' + [guid]::NewGuid().ToString('N'))
-$result = & $scriptPath -OutputRoot $preflightOutput
+$result = & $scriptPath -OutputRoot $preflightOutput @mediaBuild
 if ($result -notlike 'WINPE_APP_MEDIA_PREFLIGHT_PASS=*') {
     throw "事前検証の成功マーカーがありません: $result"
 }
@@ -776,12 +770,7 @@ $explicitIso = Join-Path $env:TEMP `
 $explicitResult = & $scriptPath `
     -OutputRoot $explicitOutput `
     -FinalIsoPath $explicitIso `
-    -DiagnosticPath (Join-Path $repoRoot `
-        'out\build\msvc-x64\src\MediaBuilder\ytec-winpe-environment.exe') `
-    -WinPEAppPath (Join-Path $repoRoot `
-        'out\build\msvc-x64-vm\src\WinPEApp\ytec-winpe-app.exe') `
-    -WinPEGuiPath (Join-Path $repoRoot `
-        'out\build\msvc-x64-vm\src\WinPEApp\ytec-winpe-gui.exe')
+    @mediaBuild
 if ($explicitResult -notlike 'WINPE_APP_MEDIA_PREFLIGHT_PASS=*') {
     throw "製品配置事前検証の成功マーカーがありません: $explicitResult"
 }
@@ -815,7 +804,7 @@ $usbPreflightResult = & $scriptPath `
         'FAEA8977FDFD7359207E3F4935AFE1542F59329B93F1089737517D7F0B00DBDD' `
     -UsbOperation Initialize `
     -UsbDataFileSystem NTFS `
-    -BuildUsb
+    -BuildUsb @mediaBuild
 if ($usbPreflightResult -notlike
         'WINPE_APP_MEDIA_PREFLIGHT_PASS=*') {
     throw "USB事前検証の成功マーカーがありません: $usbPreflightResult"

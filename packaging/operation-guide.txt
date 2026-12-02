@@ -28,8 +28,9 @@ Y-TEC Tsumugi Drive 1.0.0-internal-beta 操作ガイド（公開前検証候補�
 1. コピー元を選びます。
 2. 消去してよいコピー先を選びます。RAWに限らず、既存の基本GPT／MBRや
    NTFS等がある新品SSDも候補にできます。
-3. この開発候補の直接クローンは通常モードを使用します。縮小移行は準備中表示となり、
-   この画面からディスクへ書き込みません。
+3. 通常または縮小移行と区画・容量設定を選びます。縮小はコピー先内の専用領域へ
+   一時WIMを作成し、容量不足時はコピー先を未完成・offlineにして停止します。
+   全構成の製品受入は未完了です。
 4. モデル、容量、接続方式、シリアル末尾、パーティション図、消去内容を確認し、
    大文字「OK」を入力します。
 5. 実行直前の再識別に合格した場合だけ、コピー先を未完了状態にして転送します。
@@ -111,3 +112,94 @@ BCDはMicrosoft署名済みBCDBootの新規再構築を使い、退避、読戻�
 
 ディスクイメージ、完全シリアル、BitLocker回復キー、パスワード、Windows製品キー、
 個人ファイルを送らないでください。
+
+English - operation guide for the pre-release candidate
+======================================================
+
+Important: this guide describes the intended 1.0.0 workflow. Complete integration,
+VM regression and representative hardware acceptance are pending. Unless the
+maintainer has explicitly designated and hashed a hardware-test candidate, do not
+use it with important data, production systems or your only backup. No scheduled
+job workflow is used: select, confirm, execute and verify in the same Windows or
+PE session.
+
+1. Start on Windows
+-------------------
+1. Extract the ZIP into a normal folder; do not run inside the ZIP.
+2. Start ytec-tsumugi-drive.exe.
+3. Check the publisher and file path at startup UAC. No additional UAC is requested
+   after startup.
+Settings and logs use data beside the EXE. If unwritable, only read-only diagnostics
+are permitted; target-changing operations remain blocked.
+
+2. Clone a drive
+----------------
+1. Select the source and a target whose contents may be erased. Existing basic
+   GPT/MBR and NTFS disks may be candidates; targets need not be RAW.
+2. Choose normal or shrink migration and partition/capacity settings. Shrink uses
+   temporary WIM staging inside the target. Insufficient staging space stops with
+   the target incomplete and offline. Full configuration acceptance is pending.
+3. Check model, capacity, connection, serial suffix, partition diagram and all
+   contents to be erased. Enter uppercase OK.
+4. Transfer starts only after immediate stable re-identification. Wait for flush,
+   complete write readback and final metadata publication.
+Windows clones the VSS starting state. The application does not write the source,
+but ordinary running-Windows and VSS writes still occur. For physical source
+preservation use PE, which holds the selected source read-only at OS level.
+A system-clone result of verified/waiting for replacement does not prove booting.
+
+3. Create an image
+------------------
+1. Select a Windows or data disk and required partitions.
+2. Choose a new single .tsumugi file on NTFS or exFAT.
+3. Select normal/shrink, complete verification (default)/fast verification and
+   optional encryption.
+4. Wait for .partial creation, readback, verification and VSS cleanup. The final
+   name is published only after all required processing succeeds.
+There is no FAT32 4-GiB splitting and no recovery key for a lost image password.
+
+4. Restore an image
+-------------------
+1. Select .tsumugi and wait for complete verification through the same file handle.
+2. Choose whole-disk or individual-partition restore and the target.
+3. Check the summary and enter uppercase OK. The target remains incomplete until
+   all readback checks and final layout publication finish.
+Restoring the running Windows system disk is rejected. Boot PE and select the
+image and target again; no hidden handoff data is created.
+
+5. Repair boot
+--------------
+Select only the disk to repair. Review automatic Windows, ESP/Active, UEFI/BIOS and
+WinRE diagnostics, the repair plan and changes, then enter uppercase OK. Repair is
+limited to the required BCD, boot files, Active flag, BIOS boot code, UEFI fallback
+and WinRE. BCD rebuilding uses Microsoft-signed BCDBoot, backup, readback and
+rollback on failure. BitLocker, Secure Boot and activation are not bypassed.
+
+6. Rescue ISO/USB
+-----------------
+ADK/WinPE is not bundled. Automatic acquisition/installation is still gated, so
+this candidate cannot create media on an ADK-free PC without prior installation.
+1. Run rescue-media environment diagnostics.
+2. If missing, use the ADK installation guide/recheck and install Microsoft ADK
+   10.1.26100.2454, its matching WinPE add-on and required KB5101684 yourself.
+3. Choose ISO/USB and the recommended 2011 CA or 2023 CA.
+4. USB requires at least 8 GiB; 16 GiB is recommended. An initial or unknown USB is
+   entirely erased after the target summary and uppercase OK confirmation.
+5. Default layout: 4 GiB FAT32 boot plus remaining NTFS data. After completion,
+   check media files and SHA-256 results.
+Updating a verified Y-TEC USB preserves its data area. The entire USB from which
+PE is currently booted is excluded from clone, restore and data-recovery erase
+targets. Data recovery is separate from rescue boot-media creation.
+
+7. Pause and cancel
+-------------------
+Safe phases permit pause, resume and cancellation. Short non-cancellable phases
+such as final metadata publication display their reason. Failure/cancellation may
+leave the target offline or incomplete for protection.
+
+8. Logs and support
+-------------------
+Logs stay in data beside the EXE. Provide product version, time, operation, error
+code and minimally redacted logs when requesting support. Do not send disk images,
+full serial numbers, BitLocker recovery keys, passwords, Windows product keys or
+personal files.

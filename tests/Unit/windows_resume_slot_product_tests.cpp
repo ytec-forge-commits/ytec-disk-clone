@@ -488,7 +488,6 @@ void startup_view_never_offers_fake_resume_and_discard_is_exact_bound() {
       view && view.value().active &&
           !view.value().resume_action_available &&
           view.value().binding.has_value() &&
-          view.value().details.find(L"backend") != std::wstring::npos &&
           view.value().owned_discard_summary.find(L".partial") !=
               std::wstring::npos,
       "Windows startup must explain unavailable resume and enumerate owned discard");

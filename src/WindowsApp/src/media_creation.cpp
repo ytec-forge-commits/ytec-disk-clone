@@ -4,6 +4,7 @@
 #include "ytec/clonecore/gpt.h"
 #include "ytec/clonecore/unique_handle.h"
 #include "ytec/imageformat/sha256.h"
+#include "rescue_bridge_identity.h"
 
 #include <Windows.h>
 
@@ -57,6 +58,33 @@ Error media_error(
       .operation = std::move(operation),
       .message = std::move(message),
   };
+}
+
+Status validate_driver_selection(const RescueMediaDriverSelection& selection) {
+  const auto intent=static_cast<std::uint32_t>(selection.intent);
+  const auto invalid=[] {return Status::failure(media_error(ErrorCode::invalid_argument,
+      ERROR_INVALID_PARAMETER,L"レスキュー媒体のドライバー選択",
+      L"追加方法、メーカーINFフォルダーと明示選択が一致しません。選択を確認してください"));};
+  if(intent>3U||(intent==0U)!=selection.selected_ids.empty()||selection.selected_ids.size()>64U){return invalid();}
+  if(intent<2U){if(!selection.manufacturer_root.empty()){return invalid();}}
+  else{
+    if(selection.manufacturer_root.empty()||selection.manufacturer_root.size()>32767U){return invalid();}
+    const std::filesystem::path root=selection.manufacturer_root;
+    const auto drive=root.root_name().native();
+    if(!root.is_absolute()||root==root.root_path()||drive.size()!=2U||drive[1]!=L':'||
+        !((drive[0]>=L'A'&&drive[0]<=L'Z')||(drive[0]>=L'a'&&drive[0]<=L'z'))){return invalid();}
+    for(const auto& part:root){const auto text=part.native();
+      if(part==L"."||part==L".."||(part!=root.root_name()&&text.find(L':')!=std::wstring::npos)||
+          std::any_of(text.begin(),text.end(),[](wchar_t ch){return ch<32;})){return invalid();}}
+  }
+  std::size_t bytes{};
+  for(std::size_t index=0U;index<selection.selected_ids.size();++index){const auto& id=selection.selected_ids[index];
+    if(id.empty()||id.size()>128U||std::any_of(id.begin(),id.end(),[](char ch){return ch<33||ch>126;})||
+        std::find(selection.selected_ids.begin(),selection.selected_ids.begin()+static_cast<std::ptrdiff_t>(index),id)!=
+            selection.selected_ids.begin()+static_cast<std::ptrdiff_t>(index)){return invalid();}
+    bytes+=id.size()+(index==0U?0U:1U);
+  }
+  return bytes<=16384U?clonecore::success_status():invalid();
 }
 
 void report_progress(
@@ -652,11 +680,32 @@ std::wstring decode_process_output(const std::string_view output) {
   return decoded;
 }
 
+Status verify_resident_bridge_payload(const ProductMediaPayloadPaths& payload) {
+  const auto regular=require_regular_non_reparse_file(payload.rescue_wim_bridge,L"製品WIM作成DLL");
+  if(!regular){return regular;}
+  const auto identity=hash_file(payload.rescue_wim_bridge);
+  if(!identity){return Status::failure(identity.error());}
+  if(!matches_embedded_rescue_bridge_identity(identity.value().first,identity.value().second)){
+    return Status::failure(media_error(ErrorCode::verification_failed,ERROR_INVALID_DATA,L"製品WIM作成DLLの完全性検証",
+        L"同梱DLLがビルド時の照合値と一致しません。公式パッケージを取り直してください"));
+  }
+  return clonecore::success_status();
+}
+void append_resident_bridge_arguments(std::vector<std::wstring>& arguments,
+    const ProductMediaPayloadPaths& payload,const std::vector<std::wstring>& driver_arguments) {
+  arguments.insert(arguments.end(),driver_arguments.begin(),driver_arguments.end());
+  arguments.insert(arguments.end(),{L"-RescueBridgePath",payload.rescue_wim_bridge,
+      L"-ExpectedRescueBridgeBytes",std::to_wstring(bridge_identity::bytes),L"-ExpectedRescueBridgeSha256",
+      std::wstring(bridge_identity::sha256.begin(),bridge_identity::sha256.end())});
+}
+
 class WindowsRescueMediaIsoExecutor final
     : public IRescueMediaIsoExecutor {
  public:
   Result<RescueMediaCreationReport> execute(
       const RescueMediaIsoExecutionRequest& request) override {
+    const auto driver_arguments=build_rescue_media_driver_arguments(request.driver_selection);
+    if(!driver_arguments){return Result<RescueMediaCreationReport>::failure(driver_arguments.error());}
     if (!current_process_is_elevated()) {
       return Result<RescueMediaCreationReport>::failure(media_error(
           ErrorCode::access_denied,
@@ -698,6 +747,8 @@ class WindowsRescueMediaIsoExecutor final
           L"同梱MediaBuilderの長さまたはSHA-256がビルド時の監査値と一致しません"));
     }
 
+    const auto bridge_verified=verify_resident_bridge_payload(request.payload);
+    if(!bridge_verified){return Result<RescueMediaCreationReport>::failure(bridge_verified.error());}
     report_progress(
         request.callbacks,
         RescueMediaCreationStage::verifying_product_payload,
@@ -727,7 +778,7 @@ class WindowsRescueMediaIsoExecutor final
                 RescueMediaBootProfile::windows_uefi_2023_ca
             ? L"2023CA"
             : L"2011CA";
-    const std::vector<std::wstring> arguments{
+    std::vector<std::wstring> arguments{
         L"-NoLogo",
         L"-NoProfile",
         L"-NonInteractive",
@@ -751,7 +802,8 @@ class WindowsRescueMediaIsoExecutor final
         request.payload.winpe_gui,
         L"-BuildMedia",
     };
-    auto runner = bootrepair::make_windows_process_runner(
+    append_resident_bridge_arguments(arguments,request.payload,driver_arguments.value());
+    auto runner = bootrepair::make_windows_servicing_process_runner(
         kMediaBuildTimeoutMilliseconds);
     std::string pending_progress;
     const auto process = runner->run_streamed(
@@ -826,6 +878,8 @@ class WindowsRescueMediaUsbExecutor final
  public:
   Result<RescueMediaCreationReport> execute(
       const RescueMediaUsbExecutionRequest& request) override {
+    const auto driver_arguments=build_rescue_media_driver_arguments(request.driver_selection);
+    if(!driver_arguments){return Result<RescueMediaCreationReport>::failure(driver_arguments.error());}
     if (!current_process_is_elevated()) {
       return Result<RescueMediaCreationReport>::failure(media_error(
           ErrorCode::access_denied,
@@ -987,7 +1041,7 @@ class WindowsRescueMediaUsbExecutor final
     const std::wstring canonical_layout_digest_argument(
         canonical_layout_digest_hex.begin(),
         canonical_layout_digest_hex.end());
-    const std::vector<std::wstring> arguments{
+    std::vector<std::wstring> arguments{
         L"-NoLogo",
         L"-NoProfile",
         L"-NonInteractive",
@@ -1026,7 +1080,10 @@ class WindowsRescueMediaUsbExecutor final
         L"-BuildUsb",
         L"-BuildMedia",
     };
-    auto runner = bootrepair::make_windows_process_runner(
+    const auto bridge_verified=verify_resident_bridge_payload(request.payload);
+    if(!bridge_verified){return Result<RescueMediaCreationReport>::failure(bridge_verified.error());}
+    append_resident_bridge_arguments(arguments,request.payload,driver_arguments.value());
+    auto runner = bootrepair::make_windows_servicing_process_runner(
         kMediaBuildTimeoutMilliseconds);
     std::string pending_progress;
     const auto process = runner->run_streamed(
@@ -1144,6 +1201,14 @@ bool matches_embedded_media_builder_identity(
       });
 }
 
+bool matches_embedded_rescue_bridge_identity(std::uint64_t length,std::string_view sha256) noexcept {
+  if(length!=bridge_identity::bytes||sha256.size()!=bridge_identity::sha256.size()){return false;}
+  return std::equal(sha256.begin(),sha256.end(),bridge_identity::sha256.begin(),[](char a,char b){
+    const auto upper=[](char ch){return ch>='a'&&ch<='f'?static_cast<char>(ch-('a'-'A')):ch;};
+    return upper(a)==upper(b);
+  });
+}
+
 Result<wchar_t> parse_media_builder_usb_drive_marker(
     const std::string_view standard_output) {
   constexpr std::string_view kMarker =
@@ -1233,9 +1298,26 @@ std::wstring format_media_builder_failure_message(
   }
 }
 
+Result<std::vector<std::wstring>> build_rescue_media_driver_arguments(const RescueMediaDriverSelection& selection) {
+  const auto valid=validate_driver_selection(selection);
+  if(!valid){return Result<std::vector<std::wstring>>::failure(valid.error());}
+  std::vector<std::wstring> arguments{L"-DriverIntent",std::to_wstring(static_cast<std::uint32_t>(selection.intent))};
+  if(!selection.selected_ids.empty()){
+    std::wstring ids;
+    for(const auto& id:selection.selected_ids){if(!ids.empty()){ids.push_back(L'\n');}ids.append(id.begin(),id.end());}
+    arguments.push_back(L"-SelectedDriverIds");arguments.push_back(std::move(ids));
+  }
+  if(!selection.manufacturer_root.empty()){
+    arguments.push_back(L"-ManufacturerRoot");arguments.push_back(selection.manufacturer_root);
+  }
+  return Result<std::vector<std::wstring>>::success(std::move(arguments));
+}
+
 Result<RescueMediaCreationReport> execute_rescue_media_creation(
     const RescueMediaCreationRequest& request,
     const RescueMediaCreationDependencies& dependencies) {
+  const auto valid_selection=validate_driver_selection(request.driver_selection);
+  if(!valid_selection){return Result<RescueMediaCreationReport>::failure(valid_selection.error());}
   const Status valid_dependencies =
       validate_dependencies(dependencies, request.kind);
   if (!valid_dependencies) {
@@ -1438,6 +1520,7 @@ Result<RescueMediaCreationReport> execute_rescue_media_creation(
         .payload = payload.value(),
         .authorization = authorization,
         .mapping = verified_mapping.value(),
+        .driver_selection = request.driver_selection,
         .callbacks = request.callbacks,
     };
     auto report = dependencies.usb_executor->execute(execution);
@@ -1519,6 +1602,7 @@ Result<RescueMediaCreationReport> execute_rescue_media_creation(
       .final_iso_path = request.final_iso_path,
       .work_root = work_root.value(),
       .payload = payload.value(),
+      .driver_selection = request.driver_selection,
       .callbacks = request.callbacks,
   };
   auto report = dependencies.iso_executor->execute(execution);
@@ -1567,14 +1651,16 @@ resolve_product_media_payload_paths_with_windows_apis() {
       .winpe_gui = package_root + L"\\winpe\\ytec-winpe-gui.exe",
       .powershell = powershell.value(),
       .package_root = package_root,
+      .rescue_wim_bridge = package_root + L"\\tools\\ytec-rescue-wim-bridge.dll",
   };
-  const std::array<std::pair<const std::wstring*, std::wstring_view>, 5U>
+  const std::array<std::pair<const std::wstring*, std::wstring_view>, 6U>
       required{{
           {&paths.builder_script, L"製品MediaBuilderスクリプト"},
           {&paths.environment_diagnostic, L"製品ADK診断CLI"},
           {&paths.winpe_cli, L"製品WinPE CLI"},
           {&paths.winpe_gui, L"製品WinPE GUI"},
           {&paths.powershell, L"Windows PowerShell"},
+          {&paths.rescue_wim_bridge, L"製品WIM作成DLL"},
       }};
   for (const auto& [path, description] : required) {
     const Status regular =

@@ -817,21 +817,25 @@ make_windows_resume_slot_startup_view_impl(
         binding.error());
   }
   const auto& checkpoint = record->checkpoint.checkpoint;
+  auto restore_review=make_windows_restore_resume_review_v1(*record);
+  if(!restore_review){return clonecore::Result<WindowsResumeSlotStartupView>::failure(restore_review.error());}
   std::wstring details =
       L"前回の中断処理: " + capability_label(record->capability) +
       L"\n検証済み進捗: " +
       std::to_wstring(checkpoint.verified_work_bytes) + L" / " +
       std::to_wstring(checkpoint.expected_work_bytes) + L" bytes" +
-      L"\n\nこのWindows製品には、この永続checkpointを実行へ接続する"
-      L"review済みresume backendがありません。再開操作は表示せず、"
-      L"checkpointをそのまま残すか、完全bindingが再確認できたアプリ所有物だけを破棄できます。";
+      (restore_review.value()
+        ? L"\n\n同じイメージと復元先を選び直し、消去内容と大文字OKを再確認してから再開できます。"
+        : L"\n\nこの中断処理はWindows画面から再開できません。記録を残すか、確認できたアプリ所有物だけを破棄できます。");
   return clonecore::Result<WindowsResumeSlotStartupView>::success({
       .active = true,
-      .resume_action_available = false,
+      .resume_action_available = restore_review.value().has_value(),
       .title = L"前回の中断処理を確認してください",
       .details = std::move(details),
       .owned_discard_summary = owned_discard_summary(record.value()),
       .binding = binding.take_value(),
+      .restore_review = restore_review.take_value(),
+      .restore_record = record,
   });
 }
 

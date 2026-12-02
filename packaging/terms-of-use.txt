@@ -84,3 +84,76 @@ Y-TECが明示的に認定した場合を除きY-TEC公式ビルドではなく�
 免責および適用法令について、人間による最終法務レビューを行う必要があります。
 本ドラフトを、専門家による法的助言または正式版の確定済み利用規約として扱わないで
 ください。
+
+English - pre-release terms and important information
+====================================================
+
+Document status
+---------------
+This is a draft for a pre-release validation candidate, pending final human legal
+review. Representative hardware tests, public distribution audit, signing and
+other final checks are incomplete. Do not use this candidate with important data,
+production systems, everyday business operations, your only backup or other
+production purposes. This is a personally developed open-source project released
+under the Y-TEC name, not company/employer internal software.
+
+This document does not modify Apache License 2.0 in LICENSE or applicable
+third-party licenses, nor add restrictions to their permitted use, modification,
+copying or redistribution of source/object forms. If descriptions conflict,
+LICENSE and each applicable third-party license govern copyright permissions.
+
+Safety during evaluation
+------------------------
+Use isolated test environments and disposable test media only. Before operation,
+create a backup on separate media and verify recovery from it. Do not rely on this
+product as your only backup. Confirmed clone/restore targets and initial/unknown
+rescue USBs lose their existing contents. Check model, capacity, connection,
+serial suffix and partition diagram; stop immediately if the wrong target may
+have been selected. A success display does not guarantee boot after replacement,
+hardware compatibility, business continuity or data recovery.
+
+Windows, Microsoft materials and activation
+------------------------------------------
+The product grants, transfers or sublicenses no Windows or other software rights.
+It does not bypass activation, BitLocker, Secure Boot, UAC, Microsoft signatures
+or other protections. Windows ADK, Windows PE, WIM, ISO, CAB and Microsoft tools
+are not bundled. Users must obtain/manage required materials from Microsoft's
+official sources under Microsoft's terms in an eligible environment. The product
+never accepts those terms on their behalf.
+
+Open source, official builds and trademarks
+-----------------------------------------
+Third-party builds, modification, forks and redistribution are permitted under
+Apache-2.0 and applicable third-party licenses. Unless expressly certified by
+Y-TEC, third-party-created/modified/redistributed artifacts are not official
+Y-TEC builds and carry no Y-TEC operational or quality guarantee, support or
+approval. Clearly identify names, presentation, distribution source and changes
+to avoid confusion with official builds. See TRADEMARKS.md. This distinction
+does not restrict Apache-2.0 use, modification or redistribution rights.
+
+Privacy and network activity
+----------------------------
+Read the included privacy/network document for storage locations, possible log
+content, external communication and user controls. Do not send disk images,
+recovery keys, passwords, product keys, credentials, personal information or
+unredacted logs to public issues or third parties.
+
+Warranty, liability and support
+------------------------------
+As stated in Apache License 2.0 Sections 7 and 8, the product is provided AS IS,
+except where applicable law requires otherwise or separately agreed in writing.
+No express or implied warranty is provided for merchantability, fitness for a
+particular purpose, non-infringement, data preservation, boot success,
+compatibility or other matters. To the extent permitted by applicable law, users
+assess suitability for use, evaluation and redistribution and manage the risks.
+The candidate offers no response/recovery/fix deadlines or other SLA, continued
+availability, individual support, compensation or vulnerability bounty program.
+Report security issues privately using the included security-reporting document.
+
+Human review before public release
+---------------------------------
+Before official binaries are published, Y-TEC must complete human legal review of
+this draft, Apache-2.0 consistency, third-party licenses, trademarks, Visual
+Studio/Build Tools eligibility, operator details, contacts, disclaimers and
+applicable law. This draft is neither professional legal advice nor finalized
+stable-release terms.

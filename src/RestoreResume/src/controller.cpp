@@ -1,4 +1,4 @@
-#include "ytec/winpeapp/direct_image_restore_resume.h"
+#include "ytec/restoreresume/controller.h"
 
 #include "ytec/imageformat/sha256.h"
 
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace ytec::winpeapp {
+namespace ytec::restoreresume {
 namespace {
 
 clonecore::Error resume_error(
@@ -554,6 +554,7 @@ clonecore::Result<DerivedResumePlan> derive_resume_plan(
     const DirectImageRestoreResumeEvidence& evidence,
     const DirectImageRestoreResumeStorageProof& storage,
     const operationcore::OperationId& operation_id,
+    const operationcore::OperationEnvironment environment,
     const std::optional<operationcore::ResumeSlotRecord>& existing) {
   const auto& image = evidence.image;
   const bool exact =
@@ -766,7 +767,7 @@ clonecore::Result<DerivedResumePlan> derive_resume_plan(
         .schema_version = operationcore::kOperationPlanSchemaVersion,
         .operation_id = operation_id,
         .kind = operationcore::OperationKind::image_restore,
-        .environment = operationcore::OperationEnvironment::winpe,
+        .environment = environment,
         .source = std::nullopt,
         .target = std::move(plan_target),
         .expected_work_bytes = logical_bytes,
@@ -1009,6 +1010,14 @@ control_direct_image_restore_resume_v1(
     const DirectImageRestoreRequest& request,
     const DirectImageRestoreResumeCommand& command,
     const DirectImageRestoreResumeDependencies& dependencies) {
+  if (command.environment != operationcore::OperationEnvironment::windows &&
+      command.environment != operationcore::OperationEnvironment::winpe) {
+    return failure<DirectImageRestoreResumeOutcome>(
+        clonecore::ErrorCode::invalid_argument,
+        ERROR_INVALID_PARAMETER,
+        L"復元Resume実行環境",
+        L"WindowsまたはWinPEの実行環境を安全に識別できません");
+  }
   if (command.action == DirectImageRestoreResumeAction::cancel) {
     return clonecore::Result<DirectImageRestoreResumeOutcome>::success({
         .kind = DirectImageRestoreResumeOutcomeKind::cancelled,
@@ -1030,6 +1039,15 @@ control_direct_image_restore_resume_v1(
   }
   std::optional<operationcore::ResumeSlotRecord> existing =
       inspected.take_value();
+  if (existing &&
+      command.action == DirectImageRestoreResumeAction::resume_existing &&
+      existing->checkpoint.checkpoint.environment != command.environment) {
+    return failure<DirectImageRestoreResumeOutcome>(
+        clonecore::ErrorCode::identity_mismatch,
+        ERROR_DEVICE_REINITIALIZATION_NEEDED,
+        L"復元Resume実行環境",
+        L"中断時と現在のWindows／WinPE実行環境が一致しません");
+  }
   std::optional<operationcore::ResumeSlotBinding> existing_binding;
   if (existing) {
     auto binding = operationcore::make_resume_slot_binding(*existing);
@@ -1204,7 +1222,8 @@ control_direct_image_restore_resume_v1(
         L"元sector digestを持たないv1 checkpointは部分zero状態からv2へ昇格できません");
   }
   auto derived = derive_resume_plan(
-      request, evidence.value(), storage.value(), operation_id, existing);
+      request, evidence.value(), storage.value(), operation_id,
+      command.environment, existing);
   if (!derived) {
     return clonecore::Result<DirectImageRestoreResumeOutcome>::failure(
         derived.error());
@@ -1591,16 +1610,30 @@ control_direct_image_restore_resume_v1(
         L"完全再検証、prefix非再書込み、全chunk読戻し、最終layout確定、offline、またはrescue partial-loss証跡が不足しています");
   }
 
+  if (dependencies.publish_completed_layout) {
+    clonecore::Status published=clonecore::success_status();
+    try {published=dependencies.publish_completed_layout(request,report);}
+    catch (...) {
+      return failure<DirectImageRestoreResumeOutcome>(clonecore::ErrorCode::internal_error,
+          ERROR_UNHANDLED_EXCEPTION,L"復元先構成情報の公開",L"構成情報更新中の例外により中断記録を保持します");
+    }
+    if(!published){return clonecore::Result<DirectImageRestoreResumeOutcome>::failure(published.error());}
+  }
+
   DirectImageRestoreResumeOutcome outcome{
       .kind = DirectImageRestoreResumeOutcomeKind::
           completed_checkpoint_retained,
       .existing_slot = current_binding,
       .verified_logical_bytes = final_checkpoint.verified_work_bytes,
       .verified_chunk_count = final_checkpoint.verified_chunk_count,
+      .expected_logical_bytes = derived.value().logical_bytes,
       .transfer = transferred.take_value(),
       .rescue_mode = derived.value().rescue_mode,
       .partial_loss = derived.value().partial_loss,
       .unreadable_ranges = derived.value().unreadable_ranges,
+      .boot_repair_offer_required =
+          (static_cast<std::uint32_t>(evidence.value().image.manifest.flags) &
+           static_cast<std::uint32_t>(imageformat::TsumugiManifestFlags::source_contains_windows)) != 0U,
   };
   // Allocate/copy every user-visible success field before deleting the only
   // durable recovery record. From this point onward successful cleanup uses
@@ -1617,4 +1650,4 @@ control_direct_image_restore_resume_v1(
       std::move(outcome));
 }
 
-}  // namespace ytec::winpeapp
+}  // namespace ytec::restoreresume

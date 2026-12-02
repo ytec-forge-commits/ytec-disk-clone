@@ -3,6 +3,7 @@
 #include "ytec/bootrepair/bcdboot.h"
 #include "ytec/clonecore/error.h"
 #include "ytec/clonecore/unique_handle.h"
+#include "ytec/imageformat/sha256.h"
 
 #include <Windows.h>
 #include <Msi.h>
@@ -273,6 +274,158 @@ class WindowsAdkEnvironment final : public IAdkEnvironment {
   [[nodiscard]] clonecore::Status verify_microsoft_signed_executable(
       const std::filesystem::path& path) override {
     return verifier_->verify_microsoft_signed(path.native());
+  }
+
+  [[nodiscard]] clonecore::Result<std::string> query_file_sha256(
+      const std::filesystem::path& path,
+      std::uint64_t expected_bytes) override {
+    const auto failure = [](DWORD code, std::wstring_view operation) {
+      return clonecore::Result<std::string>::failure(
+          clonecore::make_win32_error(
+              clonecore::ErrorCode::verification_failed, operation, code));
+    };
+    // ADK files are local drive paths. Reject UNC/device namespaces and ADS
+    // before opening. Directory holds also reject indirect parent paths.
+    const auto root = path.root_name().native();
+    if (!path.is_absolute() || root.size() != 2U || root[1] != L':' ||
+        !((root[0] >= L'A' && root[0] <= L'Z') ||
+          (root[0] >= L'a' && root[0] <= L'z')) ||
+        expected_bytes == 0U ||
+        expected_bytes > static_cast<std::uint64_t>(
+            std::numeric_limits<LONGLONG>::max())) {
+      return failure(ERROR_INVALID_PARAMETER, L"Validate ADK hash input");
+    }
+    for (const auto& part : path.relative_path()) {
+      if (part == L".." || part.native().find(L':') != std::wstring::npos) {
+        return failure(ERROR_INVALID_NAME, L"Validate ADK hash path");
+      }
+    }
+    if (GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED) {
+      return failure(ERROR_NOT_SUPPORTED, L"Require local ADK hash volume");
+    }
+    std::vector<clonecore::UniqueHandle> directories;
+    auto directory = path.root_path();
+    const auto parents = path.parent_path().relative_path();
+    const auto hold_directory = [&](const std::filesystem::path& candidate) {
+      clonecore::UniqueHandle held(CreateFileW(
+          candidate.c_str(), 0, FILE_SHARE_READ, nullptr,
+          OPEN_EXISTING,
+          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (!held.valid()) {
+        return clonecore::Status::failure(clonecore::make_win32_error(
+            clonecore::ErrorCode::query_failed, L"Hold ADK input directory",
+            GetLastError()));
+      }
+      BY_HANDLE_FILE_INFORMATION information{};
+      if (!GetFileInformationByHandle(held.get(), &information)) {
+        return clonecore::Status::failure(clonecore::make_win32_error(
+            clonecore::ErrorCode::query_failed, L"Identify ADK input directory",
+            GetLastError()));
+      }
+      if ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U ||
+          (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+        return clonecore::Status::failure(clonecore::make_win32_error(
+            clonecore::ErrorCode::verification_failed,
+            L"Reject indirect ADK input directory", ERROR_REPARSE_TAG_INVALID));
+      }
+      // Deny write/reparse mutation and deletion/renaming of every parent
+      // for the entire held-file read. Child files are never opened to write.
+      directories.push_back(std::move(held));
+      return clonecore::success_status();
+    };
+    auto directory_status = hold_directory(directory);
+    if (!directory_status) {
+      return clonecore::Result<std::string>::failure(directory_status.error());
+    }
+    for (const auto& part : parents) {
+      directory /= part;
+      directory_status = hold_directory(directory);
+      if (!directory_status) {
+        return clonecore::Result<std::string>::failure(directory_status.error());
+      }
+    }
+
+    clonecore::UniqueHandle handle(CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!handle.valid()) {
+      return failure(GetLastError(), L"Open held ADK hash input");
+    }
+    if (GetFileType(handle.get()) != FILE_TYPE_DISK) {
+      return failure(ERROR_INVALID_DATA, L"Reject non-disk ADK hash input");
+    }
+    BY_HANDLE_FILE_INFORMATION before{};
+    if (!GetFileInformationByHandle(handle.get(), &before)) {
+      return failure(GetLastError(), L"Identify held ADK hash input");
+    }
+    if ((before.dwFileAttributes &
+         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+          FILE_ATTRIBUTE_DEVICE)) != 0U) {
+      return failure(ERROR_REPARSE_TAG_INVALID, L"Reject indirect ADK hash input");
+    }
+    const auto actual_bytes =
+        (static_cast<std::uint64_t>(before.nFileSizeHigh) << 32U) |
+        before.nFileSizeLow;
+    if (actual_bytes != expected_bytes) {
+      return failure(ERROR_BAD_LENGTH, L"Verify pinned ADK input length");
+    }
+
+    const auto digest = imageformat::sha256_from_reader(
+        expected_bytes, 1024U * 1024U,
+        [&handle](std::uint64_t offset, std::size_t length)
+            -> clonecore::Result<std::vector<std::byte>> {
+          LARGE_INTEGER position{};
+          position.QuadPart = static_cast<LONGLONG>(offset);
+          if (!SetFilePointerEx(handle.get(), position, nullptr, FILE_BEGIN)) {
+            return clonecore::Result<std::vector<std::byte>>::failure(
+                clonecore::make_win32_error(
+                    clonecore::ErrorCode::io_failed, L"Seek held ADK input",
+                    GetLastError()));
+          }
+          std::vector<std::byte> bytes(length);
+          DWORD read{};
+          if (!ReadFile(handle.get(), bytes.data(), static_cast<DWORD>(length),
+                        &read, nullptr)) {
+            return clonecore::Result<std::vector<std::byte>>::failure(
+                clonecore::make_win32_error(
+                    clonecore::ErrorCode::io_failed, L"Read held ADK input",
+                    GetLastError()));
+          }
+          if (read != length) {
+            return clonecore::Result<std::vector<std::byte>>::failure(
+                clonecore::make_win32_error(
+                    clonecore::ErrorCode::io_failed, L"Read complete ADK input",
+                    ERROR_HANDLE_EOF));
+          }
+          return clonecore::Result<std::vector<std::byte>>::success(
+              std::move(bytes));
+        });
+    if (!digest) {
+      return clonecore::Result<std::string>::failure(digest.error());
+    }
+    BY_HANDLE_FILE_INFORMATION after{};
+    if (!GetFileInformationByHandle(handle.get(), &after)) {
+      return failure(GetLastError(), L"Re-identify held ADK hash input");
+    }
+    if (before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
+        before.nFileIndexHigh != after.nFileIndexHigh ||
+        before.nFileIndexLow != after.nFileIndexLow ||
+        before.nFileSizeHigh != after.nFileSizeHigh ||
+        before.nFileSizeLow != after.nFileSizeLow ||
+        before.dwFileAttributes != after.dwFileAttributes ||
+        CompareFileTime(&before.ftCreationTime, &after.ftCreationTime) != 0 ||
+        CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime) != 0) {
+      return failure(ERROR_INVALID_DATA, L"Reject ADK hash input drift");
+    }
+    constexpr char hexadecimal[] = "0123456789ABCDEF";
+    std::string text;
+    text.reserve(64U);
+    for (const auto byte : digest.value()) {
+      const auto value = std::to_integer<unsigned int>(byte);
+      text.push_back(hexadecimal[value >> 4U]);
+      text.push_back(hexadecimal[value & 15U]);
+    }
+    return clonecore::Result<std::string>::success(std::move(text));
   }
 
   [[nodiscard]] clonecore::Result<FileVersion> query_file_version(

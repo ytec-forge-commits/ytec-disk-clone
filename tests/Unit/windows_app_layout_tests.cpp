@@ -281,6 +281,49 @@ void verify_partition_capacity_dialog_layout(
 }  // namespace
 
 int main() {
+  const auto selection = ytec::windowsapp::calculate_clone_vertical_layout(720);
+  const auto detailed_selection = ytec::windowsapp::calculate_clone_vertical_layout(720, true);
+  check(selection.guidance_bottom > selection.guidance_top &&
+      selection.guidance_top >= selection.stepper_bottom + 8 &&
+      selection.card_top >= selection.guidance_bottom + 8,
+      "selection guidance must have its own readable band before the disk selectors");
+  check(selection.details_top >= selection.card_bottom + 12 &&
+      selection.details_bottom > selection.details_top &&
+      selection.details_bottom <= 628,
+      "collapsed details must be reachable above fixed actions at the 720 baseline");
+  check(detailed_selection.details_bottom >= selection.details_bottom + 100 &&
+      detailed_selection.combo_top == selection.combo_top &&
+      detailed_selection.card_top == selection.card_top,
+      "expanding technical details must reveal a separate body without moving disk selectors");
+  const auto short_view = ytec::windowsapp::calculate_work_area_viewport(561, 720, 0);
+  check(short_view.top == 118 && short_view.bottom == 469 &&
+      short_view.virtual_client_height == 720 && short_view.maximum_scroll == 159,
+      "short windows must expose all content through a viewport above fixed actions");
+  check(ytec::windowsapp::calculate_work_area_viewport(561, 720, 9999).scroll == 159 &&
+      ytec::windowsapp::calculate_work_area_viewport(561, 720, -10).scroll == 0,
+      "scroll requests must clamp to actual content bounds");
+  check(ytec::windowsapp::reveal_work_area_control(short_view, 570, 604) == 135,
+      "tabbing to a lower control must reveal its bottom above the fixed actions");
+  const auto scrolled = ytec::windowsapp::calculate_work_area_viewport(561, 720, 159);
+  check(ytec::windowsapp::reveal_work_area_control(scrolled, 150, 180) == 32,
+      "reverse tabbing must reveal a control above the viewport");
+  check(ytec::windowsapp::calculate_work_area_viewport(900, 720, 100).maximum_scroll == 0 &&
+      ytec::windowsapp::calculate_work_area_viewport(900, 720, 100).scroll == 0,
+      "resizing to fit all content must clear scrolling");
+  check(ytec::windowsapp::calculate_work_area_viewport(477, 1000, 9999).scroll == 523,
+      "long content at the minimum window height must remain reachable");
+  for(const int width:{964,1024,1266,1280,1600}){
+    const auto header=ytec::windowsapp::calculate_main_header_layout(width);
+    check(header.heading.width()>300&&header.heading.right+16<=header.language.left&&header.language.right+12<=header.refresh.left,
+        "heading, language and refresh must retain separate readable regions");
+  }
+  for(const int height:{477,516,561,600,681,720,900}){
+    const auto rows=ytec::windowsapp::calculate_clone_vertical_layout(height);
+    check(rows.card_top>=rows.stepper_bottom+8&&rows.combo_top>=rows.card_top+22&&rows.summary_top>=rows.combo_top+30&&
+        rows.bar_top>=rows.summary_top+20&&rows.parts_top>=rows.bar_top+18&&rows.badge_top>=rows.parts_top+22&&
+        rows.badge_top+22<=rows.card_bottom&&rows.progress_top>=rows.card_bottom+12&&height-92-rows.progress_top>=24,
+        "compact clone must preserve identity/health rows and progress above the fixed action row");
+  }
   verify_width(964);
   verify_width(1024);
   verify_width(1266);

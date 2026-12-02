@@ -48,10 +48,27 @@ struct ReadOnlyPhysicalDiskHandle final {
   std::unique_ptr<clonecore::ISourceDiskReader> reader;
 };
 
+// Pure validation of StorageDeviceProperty bytes obtained from the same
+// already-opened raw handle. Only normalized model and minimized serial
+// suffix are compared; the complete serial is never retained or logged.
+[[nodiscard]] clonecore::Status validate_opened_physical_descriptor_identity(
+    const DiskInfo& expected,
+    std::span<const std::byte> descriptor);
+
 struct VolumePartitionLocation final {
   std::uint32_t table_index{};
   std::uint64_t offset_bytes{};
 };
+
+struct PhysicalVolumeExtent final {
+  std::uint32_t disk_number{};
+  std::uint64_t offset_bytes{};
+  std::uint64_t length_bytes{};
+};
+// Bounded decoding of the native VOLUME_DISK_EXTENTS response. A RAM/non-disk
+// sentinel is never a physical disk identifier.
+[[nodiscard]] clonecore::Result<PhysicalVolumeExtent>
+decode_single_physical_volume_extent(std::span<const std::byte> bytes);
 
 // Resolves an existing local parent path to one physical disk without opening
 // it for write. Drive-letter paths only; UNC/device paths, reparse ancestors,
@@ -83,6 +100,14 @@ class IWindowsPhysicalDiskBackend {
   [[nodiscard]] virtual clonecore::Status set_source_read_only(
       const DiskInfo& disk,
       bool read_only) = 0;
+
+  // Metadata-only partition-cache invalidation; never brings the target online.
+  // Backends without this OS facility fail closed instead of claiming refresh.
+  [[nodiscard]] virtual clonecore::Status refresh_target_layout(const DiskInfo&) {
+    return clonecore::Status::failure({
+        .code=clonecore::ErrorCode::unsupported_platform,.native_code=50U,
+        .operation=L"Target layout publication",.message=L"Backend cannot refresh target layout"});
+  }
 };
 
 // Maps the exact requested single-disk partition offsets to Volume GUID paths.
@@ -94,17 +119,21 @@ query_windows_volume_bindings_by_offset(
     const DiskInfo& source_disk,
     std::span<const VolumePartitionLocation> expected_partitions);
 
+// Online exact cloning opts into recovery-volume bindings so their contents
+// join the Windows VSS set. Other existing callers retain the default scope.
 [[nodiscard]] clonecore::Result<
     std::vector<clonecore::VolumeBitmapBinding>>
 query_windows_volume_bitmap_bindings(
     const DiskInfo& source_disk,
-    const clonecore::GptDisk& source_gpt);
+    const clonecore::GptDisk& source_gpt,
+    bool include_recovery_partitions = false);
 
 [[nodiscard]] clonecore::Result<
     std::vector<clonecore::VolumeBitmapBinding>>
 query_windows_volume_bitmap_bindings(
     const DiskInfo& source_disk,
-    const clonecore::MbrDisk& source_mbr);
+    const clonecore::MbrDisk& source_mbr,
+    bool include_recovery_partitions = false);
 
 [[nodiscard]] clonecore::Result<ReidentifiedReadOnlyDisk>
 reidentify_read_only_physical_disk(
@@ -213,6 +242,15 @@ set_verified_physical_target_offline_with_windows_apis(
 
 [[nodiscard]] clonecore::Result<PhysicalTargetHandle>
 open_verified_physical_target_with_windows_apis(
+    const clonecore::StableDiskIdentity& expected_target,
+    const clonecore::TargetConfirmation& confirmation);
+
+[[nodiscard]] clonecore::Status refresh_verified_physical_target_layout(
+    const clonecore::StableDiskIdentity& expected_target,
+    const clonecore::TargetConfirmation& confirmation,
+    IDiskInventoryProvider& inventory,
+    IWindowsPhysicalDiskBackend& backend);
+[[nodiscard]] clonecore::Status refresh_verified_physical_target_layout_with_windows_apis(
     const clonecore::StableDiskIdentity& expected_target,
     const clonecore::TargetConfirmation& confirmation);
 

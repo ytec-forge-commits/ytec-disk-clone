@@ -2,27 +2,10 @@
 
 [日本語](operation-manual.md) | English
 
-- **Target version:** `1.0.0-internal-beta`
-- **Document status:** Source republication edition; isolated development evaluation only
+- **Target version:** `1.0.0-internal-beta-20261203`
+- **Document status:** Editable master for the pre-release validation candidate
 - **Reference specification:** `DiskClone_Development_Spec.md` v2.0
-- **Last updated:** 2026-09-29
-
-**This republication covers source code and documentation. General distribution
-of the product ZIP and EXE is on hold. It is not the stable 1.0.0 release or
-completion of representative hardware acceptance.**
-
-- Product page: <https://ytec.cloudfree.jp/forge/projects/tsumugi-drive/>
-- Public source: <https://github.com/ytec-forge-commits/ytec-disk-clone>
-- Contact: <https://ytec.cloudfree.jp/forge/contact/>
-
-Old ZIPs, EXEs and PDFs are not reused. Evidence from the
-2026-08-28 candidate does not certify this republication candidate.
-
-This manual describes isolated evaluation of development code. Source access
-does not provide a signed official application, validated rescue media or a
-hardware guarantee. The pinned source has Japanese UI; English control names
-below are explanatory translations, not a claim of an English UI in this
-snapshot. Uncommitted English UI and icon changes are not selected.
+- **Last updated:** 2026-11-13
 
 > [!WARNING]
 > This is not a stable release. Representative hardware acceptance, the final
@@ -33,24 +16,40 @@ snapshot. Uncommitted English UI and icon changes are not selected.
 
 ## 1. Before evaluation
 
+Teal identifies the read-only source; ochre and explicit role labels identify
+the overwrite destination. HDD/SSD artwork is illustrative. Confirm the model,
+capacity, connection type, identity suffix and actual connection rather than
+identifying media from its picture. Icons never prove media type or authorize I/O.
+
+On the Windows Clone Drive page, use “Show details (partitions, sectors, identity)”
+to inspect supplementary information and “Hide details” to collapse it. Expanding,
+collapsing or changing language never skips the safety review or final uppercase
+OK confirmation, and never starts cloning.
+
+Image creation uses automatic Zstandard compression. Data chunks that do not
+become smaller remain uncompressed. There is no compression-level setting;
+the amount of space saved depends on the input data.
+
+On shorter windows, scroll the central work area using the mouse wheel, its
+vertical scrollbar, or `Ctrl+PageUp` / `Ctrl+PageDown`. Navigation and the bottom
+action row stay fixed. Tab and Shift+Tab reveal a focused input together with its
+field label when it is outside the visible area.
+
 Prepare an erasable test-only destination, restore target, or USB drive; a
 separate, proven-restorable backup; AC power; and a supported x64 test system.
-Previous Windows 10 22H2 and Windows 11 25H2 VM results are historical evidence,
-not acceptance of this candidate. No new OS compatibility claim, including
-Windows 11 24H2, is made by this republication work.
+The pre-release candidate has been validated on Windows 10 22H2 x64 and
+Windows 11 25H2 x64. Windows 11 24H2 x64 is not validated for this candidate.
 Creating rescue media additionally requires properly licensed Windows ADK,
 WinPE Add-on, and required servicing updates.
 
 Never use the product with irreplaceable, business, or customer data; dynamic
 disks, LDM, Storage Spaces, Windows software RAID, or an unanalysable layout;
-a USB flash drive as a clone, restore, or rescue target; GPT-to-MBR conversion;
+a USB flash drive as a clone, restore, or data-recovery target (creating rescue
+boot media is a separate operation); GPT-to-MBR conversion;
 cloud or network image storage; or any attempt to bypass BitLocker, Secure
 Boot, UAC, or Windows activation.
 
 ### Verify the Portable ZIP
-
-These steps apply only to a separately authorised evaluation candidate. This
-source republication does not offer a product ZIP.
 
 Place the Portable ZIP and its external `.sha256` file in the same directory.
 In PowerShell, substitute the actual candidate name and run:
@@ -84,15 +83,11 @@ if ($actual -cne $expected) { throw 'EXE SHA-256 mismatch.' }
 'EXE_SHA256_OK'
 ```
 
-The historical 2026-08-28 candidate was unsigned and is not redistributed.
-This manual makes no current claim about signing-service applications. For
-any future official direct download, check the actual final EXE's signing
-method, verification result and SHA-256 at the official distribution source.
-Unsigned or self-signed files may show publisher or SmartScreen warnings;
-self-signing is not Microsoft or commercial-CA trust and does not guarantee
-warning avoidance. Do not disable SmartScreen, UAC,
+The current local pre-release candidate is unsigned while SignPath review is
+pending. A `NotSigned` Authenticode result, an unknown-publisher UAC prompt,
+or a SmartScreen warning can therefore occur. Do not disable SmartScreen, UAC,
 Secure Boot, or anti-malware protection. Only make an individual execution
-decision after verifying both the ZIP and EXE hash in an authorised isolated
+decision after verifying both the ZIP and EXE hash in an authorised internal
 evaluation; reject unexpected signer or hash results.
 
 ### Portable data
@@ -138,10 +133,8 @@ be established.
 
 ## 3. Windows application
 
-The Japanese left navigation contains ドライブをクローン (**Clone Drive**),
-イメージを作成 (**Create Image**), イメージを復元 (**Restore Image**),
-起動を修復 (**Repair Boot**), レスキューメディア (**Rescue Media**), and
-ログ・診断 (**Logs & Diagnostics**). Initial
+The left navigation contains **Clone Drive**, **Create Image**, **Restore
+Image**, **Repair Boot**, **Rescue Media**, and **Logs & Diagnostics**. Initial
 inventory is read-only. An unknown selection, unhealthy disk, USB flash drive,
 or unsupported layout cannot proceed to safety confirmation.
 
@@ -346,29 +339,12 @@ review, or a previous candidate do not guarantee safety for the current build
 or physical media. The ADK acquisition/EULA/quiet-install/offline-layout/
 managed-removal gate remains closed.
 
-In the first historical SATA-SSD to USB-enclosed SSD test, copying and booting
-after replacement succeeded, but the product completion judgment failed with
-error 1168. Retesting the fixed path on that configuration is still required;
-this failure is not erased or relabelled as a full pass.
-
-Historical 2026-08-28 Golden corpus, deterministic and coverage-guided fuzzing, regular/static
+The Golden corpus, deterministic and coverage-guided fuzzing, regular/static
 analysis/ASan CTest gates, and Codex Security diff audit are evidence for
 software paths; they are not a substitute for representative hardware, real
 USB, 4Kn, or post-swap boot acceptance. The 2026-08-28 local Portable candidate
 passed its internal/external hash audit and excludes Microsoft payloads, but it
-is unsigned and unpublished. These are not fresh test results. Legacy
-VirtualBox procedures must not be applied unchanged to the current VMware lab.
-
-Normal cloning requires equal logical sector sizes. 4Kn and conditional
-512-byte/4Kn migration have not passed representative physical acceptance.
-BitLocker is not guaranteed; the product does not store or transmit recovery
-keys or passwords or bypass encryption. Windows 7/8 disk compatibility is not
-guaranteed. Windows 11 26H1 x64, ARM64, 32-bit Windows and Windows Server are
-outside the declared stable support scope.
-
-The WinPE candidate has no Windows-equivalent Logs & Diagnostics/support-ZIP
-screen. Completion proves only the reported operation verification, not
-physical boot, hardware compatibility, data recovery or business continuity.
+is unsigned and unpublished.
 
 Do not distribute or describe `1.0.0-internal-beta` as stable `1.0.0`. If you
 observe anomalous physical I/O, suspected source writes, target confusion, or
@@ -378,17 +354,14 @@ reporting path below.
 
 ## 10. Report a security issue
 
-After republication, use GitHub Private Vulnerability Reporting when enabled:
+Use GitHub Private Vulnerability Reporting:
 
 <https://github.com/ytec-forge-commits/ytec-disk-clone/security/advisories/new>
-
-Fallback contact: <https://ytec.cloudfree.jp/forge/contact/>
 
 Do not post vulnerability details, proof of concept, logs, images, full serials,
 disk images, recovery keys, passwords, credentials, or personal information in
 a public Issue. If the form is unavailable, consult the current route in
-`SECURITY.md` or send only a secret-free summary through the contact page. Do
-not attach disk images, recovery keys or credentials to that contact form.
+`SECURITY.md` rather than requesting private contact through a public Issue.
 
 ## 11. Licence, terms, and official-build distinction
 

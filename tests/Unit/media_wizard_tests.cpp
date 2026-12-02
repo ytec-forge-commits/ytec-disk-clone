@@ -1,5 +1,10 @@
 #include "ytec/windowsapp/media_creation.h"
 #include "ytec/windowsapp/media_wizard.h"
+#include "ytec/imageformat/sha256.h"
+#include <Windows.h>
+#include <fstream>
+#include <iterator>
+#include <span>
 
 #include <filesystem>
 #include <functional>
@@ -289,6 +294,84 @@ void test_environment_gate_is_first_and_fail_closed() {
           ytec::windowsapp::RescueMediaPlanIssue::
               environment_not_ready,
       "Blocked ADK report must stop");
+}
+
+void test_driver_selection_reaches_both_writers_and_cannot_be_lost() {
+  using namespace ytec::windowsapp;
+  for(const auto intent:{RescueMediaDriverIntent::current_pc,RescueMediaDriverIntent::manufacturer,RescueMediaDriverIntent::combined}){
+    const RescueMediaDriverSelection selection{.intent=intent,
+        .manufacturer_root=intent==RescueMediaDriverIntent::current_pc?L"":L"C:\\SyntheticManufacturer",
+        .selected_ids={"explicit-first","explicit-second"}};
+    MockIsoExecutor iso;int environment_calls{},destination_calls{};
+    RescueMediaCreationRequest request{.kind=RescueMediaKind::iso_file,
+        .final_iso_path=L"C:\\Output\\selected.iso",.administrator=true,.driver_selection=selection};
+    auto result=execute_rescue_media_creation(request,creation_dependencies(iso,environment_calls,destination_calls));
+    check(result.has_value()&&iso.calls==1&&iso.observed.driver_selection==selection,
+        "ISO writer must receive the exact explicit driver intent, root and ordered IDs");
+    MockUsbExecutor usb;int usb_environment{},verification{};
+    request.kind=RescueMediaKind::usb_drive;request.final_iso_path.clear();
+    request.usb_authorization=usb_authorization();request.usb_mapping=usb_mapping();
+    result=execute_rescue_media_creation(request,usb_creation_dependencies(usb,usb_environment,verification));
+    check(result.has_value()&&usb.calls==1&&usb.observed.driver_selection==selection,
+        "target-authorized USB writer cannot silently turn selected drivers into baseline");
+  }
+  const std::vector<RescueMediaDriverSelection> invalid{
+    {.intent=RescueMediaDriverIntent::current_pc},
+    {.intent=RescueMediaDriverIntent::no_drivers,.selected_ids={"unexpected"}},
+    {.intent=static_cast<RescueMediaDriverIntent>(4U),.selected_ids={"unknown"}},
+    {.intent=RescueMediaDriverIntent::manufacturer,.selected_ids={"lost-root"}},
+    {.intent=RescueMediaDriverIntent::current_pc,.manufacturer_root=L"C:\\Unexpected",.selected_ids={"x"}},
+    {.intent=RescueMediaDriverIntent::manufacturer,.manufacturer_root=L"\\\\SyntheticServer\\share",.selected_ids={"x"}},
+    {.intent=RescueMediaDriverIntent::manufacturer,.manufacturer_root=L"C:\\Synthetic\\..\\Other",.selected_ids={"x"}},
+    {.intent=RescueMediaDriverIntent::current_pc,.selected_ids={"same","same"}},
+    {.intent=RescueMediaDriverIntent::current_pc,.selected_ids={"line\nbreak"}},
+    {.intent=RescueMediaDriverIntent::current_pc,.selected_ids={""}},
+    {.intent=RescueMediaDriverIntent::current_pc,.selected_ids={std::string(129U,'x')}},
+    {.intent=RescueMediaDriverIntent::current_pc,.selected_ids=std::vector<std::string>(65U,"x")},
+  };
+  for(const auto& selection:invalid){
+    MockIsoExecutor iso;int environment_calls{},destination_calls{};
+    const auto result=execute_rescue_media_creation({.kind=RescueMediaKind::iso_file,
+        .final_iso_path=L"C:\\Output\\invalid.iso",.administrator=true,.driver_selection=selection},
+        creation_dependencies(iso,environment_calls,destination_calls));
+    check(!result.has_value()&&iso.calls==0&&environment_calls==0&&destination_calls==0,
+        "invalid or lost selection stops before environment, destination or writer side effects");
+    check(!build_rescue_media_driver_arguments(selection).has_value(),"invalid selection cannot be serialized as baseline");
+  }
+}
+
+void test_driver_argument_transport_is_typed_and_exact() {
+  using namespace ytec::windowsapp;
+  const auto baseline=build_rescue_media_driver_arguments({});
+  check(baseline.has_value()&&baseline.value()==std::vector<std::wstring>{L"-DriverIntent",L"0"},
+      "baseline has explicit no-driver intent");
+  const auto selected=build_rescue_media_driver_arguments({.intent=RescueMediaDriverIntent::combined,
+      .manufacturer_root=L"C:\\Synthetic manufacturer",.selected_ids={"first-id","second-id"}});
+  check(selected.has_value()&&selected.value()==std::vector<std::wstring>{L"-DriverIntent",L"3",
+      L"-SelectedDriverIds",L"first-id\nsecond-id",L"-ManufacturerRoot",L"C:\\Synthetic manufacturer"},
+      "separate argument values preserve ID order, LF delimiter and manufacturer path without shell fragments");
+}
+
+void test_resident_bridge_identity_matches_actual_built_binary() {
+  std::vector<wchar_t> executable(32768U);
+  const auto count=GetModuleFileNameW(nullptr,executable.data(),static_cast<DWORD>(executable.size()));
+  check(count>0U&&count<executable.size(),"actual test executable path");
+  const auto dll=std::filesystem::path(std::wstring(executable.data(),count)).parent_path().parent_path()/
+      L"src/MediaBuilder/ytec-rescue-wim-bridge.dll";
+  std::ifstream stream(dll,std::ios::binary);
+  check(stream.good(),"actual built resident DLL available");
+  const std::vector<char> bytes{std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
+  check(bytes.size()>=512U&&bytes.size()<128U*1024U*1024U,"bounded built resident binary");
+  const auto digest=ytec::imageformat::sha256(std::as_bytes(std::span(bytes)));
+  check(digest.has_value(),"independent complete binary SHA-256");
+  std::string hexadecimal;
+  for(const auto item:digest.value()){const auto n=std::to_integer<unsigned>(item);
+    hexadecimal.push_back("0123456789ABCDEF"[n>>4U]);hexadecimal.push_back("0123456789ABCDEF"[n&15U]);}
+  check(ytec::windowsapp::matches_embedded_rescue_bridge_identity(bytes.size(),hexadecimal),
+      "product verifier binds to the actual built DLL identity");
+  check(!ytec::windowsapp::matches_embedded_rescue_bridge_identity(bytes.size()+1U,hexadecimal),"different binary length rejected");
+  hexadecimal[0]=hexadecimal[0]=='0'?'1':'0';
+  check(!ytec::windowsapp::matches_embedded_rescue_bridge_identity(bytes.size(),hexadecimal),"different binary bytes rejected");
 }
 
 void test_2023_ca_requires_bootex() {
@@ -673,29 +756,18 @@ void test_iso_creation_rechecks_and_executes_exact_request() {
 }
 
 void test_media_builder_identity_is_compile_time_pinned() {
-  constexpr std::string_view kAuditedSha256 =
-      "0827588ABA847847453E4311D7A3F12C"
-      "AAF0FA91223DD5DD9784C35E0E47AFA2";
-  check(
-      ytec::windowsapp::matches_embedded_media_builder_identity(
-          110'127U, kAuditedSha256),
-      "The current audited MediaBuilder identity must match");
-  check(
-      ytec::windowsapp::matches_embedded_media_builder_identity(
-          110'127U,
-          "0827588aba847847453e4311d7a3f12c"
-          "aaf0fa91223dd5dd9784c35e0e47afa2"),
-      "SHA-256 comparison may accept lowercase hexadecimal");
-  check(
-      !ytec::windowsapp::matches_embedded_media_builder_identity(
-          110'128U, kAuditedSha256),
-      "A changed MediaBuilder length must fail closed");
-  check(
-      !ytec::windowsapp::matches_embedded_media_builder_identity(
-          110'127U,
-          "1827588ABA847847453E4311D7A3F12C"
-          "AAF0FA91223DD5DD9784C35E0E47AFA2"),
-      "A changed MediaBuilder digest must fail closed");
+  const auto path=std::filesystem::path(__FILE__).parent_path().parent_path().parent_path()/
+      L"scripts/New-WinPEAppValidationMedia.ps1";
+  std::ifstream stream(path,std::ios::binary);check(stream.good(),"actual shipped MediaBuilder source");
+  const std::vector<char> bytes{std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
+  const auto digest=ytec::imageformat::sha256(std::as_bytes(std::span(bytes)));
+  check(digest.has_value(),"independent complete script digest");std::string sha;
+  for(const auto byte:digest.value()){const auto n=std::to_integer<unsigned>(byte);
+    sha.push_back("0123456789abcdef"[n>>4U]);sha.push_back("0123456789abcdef"[n&15U]);}
+  check(ytec::windowsapp::matches_embedded_media_builder_identity(bytes.size(),sha),"compiled pin matches actual shipping script bytes");
+  check(!ytec::windowsapp::matches_embedded_media_builder_identity(bytes.size()+1U,sha),"different script length rejected");
+  sha[0]=sha[0]=='0'?'1':'0';
+  check(!ytec::windowsapp::matches_embedded_media_builder_identity(bytes.size(),sha),"different script bytes rejected");
 }
 
 void test_media_builder_failure_prefers_bounded_standard_error() {
@@ -1114,6 +1186,9 @@ int main() {
     test_usb_authorization_allows_empty_gpt_recovery();
     test_usb_authorization_rejects_runtime_changes();
     test_iso_creation_rechecks_and_executes_exact_request();
+    test_driver_argument_transport_is_typed_and_exact();
+    test_resident_bridge_identity_matches_actual_built_binary();
+    test_driver_selection_reaches_both_writers_and_cannot_be_lost();
     test_media_builder_identity_is_compile_time_pinned();
     test_media_builder_failure_prefers_bounded_standard_error();
     test_media_builder_usb_drive_marker_is_strict_and_unique();

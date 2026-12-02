@@ -1,0 +1,105 @@
+{
+  "Schema": 1,
+  "Scope": "Synthetic lab data only. WMI documentation specifies semantics, not these binary offsets. Decoder profile must be bounded and fail closed on unknown wire variants.",
+  "Fixtures": [
+    {
+      "Name": "mbr-high-offset",
+      "Bytes": 88,
+      "SHA256": "21966aea85a9f0e6dc7c1fb820598359480e23840d7aca992955374c246765ea",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceQualifiedPartitionData",
+        "DeviceType": 6,
+        "AdditionalOptions": "",
+        "PartitionStyle": 0,
+        "DiskSignature": "4051578172",
+        "PartitionIdentifier": "20015998341120"
+      }
+    },
+    {
+      "Name": "mbr-low-offset",
+      "Bytes": 88,
+      "SHA256": "00ef2a29b3c04cfa451d905fe5a0cd224995f7c03f34b1b4a5d28500b83c0c44",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceQualifiedPartitionData",
+        "DeviceType": 6,
+        "AdditionalOptions": "",
+        "PartitionStyle": 0,
+        "DiskSignature": "2271560481",
+        "PartitionIdentifier": "1048576"
+      }
+    },
+    {
+      "Name": "gpt-distinct",
+      "Bytes": 88,
+      "SHA256": "78a30b7923ec1eba09e199f61cf6c84d3150e6eddb3e3582e75c8dbc46349202",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceQualifiedPartitionData",
+        "DeviceType": 6,
+        "AdditionalOptions": "",
+        "PartitionStyle": 1,
+        "DiskSignature": "{12345678-9abc-4def-8123-456789abcdef}",
+        "PartitionIdentifier": "{fedcba98-7654-4321-9876-543210abcdef}"
+      }
+    },
+    {
+      "Name": "gpt-full-width",
+      "Bytes": 88,
+      "SHA256": "af149db33677d032823f584206fbbbd84f999e51113583e8400f4c293c913803",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceQualifiedPartitionData",
+        "DeviceType": 6,
+        "AdditionalOptions": "",
+        "PartitionStyle": 1,
+        "DiskSignature": "{d1e2f304-a5b6-47c8-99da-ebfc0d1e2f30}",
+        "PartitionIdentifier": "{90817263-5445-4637-a819-0a1b2c3d4e5f}"
+      }
+    },
+    {
+      "Name": "actual-R-kind-2",
+      "Bytes": 88,
+      "SHA256": "67621309afd671711986d5448ba78a644feb4f60bc8d834437f678d743b4f119",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceQualifiedPartitionData",
+        "DeviceType": 6,
+        "AdditionalOptions": "",
+        "PartitionStyle": 1,
+        "DiskSignature": "{29f4c088-ac07-499f-a23d-4d18ebeb79aa}",
+        "PartitionIdentifier": "{a299c487-c598-4e8a-9234-1fe73b077473}"
+      }
+    },
+    {
+      "Name": "actual-R-kind-4",
+      "Bytes": 200,
+      "SHA256": "1568d9ae96c86a5805c8625e0160d3f36c3bf37e67b848aefb38d7900d0f122e",
+      "Oracle": "Windows10 19045 Microsoft BCD WMI; v531/v532",
+      "Expected": {
+        "Class": "BcdDeviceFileData",
+        "DeviceType": 4,
+        "AdditionalOptions": "{7b665500-1234-4567-89ab-000000000099}",
+        "Path": "\\Recovery\\WindowsRE\\Winre.wim",
+        "Parent": {
+          "Class": "BcdDevicePartitionData",
+          "DeviceType": 2,
+          "AdditionalOptions": "",
+          "Path": "\\Device\\HarddiskVolume5"
+        }
+      }
+    },
+    {
+      "Name": "ramdisk-mbr-native",
+      "Bytes": 200,
+      "SHA256": "6fdab9d96c2e015009761a798687c0f5defc8b902ec2b2786fcf8c92a6253ded",
+      "Oracle": "Earlier Microsoft bcdedit synthetic staged store; v404 typed relationships only; MBR signature/offset from independently observed lab target",
+      "Expected": {
+        "MbrSignature": 4118548138,
+        "PartitionOffset": 39180042240,
+        "Path": "\\Recovery\\WindowsRE\\Winre.wim"
+      }
+    }
+  ]
+}

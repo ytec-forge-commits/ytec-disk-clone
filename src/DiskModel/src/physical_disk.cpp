@@ -136,6 +136,36 @@ Status validate_opened_geometry(
   return clonecore::success_status();
 }
 
+Status validate_raw_handle_descriptor(const HANDLE handle, const DiskInfo& disk) {
+  STORAGE_PROPERTY_QUERY query{};
+  query.PropertyId = StorageDeviceProperty;
+  query.QueryType = PropertyStandardQuery;
+  STORAGE_DESCRIPTOR_HEADER header{};
+  DWORD returned{};
+  if (!DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                       &header, sizeof(header), &returned, nullptr)) {
+    return Status::failure(clonecore::make_win32_error(
+        ErrorCode::query_failed, L"opened storage descriptor size query", GetLastError()));
+  }
+  if (returned != sizeof(header) || header.Size < sizeof(STORAGE_DEVICE_DESCRIPTOR) ||
+      header.Size > 1024U * 1024U) {
+    return Status::failure(physical_error(ErrorCode::invalid_data, ERROR_INVALID_DATA,
+        L"opened storage descriptor size bound", L"デバイス記述子が安全なサイズ範囲ではありません"));
+  }
+  std::vector<std::byte> bytes(header.Size);
+  returned = 0U;
+  if (!DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                       bytes.data(), static_cast<DWORD>(bytes.size()), &returned, nullptr)) {
+    return Status::failure(clonecore::make_win32_error(
+        ErrorCode::query_failed, L"opened storage descriptor query", GetLastError()));
+  }
+  if (returned > bytes.size()) {
+    return Status::failure(physical_error(ErrorCode::invalid_data, ERROR_INVALID_DATA,
+        L"opened storage descriptor returned bound", L"デバイス記述子の応答がバッファ上限を超えています"));
+  }
+  return validate_opened_physical_descriptor_identity(disk, std::span(bytes).first(returned));
+}
+
 Status validate_io_range(
     const std::uint64_t disk_size,
     const std::uint64_t offset,
@@ -349,11 +379,43 @@ Result<UniqueHandle> open_raw_disk(
   if (!geometry_status) {
     return Result<UniqueHandle>::failure(geometry_status.error());
   }
+  const auto descriptor_status = validate_raw_handle_descriptor(handle.get(), disk);
+  if (!descriptor_status) {
+    return Result<UniqueHandle>::failure(descriptor_status.error());
+  }
   return Result<UniqueHandle>::success(std::move(handle));
 }
 
 class WindowsPhysicalDiskBackend final : public IWindowsPhysicalDiskBackend {
  public:
+  Status refresh_target_layout(const DiskInfo& disk) override {
+    auto handle=open_raw_disk(disk,GENERIC_READ,FILE_ATTRIBUTE_NORMAL,L"復元先構成情報更新の検証済みオープン");
+    if(!handle){return Status::failure(handle.error());}
+    const auto offline=[&]()->Status{
+      GET_DISK_ATTRIBUTES attributes{};DWORD returned{};
+      const BOOL queried=DeviceIoControl(handle.value().get(),IOCTL_DISK_GET_DISK_ATTRIBUTES,
+          nullptr,0,&attributes,sizeof(attributes),&returned,nullptr);
+      if(!queried || returned<sizeof(attributes)){
+        return Status::failure(clonecore::make_win32_error(ErrorCode::query_failed,
+            L"復元先構成情報更新のoffline確認",queried?ERROR_INVALID_DATA:GetLastError()));}
+      if((attributes.Attributes&DISK_ATTRIBUTE_OFFLINE)==0){
+        return Status::failure(physical_error(ErrorCode::access_denied,ERROR_ACCESS_DENIED,
+            L"復元先構成情報更新のoffline保持",L"対象がofflineではありません"));}
+      return clonecore::success_status();
+    };
+    auto before=offline();if(!before){return before;}
+    DWORD returned{};
+    if(!DeviceIoControl(handle.value().get(),IOCTL_DISK_UPDATE_PROPERTIES,
+        nullptr,0,nullptr,0,&returned,nullptr)){
+      return Status::failure(clonecore::make_win32_error(ErrorCode::io_failed,
+          L"復元先構成情報の公開",GetLastError()));}
+    auto after=offline();if(!after){return after;}
+    auto geometry=query_raw_disk_geometry(handle.value().get());
+    if(!geometry){return Status::failure(geometry.error());}
+    auto same=validate_opened_geometry(disk,geometry.value(),L"復元先構成情報更新後の再識別");
+    if(!same){return same;}
+    return validate_raw_handle_descriptor(handle.value().get(),disk);
+  }
   Result<std::unique_ptr<ISourceDiskReader>> open_source(
       const DiskInfo& disk) override {
     auto handle = open_raw_disk(
@@ -549,9 +611,30 @@ open_verified_read_only_physical_disk(
         L"読取り専用物理ディスク再確認",
         L"オープンしたReaderの容量または論理セクターが再列挙結果と一致しません"));
   }
+  // Keep the read-only handle alive while repeating stable reidentification.
+  // Geometry alone cannot distinguish a same-sized disk substituted between
+  // the first inventory observation and the raw open. Renumbering is accepted
+  // before open, but the already-opened physical number must stay bound here.
+  auto held_identity = reidentify_read_only_physical_disk(expected, inventory);
+  if (!held_identity) {
+    return Result<ReadOnlyPhysicalDiskHandle>::failure(held_identity.error());
+  }
+  const auto held_stable = clonecore::validate_stable_identity(
+      observed.value().identity, held_identity.value().identity,
+      L"読取り専用handle保持中の安定識別");
+  if (!held_stable) {
+    return Result<ReadOnlyPhysicalDiskHandle>::failure(held_stable.error());
+  }
+  if (observed.value().observed.disk_number != held_identity.value().observed.disk_number ||
+      observed.value().observed.device_path != held_identity.value().observed.device_path) {
+    return Result<ReadOnlyPhysicalDiskHandle>::failure(physical_error(
+        ErrorCode::identity_mismatch, ERROR_DEVICE_NOT_CONNECTED,
+        L"読取り専用handleと再列挙先の結合",
+        L"オープン済みReaderの物理ディスク番号またはパスが変化しました"));
+  }
   return Result<ReadOnlyPhysicalDiskHandle>::success(
       ReadOnlyPhysicalDiskHandle{
-          .observed = observed.take_value(),
+          .observed = held_identity.take_value(),
           .reader = reader.take_value(),
       });
 }
@@ -1000,6 +1083,38 @@ Status set_verified_source_read_only_with_windows_apis(
   WindowsPhysicalDiskBackend backend;
   return set_verified_source_read_only(
       expected_source, read_only, *inventory, backend);
+}
+
+Status refresh_verified_physical_target_layout(
+    const StableDiskIdentity& expected,const clonecore::TargetConfirmation& confirmation,
+    IDiskInventoryProvider& inventory,IWindowsPhysicalDiskBackend& backend) {
+  if (!confirmation.first_step_acknowledged ||
+      confirmation.typed_token != clonecore::make_target_confirmation_token(expected)) {
+    return Status::failure(physical_error(
+        ErrorCode::confirmation_required, ERROR_CANCELLED,
+        L"復元先構成情報更新の二段階確認",
+        L"復元先消去への同意または確認語が一致しません"));
+  }
+  auto before=reidentify_physical_target(expected,confirmation,inventory);
+  if(!before){return Status::failure(before.error());}
+  if(!before.value().target.offline.value_or(false)){
+    return Status::failure(physical_error(ErrorCode::access_denied,ERROR_ACCESS_DENIED,
+        L"復元先構成情報更新のoffline境界",L"onlineの対象へ構成情報更新を送信しません"));}
+  auto refreshed=backend.refresh_target_layout(before.value().target);
+  if(!refreshed){return refreshed;}
+  auto after=reidentify_physical_target(expected,confirmation,inventory);
+  if(!after){return Status::failure(after.error());}
+  if(!after.value().target.offline.value_or(false) ||
+      (after.value().target.partition_style!=PartitionStyle::gpt && after.value().target.partition_style!=PartitionStyle::mbr)){
+    return Status::failure(physical_error(ErrorCode::verification_failed,ERROR_INVALID_DATA,
+        L"復元先構成情報公開後の確認",L"offlineのGPT/MBR構成を確認できません"));}
+  return clonecore::success_status();
+}
+
+Status refresh_verified_physical_target_layout_with_windows_apis(
+    const StableDiskIdentity& expected,const clonecore::TargetConfirmation& confirmation) {
+  auto inventory=make_windows_disk_inventory_provider();WindowsPhysicalDiskBackend backend;
+  return refresh_verified_physical_target_layout(expected,confirmation,*inventory,backend);
 }
 
 }  // namespace ytec::diskmodel

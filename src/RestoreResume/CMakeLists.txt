@@ -1,0 +1,5 @@
+add_library(RestoreResume STATIC src/controller.cpp src/backend.cpp src/storage.cpp src/ram_volume_mapping.cpp)
+add_library(ytec::restore_resume ALIAS RestoreResume)
+target_include_directories(RestoreResume PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(RestoreResume PUBLIC ytec::image_format ytec::operation_core)
+ytec_configure_target(RestoreResume)

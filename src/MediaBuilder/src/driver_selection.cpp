@@ -1,4 +1,5 @@
 #include "ytec/mediabuilder/driver_selection.h"
+#include "ytec/imageformat/sha256.h"
 
 #include <Windows.h>
 
@@ -99,6 +100,74 @@ std::wstring join_device_names(const std::vector<std::wstring>& names) {
 }
 
 }  // namespace
+
+clonecore::Result<std::string> make_driver_candidate_id_v2(
+    const DriverCandidateEvidence& evidence) {
+  const auto invalid=[] {
+    return clonecore::Result<std::string>::failure(plan_error(
+        clonecore::ErrorCode::invalid_data, ERROR_INVALID_DATA,
+        L"ドライバー選択IDには正規ローカルINFと内容のSHA-256証跡が必要です"));
+  };
+  const auto& path=evidence.inf_path;
+  const auto text=path.native();
+  const auto drive=path.root_name().native();
+  if(text.size()<4U || text.size()>=32768U || !path.is_absolute() ||
+      drive.size()!=2U || drive[1]!=L':' ||
+      !((drive[0]>=L'A'&&drive[0]<=L'Z')||(drive[0]>=L'a'&&drive[0]<=L'z')) ||
+      text!=path.lexically_normal().native() ||
+      !equal_text_case_insensitive(path.extension().native(),L".inf") ||
+      !is_hex_sha256(evidence.inf_sha256) ||
+      !is_hex_sha256(evidence.package_tree_sha256) ||
+      evidence.package_total_bytes==0U || evidence.package_total_bytes>4ULL*1024U*1024U*1024U ||
+      evidence.package_file_count==0U || evidence.package_file_count>4096U ||
+      (evidence.origin!=DriverOrigin::current_pc && evidence.origin!=DriverOrigin::manufacturer_folder) ||
+      (evidence.category!=DriverCategory::storage_controller && evidence.category!=DriverCategory::usb_controller)){
+    return invalid();
+  }
+  for(const auto& component:path){
+    const auto part=component.native();
+    if(component==L"." || component==L".." || part.ends_with(L".") || part.ends_with(L" ") ||
+        (component!=path.root_name() && part.find(L':')!=std::wstring::npos) ||
+        std::any_of(part.begin(),part.end(),[](wchar_t ch){return ch<32;})){
+      return invalid();
+    }
+  }
+  const int lowered_length=LCMapStringW(LOCALE_INVARIANT,LCMAP_LOWERCASE,
+      text.data(),static_cast<int>(text.size()),nullptr,0);
+  if(lowered_length<=0 || lowered_length>=32768){return invalid();}
+  std::wstring lowered(static_cast<std::size_t>(lowered_length),L'\0');
+  if(LCMapStringW(LOCALE_INVARIANT,LCMAP_LOWERCASE,text.data(),
+      static_cast<int>(text.size()),lowered.data(),lowered_length)!=lowered_length){
+    return invalid();
+  }
+  std::vector<std::byte> material;
+  const auto append_text=[&material](const std::string_view value){
+    for(const char ch:value){material.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));}
+  };
+  const auto append_u64=[&material](const std::uint64_t value){
+    for(unsigned shift=0U;shift<64U;shift+=8U){material.push_back(static_cast<std::byte>((value>>shift)&0xffU));}
+  };
+  append_text("YTEC-DRIVER-CONTENT-SELECTION-V2");
+  material.push_back(static_cast<std::byte>(evidence.origin));
+  material.push_back(static_cast<std::byte>(evidence.category));
+  append_u64(lowered.size());
+  const auto path_bytes=std::as_bytes(std::span(lowered.data(),lowered.size()));
+  material.insert(material.end(),path_bytes.begin(),path_bytes.end());
+  append_text(evidence.inf_sha256);
+  append_text(evidence.package_tree_sha256);
+  append_u64(evidence.package_total_bytes);
+  append_u64(evidence.package_file_count);
+  auto hashed=imageformat::sha256(material);
+  if(!hashed){return clonecore::Result<std::string>::failure(hashed.error());}
+  constexpr char hex[]="0123456789abcdef";
+  std::string id;
+  id.reserve(64U);
+  for(const auto byte:hashed.value()){
+    const auto value=std::to_integer<unsigned>(byte);
+    id.push_back(hex[value>>4U]);id.push_back(hex[value&0xfU]);
+  }
+  return clonecore::Result<std::string>::success(std::move(id));
+}
 
 const std::filesystem::path& DriverInjectionPlan::mounted_image_root()
     const noexcept {

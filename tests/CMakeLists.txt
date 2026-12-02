@@ -585,6 +585,14 @@ add_test(
   COMMAND ytec-windows-online-direct-clone-tests
 )
 
+add_executable(ytec-windows-online-gpt-capture-values-tests
+  Unit/windows_online_gpt_capture_values_tests.cpp)
+target_link_libraries(ytec-windows-online-gpt-capture-values-tests PRIVATE
+  ytec::windows_app)
+ytec_configure_target(ytec-windows-online-gpt-capture-values-tests)
+add_test(NAME ytec-windows-online-gpt-capture-values-tests
+  COMMAND ytec-windows-online-gpt-capture-values-tests)
+
 add_executable(
   ytec-windows-online-direct-shrink-clone-tests
   Unit/windows_online_direct_shrink_clone_tests.cpp
@@ -638,15 +646,37 @@ add_test(
 )
 
 add_executable(
+  ytec-windows-app-localization-tests
+  Unit/windows_app_localization_tests.cpp
+)
+
+target_link_libraries(
+  ytec-windows-app-localization-tests
+  PRIVATE
+    ytec::windows_app
+)
+
+ytec_configure_target(ytec-windows-app-localization-tests)
+add_test(
+  NAME ytec-windows-app-localization-tests
+  COMMAND ytec-windows-app-localization-tests
+)
+
+add_executable(
   ytec-ui-support-font-tests
   Unit/ui_support_font_tests.cpp
+  ${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc
   ${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc
 )
+
+target_include_directories(ytec-ui-support-font-tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
 
 target_link_libraries(
   ytec-ui-support-font-tests
   PRIVATE
     ytec::ui_support
+    ytec::windows_app
 )
 
 ytec_configure_target(ytec-ui-support-font-tests)
@@ -727,6 +757,37 @@ add_executable(
   ytec-windows-system-state-tests
   Unit/windows_system_state_tests.cpp
 )
+
+add_executable(ytec-windows-online-restore-resume-storage-tests
+  Unit/windows_online_restore_resume_storage_tests.cpp)
+target_link_libraries(ytec-windows-online-restore-resume-storage-tests PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-windows-online-restore-resume-storage-tests)
+add_test(NAME ytec-windows-online-restore-resume-storage-tests
+  COMMAND ytec-windows-online-restore-resume-storage-tests)
+
+# Explicit VM invocation only: read-only native host proof; never a host CTest.
+add_executable(ytec-windows-restore-resume-storage-acceptance
+  Integration/windows_restore_resume_storage_acceptance.cpp)
+target_link_libraries(ytec-windows-restore-resume-storage-acceptance PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-windows-restore-resume-storage-acceptance)
+
+# Explicit destructive synthetic-VM acceptance only; NEVER a host CTest.
+add_executable(ytec-windows-restore-resume-product-tests Unit/windows_restore_resume_product_tests.cpp)
+target_link_libraries(ytec-windows-restore-resume-product-tests PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-windows-restore-resume-product-tests)
+add_test(NAME ytec-windows-restore-resume-product-tests COMMAND ytec-windows-restore-resume-product-tests)
+
+# Explicit destructive synthetic-VM acceptance only; NEVER a host CTest.
+add_executable(ytec-windows-restore-resume-transfer-acceptance
+  Integration/windows_restore_resume_transfer_acceptance.cpp)
+target_link_libraries(ytec-windows-restore-resume-transfer-acceptance PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-windows-restore-resume-transfer-acceptance)
+
+# Regular synthetic image fixture / read-only disk verification on the dedicated VM.
+# NEVER a host CTest and no physical writer in this executable.
+add_executable(ytec-windows-restore-product-fixture Integration/windows_restore_product_fixture.cpp)
+target_link_libraries(ytec-windows-restore-product-fixture PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-windows-restore-product-fixture)
 
 target_link_libraries(
   ytec-windows-system-state-tests
@@ -1121,6 +1182,7 @@ target_link_libraries(
   ytec-winpe-direct-image-restore-resume-tests
   PRIVATE
     ytec::winpe_app_logic
+    ytec::windows_app
 )
 
 ytec_configure_target(ytec-winpe-direct-image-restore-resume-tests)
@@ -1277,7 +1339,36 @@ target_link_libraries(
 )
 
 ytec_configure_target(ytec-boot-repair-tests)
+target_compile_definitions(ytec-boot-repair-tests PRIVATE
+  YTEC_BCD_DEVICE_CORPUS="${PROJECT_SOURCE_DIR}/tests/TestData/BCDDevices")
 add_test(NAME ytec-boot-repair-tests COMMAND ytec-boot-repair-tests)
+add_executable(ytec-winre-metadata-transaction-tests Unit/winre_metadata_transaction_tests.cpp)
+target_link_libraries(ytec-winre-metadata-transaction-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-winre-metadata-transaction-tests)
+add_test(NAME ytec-winre-metadata-transaction-tests COMMAND ytec-winre-metadata-transaction-tests)
+add_executable(ytec-winre-metadata-record-tests Unit/winre_metadata_record_tests.cpp)
+target_link_libraries(ytec-winre-metadata-record-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-winre-metadata-record-tests)
+add_test(NAME ytec-winre-metadata-record-tests COMMAND ytec-winre-metadata-record-tests)
+add_executable(ytec-bcd-device-reference-tests Unit/bcd_device_reference_tests.cpp)
+target_link_libraries(ytec-bcd-device-reference-tests PRIVATE ytec::boot_repair)
+target_compile_definitions(ytec-bcd-device-reference-tests PRIVATE
+  YTEC_BCD_DEVICE_CORPUS="${PROJECT_SOURCE_DIR}/tests/TestData/BCDDevices")
+ytec_configure_target(ytec-bcd-device-reference-tests)
+add_test(NAME ytec-bcd-device-reference-tests COMMAND ytec-bcd-device-reference-tests)
+add_executable(ytec-winre-metadata-windows-vm-tests Integration/windows_winre_metadata_session_vm_tests.cpp)
+target_link_libraries(ytec-winre-metadata-windows-vm-tests PRIVATE ytec::boot_repair ytec::image_format)
+ytec_configure_target(ytec-winre-metadata-windows-vm-tests)
+# Explicit isolated synthetic-VM execution only; never part of host CTest.
+add_executable(ytec-winre-bcd-stage-windows-vm-tests Integration/windows_winre_bcd_stage_vm_tests.cpp)
+target_link_libraries(ytec-winre-bcd-stage-windows-vm-tests PRIVATE ytec::boot_repair ytec::image_format)
+ytec_configure_target(ytec-winre-bcd-stage-windows-vm-tests)
+# Explicit isolated synthetic-VM execution only; never part of host CTest.
+add_executable(ytec-servicing-process-runner-tests Integration/windows_servicing_process_runner_tests.cpp)
+target_link_libraries(ytec-servicing-process-runner-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-servicing-process-runner-tests)
+add_test(NAME ytec-servicing-process-runner-tests COMMAND ytec-servicing-process-runner-tests)
+set_tests_properties(ytec-servicing-process-runner-tests PROPERTIES TIMEOUT 30)
 
 add_executable(
   ytec-automatic-boot-repair-plan-tests
@@ -1346,6 +1437,91 @@ add_test(
   NAME ytec-clone-boot-finalization-tests
   COMMAND ytec-clone-boot-finalization-tests
 )
+
+add_executable(ytec-clone-source-winre-tests Unit/clone_source_winre_tests.cpp)
+target_link_libraries(ytec-clone-source-winre-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-clone-source-winre-tests)
+add_test(NAME ytec-clone-source-winre-tests COMMAND ytec-clone-source-winre-tests)
+
+add_executable(ytec-clone-source-ntfs-bcd-snapshot-tests Unit/clone_source_ntfs_bcd_snapshot_tests.cpp)
+target_link_libraries(ytec-clone-source-ntfs-bcd-snapshot-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-clone-source-ntfs-bcd-snapshot-tests)
+add_test(NAME ytec-clone-source-ntfs-bcd-snapshot-tests COMMAND ytec-clone-source-ntfs-bcd-snapshot-tests)
+
+add_executable(ytec-bcd-store-set-tests Unit/bcd_store_set_tests.cpp)
+target_link_libraries(ytec-bcd-store-set-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-bcd-store-set-tests)
+add_test(NAME ytec-bcd-store-set-tests COMMAND ytec-bcd-store-set-tests)
+
+add_executable(ytec-windows-esp-bcd-store-members-tests Unit/windows_esp_bcd_store_members_tests.cpp)
+target_link_libraries(ytec-windows-esp-bcd-store-members-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-esp-bcd-store-members-tests)
+add_test(NAME ytec-windows-esp-bcd-store-members-tests COMMAND ytec-windows-esp-bcd-store-members-tests)
+
+# Exact synthetic GPT disk only; never register with host CTest.
+add_executable(ytec-windows-esp-bcd-xml-session-vm-tests EXCLUDE_FROM_ALL
+  Integration/windows_esp_bcd_xml_session_vm_tests.cpp)
+target_link_libraries(ytec-windows-esp-bcd-xml-session-vm-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-esp-bcd-xml-session-vm-tests)
+
+# Two owned synthetic GPT disks only. Never register with host CTest.
+add_executable(ytec-windows-esp-bcd-work-copy-vm-tests EXCLUDE_FROM_ALL
+  Integration/windows_esp_bcd_work_copy_vm_tests.cpp)
+target_link_libraries(ytec-windows-esp-bcd-work-copy-vm-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-esp-bcd-work-copy-vm-tests)
+
+add_executable(ytec-windows-esp-bcd-store-members-vm-tests Integration/windows_esp_bcd_store_members_vm_tests.cpp)
+target_link_libraries(ytec-windows-esp-bcd-store-members-vm-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-esp-bcd-store-members-vm-tests)
+
+add_executable(ytec-windows-esp-bcd-xml-record-vm-tests Integration/windows_esp_bcd_xml_record_vm_tests.cpp)
+target_link_libraries(ytec-windows-esp-bcd-xml-record-vm-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-esp-bcd-xml-record-vm-tests)
+
+add_executable(ytec-esp-bcd-xml-record-tests Unit/esp_bcd_xml_record_tests.cpp)
+target_link_libraries(ytec-esp-bcd-xml-record-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-esp-bcd-xml-record-tests)
+add_test(NAME ytec-esp-bcd-xml-record-tests COMMAND ytec-esp-bcd-xml-record-tests)
+
+add_executable(ytec-esp-bcd-xml-transaction-tests Unit/esp_bcd_xml_transaction_tests.cpp)
+target_link_libraries(ytec-esp-bcd-xml-transaction-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-esp-bcd-xml-transaction-tests)
+add_test(NAME ytec-esp-bcd-xml-transaction-tests COMMAND ytec-esp-bcd-xml-transaction-tests)
+
+option(YTEC_BUILD_ESP_BCD_XML_LIBFUZZER
+  "Build the opt-in in-memory ESP BCD/LOG and XML record fuzzer" OFF)
+if(YTEC_BUILD_ESP_BCD_XML_LIBFUZZER)
+  if(NOT MSVC OR MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "ESP BCD/LOG XML libFuzzer requires MSVC 19.50 or newer")
+  endif()
+  add_library(ytec-esp-bcd-xml-fuzz-codec STATIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/bcd_store_set.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/esp_bcd_xml_record.cpp
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/src/crc32.cpp)
+  target_include_directories(ytec-esp-bcd-xml-fuzz-codec PUBLIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/include
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include
+    ${PROJECT_SOURCE_DIR}/src/DiskModel/include)
+  ytec_configure_target(ytec-esp-bcd-xml-fuzz-codec)
+  target_compile_definitions(ytec-esp-bcd-xml-fuzz-codec PRIVATE
+    _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-esp-bcd-xml-fuzz-codec PRIVATE
+    /fsanitize=fuzzer /fsanitize=address /Zi)
+  add_executable(ytec-esp-bcd-xml-libfuzzer
+    EspBcdXmlFuzz/esp_bcd_xml_libfuzzer.cpp)
+  target_link_libraries(ytec-esp-bcd-xml-libfuzzer PRIVATE ytec-esp-bcd-xml-fuzz-codec bcrypt)
+  ytec_configure_target(ytec-esp-bcd-xml-libfuzzer)
+  target_compile_definitions(ytec-esp-bcd-xml-libfuzzer PRIVATE
+    _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-esp-bcd-xml-libfuzzer PRIVATE
+    /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-esp-bcd-xml-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()
+
+add_executable(ytec-windows-winre-cloned-preparation-tests Unit/windows_winre_cloned_preparation_tests.cpp)
+target_link_libraries(ytec-windows-winre-cloned-preparation-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-winre-cloned-preparation-tests)
+add_test(NAME ytec-windows-winre-cloned-preparation-tests COMMAND ytec-windows-winre-cloned-preparation-tests)
 
 add_executable(
   ytec-mbr2gpt-tests
@@ -1443,6 +1619,61 @@ target_link_libraries(
 ytec_configure_target(ytec-vss-workflow-tests)
 add_test(NAME ytec-vss-workflow-tests COMMAND ytec-vss-workflow-tests)
 
+add_executable(ytec-vss-asr-bcd-tests Unit/vss_asr_bcd_tests.cpp)
+target_link_libraries(ytec-vss-asr-bcd-tests PRIVATE ytec::vss_requester)
+ytec_configure_target(ytec-vss-asr-bcd-tests)
+add_test(NAME ytec-vss-asr-bcd-tests COMMAND ytec-vss-asr-bcd-tests)
+
+add_executable(ytec-fat32-snapshot-tests Unit/fat32_snapshot_tests.cpp)
+target_link_libraries(ytec-fat32-snapshot-tests PRIVATE ytec::clone_core)
+ytec_configure_target(ytec-fat32-snapshot-tests)
+add_test(NAME ytec-fat32-snapshot-tests COMMAND ytec-fat32-snapshot-tests)
+
+add_executable(ytec-vss-asr-esp-tests Unit/vss_asr_esp_tests.cpp)
+target_link_libraries(ytec-vss-asr-esp-tests PRIVATE ytec::vss_requester)
+ytec_configure_target(ytec-vss-asr-esp-tests)
+add_test(NAME ytec-vss-asr-esp-tests COMMAND ytec-vss-asr-esp-tests)
+
+add_executable(ytec-vss-callback-esp-reader-tests Unit/vss_callback_esp_reader_tests.cpp)
+target_link_libraries(ytec-vss-callback-esp-reader-tests PRIVATE ytec::vss_requester)
+ytec_configure_target(ytec-vss-callback-esp-reader-tests)
+add_test(NAME ytec-vss-callback-esp-reader-tests COMMAND ytec-vss-callback-esp-reader-tests)
+
+add_executable(ytec-vss-esp-source-topology-tests Unit/vss_esp_source_topology_tests.cpp)
+target_include_directories(ytec-vss-esp-source-topology-tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src"
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/include"
+  "${PROJECT_SOURCE_DIR}/src/CloneCore/include")
+ytec_configure_target(ytec-vss-esp-source-topology-tests)
+add_test(NAME ytec-vss-esp-source-topology-tests COMMAND ytec-vss-esp-source-topology-tests)
+
+add_executable(ytec-vss-esp-captured-bcd-tests Unit/vss_esp_captured_bcd_tests.cpp
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_captured_bcd.cpp")
+target_include_directories(ytec-vss-esp-captured-bcd-tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/CloneCore/include" "${PROJECT_SOURCE_DIR}/src/VssRequester/src")
+target_compile_definitions(ytec-vss-esp-captured-bcd-tests PRIVATE YTEC_VSS_ESP_SOURCE_DIAGNOSTIC)
+ytec_configure_target(ytec-vss-esp-captured-bcd-tests)
+add_test(NAME ytec-vss-esp-captured-bcd-tests COMMAND ytec-vss-esp-captured-bcd-tests)
+
+add_executable(ytec-vss-esp-bcd-tree-tests Unit/vss_esp_bcd_tree_tests.cpp
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_bcd_tree.cpp"
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_winre_registration.cpp"
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_loaded_bcd.cpp")
+target_include_directories(ytec-vss-esp-bcd-tree-tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src")
+target_compile_definitions(ytec-vss-esp-bcd-tree-tests PRIVATE YTEC_VSS_ESP_SOURCE_DIAGNOSTIC)
+target_link_libraries(ytec-vss-esp-bcd-tree-tests PRIVATE ytec::boot_repair Advapi32)
+ytec_configure_target(ytec-vss-esp-bcd-tree-tests)
+add_test(NAME ytec-vss-esp-bcd-tree-tests COMMAND ytec-vss-esp-bcd-tree-tests)
+
+add_executable(ytec-vss-esp-file-ledger-tests Unit/vss_esp_file_ledger_tests.cpp
+  "${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_file_ledger.cpp")
+target_include_directories(ytec-vss-esp-file-ledger-tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/CloneCore/include" "${PROJECT_SOURCE_DIR}/src/VssRequester/src")
+target_compile_definitions(ytec-vss-esp-file-ledger-tests PRIVATE YTEC_VSS_ESP_SOURCE_DIAGNOSTIC)
+ytec_configure_target(ytec-vss-esp-file-ledger-tests)
+add_test(NAME ytec-vss-esp-file-ledger-tests COMMAND ytec-vss-esp-file-ledger-tests)
+
 add_executable(
   ytec-vss-diff-area-monitor-tests
   Unit/vss_diff_area_monitor_tests.cpp
@@ -1503,6 +1734,127 @@ target_link_libraries(
 )
 
 ytec_configure_target(ytec-media-driver-selection-tests)
+add_executable(ytec-media-driver-source-lease-acceptance
+  Integration/windows_driver_source_lease_acceptance.cpp)
+target_link_libraries(ytec-media-driver-source-lease-acceptance PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-media-driver-source-lease-acceptance)
+# Run explicitly on an approved ADK-equipped validation host; not default CTest.
+add_executable(ytec-owned-media-wim-tests Unit/owned_media_wim_tests.cpp)
+target_link_libraries(ytec-owned-media-wim-tests PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-owned-media-wim-tests)
+add_test(NAME ytec-owned-media-wim-tests COMMAND ytec-owned-media-wim-tests)
+add_executable(ytec-owned-media-wim-staging-tests Unit/owned_media_wim_staging_tests.cpp)
+target_link_libraries(ytec-owned-media-wim-staging-tests PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-owned-media-wim-staging-tests)
+add_test(NAME ytec-owned-media-wim-staging-tests COMMAND ytec-owned-media-wim-staging-tests)
+add_executable(ytec-owned-adk-media-inputs-tests Unit/owned_adk_media_inputs_tests.cpp)
+target_link_libraries(ytec-owned-adk-media-inputs-tests PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-owned-adk-media-inputs-tests)
+add_test(NAME ytec-owned-adk-media-inputs-tests COMMAND ytec-owned-adk-media-inputs-tests)
+if(YTEC_BUILD_DESTRUCTIVE_VM_TESTS)
+  add_executable(ytec-owned-media-wim-acceptance Integration/windows_owned_media_wim_acceptance.cpp)
+  target_link_libraries(ytec-owned-media-wim-acceptance PRIVATE ytec::media_builder ytec::boot_repair ytec::image_format)
+  ytec_configure_target(ytec-owned-media-wim-acceptance)
+  add_executable(ytec-current-sdk-owned-wim-acceptance Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_link_libraries(ytec-current-sdk-owned-wim-acceptance PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-owned-wim-acceptance)
+  add_executable(ytec-current-sdk-owned-wim-diagnostic-v4 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-owned-wim-diagnostic-v4 PRIVATE YTEC_OWNED_WIM_DIAGNOSTIC_V4=1)
+  target_link_libraries(ytec-current-sdk-owned-wim-diagnostic-v4 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-owned-wim-diagnostic-v4)
+  add_executable(ytec-current-sdk-owned-wim-diagnostic-v5 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-owned-wim-diagnostic-v5 PRIVATE YTEC_OWNED_WIM_DIAGNOSTIC_V5=1)
+  target_link_libraries(ytec-current-sdk-owned-wim-diagnostic-v5 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-owned-wim-diagnostic-v5)
+  add_executable(ytec-current-sdk-driver-commit-acceptance-v6 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-driver-commit-acceptance-v6 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1)
+  target_link_libraries(ytec-current-sdk-driver-commit-acceptance-v6 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-driver-commit-acceptance-v6)
+  add_executable(ytec-current-sdk-driver-commit-acceptance-v7 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-driver-commit-acceptance-v7 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_COMMIT_RETRY_V7=1)
+  target_link_libraries(ytec-current-sdk-driver-commit-acceptance-v7 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-driver-commit-acceptance-v7)
+  add_executable(ytec-current-sdk-source-reader-acceptance-v8 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-source-reader-acceptance-v8 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1)
+  target_link_libraries(ytec-current-sdk-source-reader-acceptance-v8 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-source-reader-acceptance-v8)
+  add_executable(ytec-current-sdk-source-reader-acceptance-v9 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-source-reader-acceptance-v9 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_SOURCE_READER_RETRY_V9=1)
+  target_link_libraries(ytec-current-sdk-source-reader-acceptance-v9 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-source-reader-acceptance-v9)
+  add_executable(ytec-current-sdk-adk-inputs-acceptance-v10 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-adk-inputs-acceptance-v10 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-current-sdk-adk-inputs-acceptance-v10 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-adk-inputs-acceptance-v10)
+  add_executable(ytec-current-sdk-wim-metadata-acceptance-v11 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-wim-metadata-acceptance-v11 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1 YTEC_OWNED_WIM_METADATA_V11=1)
+  target_link_libraries(ytec-current-sdk-wim-metadata-acceptance-v11 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-wim-metadata-acceptance-v11)
+  add_executable(ytec-current-sdk-wim-metadata-acceptance-v12 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-wim-metadata-acceptance-v12 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1 YTEC_OWNED_WIM_METADATA_V11=1 YTEC_OWNED_WIM_METADATA_RETRY_V12=1)
+  target_link_libraries(ytec-current-sdk-wim-metadata-acceptance-v12 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-wim-metadata-acceptance-v12)
+  add_executable(ytec-current-sdk-native-servicing-acceptance-v13 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-native-servicing-acceptance-v13 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1 YTEC_OWNED_WIM_METADATA_V11=1 YTEC_OWNED_WIM_NATIVE_SERVICING_V13=1)
+  target_link_libraries(ytec-current-sdk-native-servicing-acceptance-v13 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-native-servicing-acceptance-v13)
+  add_executable(ytec-current-sdk-native-servicing-acceptance-v14 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-native-servicing-acceptance-v14 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1 YTEC_OWNED_WIM_METADATA_V11=1 YTEC_OWNED_WIM_NATIVE_SERVICING_V13=1 YTEC_OWNED_WIM_NATIVE_SERVICING_RETRY_V14=1)
+  target_link_libraries(ytec-current-sdk-native-servicing-acceptance-v14 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-native-servicing-acceptance-v14)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v15 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v15 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v15 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v15)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v16 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v16 PRIVATE YTEC_BRIDGE_ACCEPTANCE_RETRY_V16=1 YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v16 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v16)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v17 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v17 PRIVATE YTEC_BRIDGE_ACCEPTANCE_RETRY_V17=1 YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v17 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v17)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v18 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v18 PRIVATE YTEC_BRIDGE_BOOT_CACHE_V18=1 YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v18 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v18)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v19 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v19 PRIVATE YTEC_BRIDGE_BOOT_CACHE_V19=1 YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v19 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v19)
+  add_executable(ytec-rescue-wim-bridge-acceptance-v20 Integration/windows_rescue_wim_bridge_acceptance.cpp)
+  target_compile_definitions(ytec-rescue-wim-bridge-acceptance-v20 PRIVATE YTEC_BRIDGE_BOOT_CACHE_V20=1 YTEC_BRIDGE_BOOT_CACHE_V19=1 YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-bridge-acceptance-v20 PRIVATE ytec-rescue-wim-bridge ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-bridge-acceptance-v20)
+  add_executable(ytec-rescue-wim-reopen-v17 Integration/windows_rescue_wim_reopen_v17.cpp)
+  target_compile_definitions(ytec-rescue-wim-reopen-v17 PRIVATE YTEC_OWNED_WIM_COMMIT_V6=1 YTEC_OWNED_WIM_SOURCE_READER_V8=1 YTEC_OWNED_WIM_ADK_INPUTS_V10=1)
+  target_link_libraries(ytec-rescue-wim-reopen-v17 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-rescue-wim-reopen-v17)
+  add_executable(ytec-current-sdk-source-v8-recovery-v3 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-source-v8-recovery-v3 PRIVATE YTEC_OWNED_WIM_RECOVERY_V1=1 YTEC_OWNED_WIM_RECOVERY_RETRY_V2=1 YTEC_OWNED_WIM_RECOVERY_SOURCE_V8=1)
+  target_link_libraries(ytec-current-sdk-source-v8-recovery-v3 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-source-v8-recovery-v3)
+  add_executable(ytec-current-sdk-explicit-mount-recovery-v1 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-explicit-mount-recovery-v1 PRIVATE YTEC_OWNED_WIM_RECOVERY_V1=1)
+  target_link_libraries(ytec-current-sdk-explicit-mount-recovery-v1 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-explicit-mount-recovery-v1)
+  add_executable(ytec-current-sdk-explicit-mount-recovery-v2 Integration/windows_current_sdk_owned_wim_acceptance.cpp)
+  target_compile_definitions(ytec-current-sdk-explicit-mount-recovery-v2 PRIVATE YTEC_OWNED_WIM_RECOVERY_V1=1 YTEC_OWNED_WIM_RECOVERY_RETRY_V2=1)
+  target_link_libraries(ytec-current-sdk-explicit-mount-recovery-v2 PRIVATE ytec::media_builder ytec::image_format Iphlpapi)
+  ytec_configure_target(ytec-current-sdk-explicit-mount-recovery-v2)
+  add_executable(ytec-current-driver-input-probe Integration/windows_current_driver_input_probe.cpp)
+  target_link_libraries(ytec-current-driver-input-probe PRIVATE ytec::media_builder)
+  ytec_configure_target(ytec-current-driver-input-probe)
+  add_executable(ytec-wim-handle-characterization Integration/windows_wim_handle_characterization.cpp)
+  target_link_libraries(ytec-wim-handle-characterization PRIVATE ytec::media_builder ytec::boot_repair ytec::image_format)
+  ytec_configure_target(ytec-wim-handle-characterization)
+  if(YTEC_DISM_SDK_INCLUDE_DIR)
+    add_executable(ytec-wim-root-share-probe Integration/windows_wim_root_share_probe.cpp)
+    target_include_directories(ytec-wim-root-share-probe PRIVATE "${YTEC_DISM_SDK_INCLUDE_DIR}")
+    target_link_libraries(ytec-wim-root-share-probe PRIVATE ytec::media_builder ytec::boot_repair ytec::image_format)
+    ytec_configure_target(ytec-wim-root-share-probe)
+  endif()
+endif()
 add_test(
   NAME ytec-media-driver-selection-tests
   COMMAND ytec-media-driver-selection-tests
@@ -1594,6 +1946,106 @@ target_link_libraries(
 ytec_configure_target(ytec-image-fuzz-tests)
 add_test(NAME ytec-image-fuzz-tests COMMAND ytec-image-fuzz-tests)
 set_tests_properties(ytec-image-fuzz-tests PROPERTIES TIMEOUT 120)
+
+option(YTEC_BUILD_WINRE_METADATA_LIBFUZZER "Build the opt-in in-memory WinRE record/journal fuzzer" OFF)
+option(YTEC_BUILD_BCD_DEVICE_LIBFUZZER "Build the opt-in in-memory BCD device reference fuzzer" OFF)
+option(YTEC_BUILD_FAT32_LIBFUZZER "Build the opt-in in-memory FAT32 snapshot fuzzer" OFF)
+if(YTEC_BUILD_FAT32_LIBFUZZER)
+  if(NOT MSVC OR MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "YTEC_BUILD_FAT32_LIBFUZZER requires MSVC 19.50 or newer")
+  endif()
+  add_library(ytec-fat32-fuzz-codec STATIC ${PROJECT_SOURCE_DIR}/src/CloneCore/src/fat32_snapshot.cpp)
+  target_include_directories(ytec-fat32-fuzz-codec PUBLIC ${PROJECT_SOURCE_DIR}/src/CloneCore/include)
+  ytec_configure_target(ytec-fat32-fuzz-codec)
+  target_compile_definitions(ytec-fat32-fuzz-codec PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-fat32-fuzz-codec PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  add_executable(ytec-fat32-libfuzzer Fat32Fuzz/fat32_snapshot_libfuzzer.cpp)
+  target_link_libraries(ytec-fat32-libfuzzer PRIVATE ytec-fat32-fuzz-codec)
+  ytec_configure_target(ytec-fat32-libfuzzer)
+  target_compile_definitions(ytec-fat32-libfuzzer PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-fat32-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-fat32-libfuzzer PRIVATE /INCREMENTAL:NO)
+  add_executable(ytec-esp-file-ledger-libfuzzer
+    Fat32Fuzz/esp_file_ledger_libfuzzer.cpp
+    ${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_file_ledger.cpp)
+  target_include_directories(ytec-esp-file-ledger-libfuzzer PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include ${PROJECT_SOURCE_DIR}/src/VssRequester/src)
+  ytec_configure_target(ytec-esp-file-ledger-libfuzzer)
+  target_compile_definitions(ytec-esp-file-ledger-libfuzzer PRIVATE
+    YTEC_VSS_ESP_SOURCE_DIAGNOSTIC _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-esp-file-ledger-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-esp-file-ledger-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()
+option(YTEC_BUILD_BCD_GRAPH_LIBFUZZER "Build the opt-in in-memory WinRE BCD graph/planner fuzzer" OFF)
+if(YTEC_BUILD_BCD_GRAPH_LIBFUZZER)
+  if(MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "YTEC_BUILD_BCD_GRAPH_LIBFUZZER requires MSVC 19.50 or newer")
+  endif()
+  # Compile the actual graph parser/planner/readback, not an uninstrumented
+  # production library. The harness uses only immutable snapshot overloads.
+  add_executable(ytec-bcd-graph-libfuzzer
+    BCDGraphFuzz/bcd_graph_libfuzzer.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/registry_hive.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/bcd_device.cpp
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/src/error.cpp)
+  target_include_directories(ytec-bcd-graph-libfuzzer PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/include
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include)
+  target_link_libraries(ytec-bcd-graph-libfuzzer PRIVATE advapi32 ole32)
+  ytec_configure_target(ytec-bcd-graph-libfuzzer)
+  target_compile_definitions(ytec-bcd-graph-libfuzzer PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-bcd-graph-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-bcd-graph-libfuzzer PRIVATE /INCREMENTAL:NO)
+  add_executable(ytec-esp-bcd-tree-libfuzzer
+    BCDGraphFuzz/esp_bcd_tree_libfuzzer.cpp
+    ${PROJECT_SOURCE_DIR}/src/VssRequester/src/esp_bcd_tree.cpp)
+  target_include_directories(ytec-esp-bcd-tree-libfuzzer PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/VssRequester/src)
+  ytec_configure_target(ytec-esp-bcd-tree-libfuzzer)
+  target_compile_definitions(ytec-esp-bcd-tree-libfuzzer PRIVATE
+    YTEC_VSS_ESP_SOURCE_DIAGNOSTIC _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-esp-bcd-tree-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-esp-bcd-tree-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()
+if(YTEC_BUILD_BCD_DEVICE_LIBFUZZER)
+  if(MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "YTEC_BUILD_BCD_DEVICE_LIBFUZZER requires MSVC 19.50 or newer")
+  endif()
+  add_executable(ytec-bcd-device-libfuzzer
+    BCDDeviceFuzz/bcd_device_libfuzzer.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/bcd_device.cpp)
+  target_include_directories(ytec-bcd-device-libfuzzer PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/include
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include)
+  ytec_configure_target(ytec-bcd-device-libfuzzer)
+  target_compile_definitions(ytec-bcd-device-libfuzzer PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-bcd-device-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-bcd-device-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()
+if(YTEC_BUILD_WINRE_METADATA_LIBFUZZER)
+  if(MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "YTEC_BUILD_WINRE_METADATA_LIBFUZZER requires MSVC 19.50 or newer")
+  endif()
+  # Instrument the exact parser, shared plan validator and CRC implementation;
+  # the twin has no native file/session/record-store backend or disk I/O.
+  add_library(ytec-winre-metadata-fuzz-codec STATIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/winre_metadata_record.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/winre_metadata_transaction.cpp
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/src/crc32.cpp)
+  target_include_directories(ytec-winre-metadata-fuzz-codec PUBLIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/include
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include
+    ${PROJECT_SOURCE_DIR}/src/DiskModel/include)
+  ytec_configure_target(ytec-winre-metadata-fuzz-codec)
+  target_compile_definitions(ytec-winre-metadata-fuzz-codec PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-winre-metadata-fuzz-codec PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  add_executable(ytec-winre-metadata-libfuzzer MetadataFuzz/winre_metadata_libfuzzer.cpp)
+  target_link_libraries(ytec-winre-metadata-libfuzzer PRIVATE ytec-winre-metadata-fuzz-codec)
+  ytec_configure_target(ytec-winre-metadata-libfuzzer)
+  target_compile_definitions(ytec-winre-metadata-libfuzzer PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-winre-metadata-libfuzzer PRIVATE /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-winre-metadata-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()
 
 option(
   YTEC_BUILD_IMAGE_LIBFUZZER
@@ -2416,3 +2868,223 @@ add_test(
   NAME ytec-efi-delete-transaction-windows-tests
   COMMAND ytec-efi-delete-transaction-windows-tests
 )
+
+add_executable(ytec-media-driver-session-tests Unit/media_driver_session_tests.cpp)
+target_link_libraries(ytec-media-driver-session-tests PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-media-driver-session-tests)
+add_test(NAME ytec-media-driver-session-tests COMMAND ytec-media-driver-session-tests)
+
+add_executable(ytec-rescue-wim-bridge-abi-tests Unit/rescue_wim_bridge_abi_tests.cpp)
+target_link_libraries(ytec-rescue-wim-bridge-abi-tests PRIVATE ytec-rescue-wim-bridge)
+ytec_configure_target(ytec-rescue-wim-bridge-abi-tests)
+set_target_properties(ytec-rescue-wim-bridge-abi-tests PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rescue-wim-bridge-abi-tests")
+add_custom_target(ytec-rescue-wim-bridge-test-runtime
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/rescue-wim-bridge-abi-tests"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:ytec-rescue-wim-bridge>" "${CMAKE_CURRENT_BINARY_DIR}/rescue-wim-bridge-abi-tests"
+  DEPENDS ytec-rescue-wim-bridge
+  VERBATIM)
+add_dependencies(ytec-rescue-wim-bridge-abi-tests ytec-rescue-wim-bridge-test-runtime)
+add_test(NAME ytec-rescue-wim-bridge-abi-tests COMMAND ytec-rescue-wim-bridge-abi-tests)
+
+add_executable(ytec-efi-boot-file-tests Unit/efi_boot_file_tests.cpp)
+target_link_libraries(ytec-efi-boot-file-tests PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-efi-boot-file-tests)
+add_test(NAME ytec-efi-boot-file-tests COMMAND ytec-efi-boot-file-tests)
+
+add_executable(ytec-winpe-ram-volume-mapping-tests Unit/winpe_ram_volume_mapping_tests.cpp)
+target_link_libraries(ytec-winpe-ram-volume-mapping-tests PRIVATE ytec::restore_resume)
+ytec_configure_target(ytec-winpe-ram-volume-mapping-tests)
+add_test(NAME ytec-winpe-ram-volume-mapping-tests COMMAND ytec-winpe-ram-volume-mapping-tests)
+
+set(_ytec_bridge_interop_runtime_arguments)
+if(YTEC_ENABLE_ASAN)
+  # Production binding restricts DLL dependencies to its own directory and
+  # System32. Preload only the active compiler's runtime in this test host.
+  get_filename_component(_ytec_bridge_compiler_directory "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  set(_ytec_bridge_asan_runtime "${_ytec_bridge_compiler_directory}/clang_rt.asan_dynamic-x86_64.dll")
+  if(NOT EXISTS "${_ytec_bridge_asan_runtime}")
+    message(FATAL_ERROR "Compiler ASan runtime required by managed interop test")
+  endif()
+  list(APPEND _ytec_bridge_interop_runtime_arguments -SanitizerRuntimePath "${_ytec_bridge_asan_runtime}")
+endif()
+add_test(NAME ytec-rescue-wim-managed-interop-tests
+  COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+    -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "${PROJECT_SOURCE_DIR}/scripts/Test-RescueWimBridgeInterop.ps1"
+    -DllPath "$<TARGET_FILE:ytec-rescue-wim-bridge>"
+    ${_ytec_bridge_interop_runtime_arguments})
+
+add_executable(ytec-media-driver-review-tests Unit/media_driver_review_tests.cpp)
+target_link_libraries(ytec-media-driver-review-tests PRIVATE ytec::windows_app)
+ytec_configure_target(ytec-media-driver-review-tests)
+add_test(NAME ytec-media-driver-review-tests COMMAND ytec-media-driver-review-tests)
+
+# Explicit isolated-VM GUI acceptance only. Never add this to host CTest:
+# it creates its own windows and captures them, without media/disk execution.
+add_executable(ytec-media-driver-picker-ui-acceptance WIN32
+  Integration/media_driver_picker_ui_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-media-driver-picker-ui-acceptance PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_link_libraries(ytec-media-driver-picker-ui-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comctl32)
+target_link_options(ytec-media-driver-picker-ui-acceptance PRIVATE
+  "/MANIFESTUAC:level='asInvoker' uiAccess='false'")
+ytec_configure_target(ytec-media-driver-picker-ui-acceptance)
+
+# Actual local-ADK ISO integration, explicitly invoked only inside the offline
+# synthetic VM scratch fixture. It is deliberately excluded from host CTest.
+add_executable(ytec-reviewed-media-iso-acceptance
+  Integration/windows_reviewed_media_iso_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-reviewed-media-iso-acceptance PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_link_libraries(ytec-reviewed-media-iso-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comctl32)
+ytec_configure_target(ytec-reviewed-media-iso-acceptance)
+
+# Full actual main-window ISO flow. Explicit isolated-VM invocation only,
+# never host CTest. Rename only the entrypoint on this target; retain every
+# production inventory, admission, confirmation and writer path unchanged.
+set_source_files_properties(
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc" PROPERTIES OBJECT_DEPENDS
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/assets/tsumugi-drive.ico")
+set_source_files_properties("${YTEC_BRAND_RESOURCE}" PROPERTIES OBJECT_DEPENDS
+  "${YTEC_BRAND_DEPENDENCIES}")
+
+add_executable(ytec-main-media-acceptance
+  Integration/windows_main_media_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/main.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.manifest"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-main-media-acceptance PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_compile_definitions(ytec-main-media-acceptance PRIVATE
+  UNICODE _UNICODE wWinMain=ytec_product_main_entry
+  YTEC_PRODUCT_VERSION="${YTEC_PRODUCT_VERSION}")
+target_link_libraries(ytec-main-media-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comdlg32 comctl32 dwmapi
+  ntdll shell32 shcore uxtheme)
+target_link_options(ytec-main-media-acceptance PRIVATE
+  "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+ytec_configure_target(ytec-main-media-acceptance)
+
+# Native driver source evidence for offline VM WIM acceptance. Explicitly
+# invoked under its guarded VM path; deliberately excluded from host CTest.
+add_executable(ytec-driver-inventory-evidence
+  Integration/windows_driver_inventory_evidence.cpp)
+target_link_libraries(ytec-driver-inventory-evidence PRIVATE ytec::media_builder)
+ytec_configure_target(ytec-driver-inventory-evidence)
+
+# Actual clone main-window acceptance; fresh synthetic disk identities only.
+# No behavior overrides and no host CTest registration.
+add_executable(ytec-main-clone-acceptance
+  Integration/windows_main_clone_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/main.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.manifest"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-main-clone-acceptance PRIVATE "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_compile_definitions(ytec-main-clone-acceptance PRIVATE
+  UNICODE _UNICODE wWinMain=ytec_product_main_entry YTEC_PRODUCT_VERSION="${YTEC_PRODUCT_VERSION}")
+target_link_libraries(ytec-main-clone-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comdlg32 comctl32 dwmapi ntdll shell32 shcore uxtheme)
+target_link_options(ytec-main-clone-acceptance PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+ytec_configure_target(ytec-main-clone-acceptance)
+
+# Real system clone through the same product entrypoint; isolated VM only.
+# Stable identities and synthetic corpus are mandatory. Never host CTest.
+add_executable(ytec-main-system-clone-acceptance
+  Integration/windows_main_system_clone_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/main.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.manifest"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-main-system-clone-acceptance PRIVATE "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_compile_definitions(ytec-main-system-clone-acceptance PRIVATE
+  UNICODE _UNICODE wWinMain=ytec_product_main_entry YTEC_PRODUCT_VERSION="${YTEC_PRODUCT_VERSION}")
+target_link_libraries(ytec-main-system-clone-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comdlg32 comctl32 dwmapi ntdll shell32 shcore uxtheme)
+target_link_options(ytec-main-system-clone-acceptance PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+ytec_configure_target(ytec-main-system-clone-acceptance)
+
+add_executable(ytec-system-clone-boot-diagnostic Integration/windows_system_clone_boot_diagnostic.cpp)
+target_link_libraries(ytec-system-clone-boot-diagnostic PRIVATE ytec::boot_repair ytec::disk_model ytec::ui_support)
+target_link_options(ytec-system-clone-boot-diagnostic PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+ytec_configure_target(ytec-system-clone-boot-diagnostic)
+
+# Explicit isolated-VM diagnostic; never execute against host disk inventory.
+add_executable(ytec-clone-source-winre-vm-diagnostic EXCLUDE_FROM_ALL
+  Integration/windows_clone_source_winre_vm_diagnostic.cpp)
+target_link_libraries(ytec-clone-source-winre-vm-diagnostic PRIVATE ytec::boot_repair WindowsAppLogic)
+ytec_configure_target(ytec-clone-source-winre-vm-diagnostic)
+
+  add_executable(ytec-cloned-winre-target-vm-diagnostic EXCLUDE_FROM_ALL
+    Integration/windows_cloned_winre_target_vm_diagnostic.cpp)
+  target_link_libraries(ytec-cloned-winre-target-vm-diagnostic PRIVATE ytec::boot_repair)
+  ytec_configure_target(ytec-cloned-winre-target-vm-diagnostic)
+
+add_executable(ytec-windows-bcd-rename-tests Integration/windows_bcd_rename_tests.cpp)
+target_link_libraries(ytec-windows-bcd-rename-tests PRIVATE ytec::boot_repair)
+ytec_configure_target(ytec-windows-bcd-rename-tests)
+add_test(NAME ytec-windows-bcd-rename-tests COMMAND ytec-windows-bcd-rename-tests)
+
+# Same-process actual encrypted image/restore flow; isolated synthetic VM only.
+add_executable(ytec-main-image-restore-acceptance
+  Integration/windows_main_image_restore_acceptance.cpp
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/main.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/media_driver_picker.cpp"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.manifest"
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/windows_app.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/line_seed_fonts.rc"
+  "${PROJECT_SOURCE_DIR}/src/UiSupport/resources/brand_assets.rc")
+target_include_directories(ytec-main-image-restore-acceptance PRIVATE "${PROJECT_SOURCE_DIR}/src/WindowsApp/src")
+target_compile_definitions(ytec-main-image-restore-acceptance PRIVATE
+  UNICODE _UNICODE wWinMain=ytec_product_main_entry YTEC_PRODUCT_VERSION="${YTEC_PRODUCT_VERSION}")
+target_link_libraries(ytec-main-image-restore-acceptance PRIVATE
+  ytec::windows_app ytec::ui_support comdlg32 comctl32 dwmapi ntdll shell32 shcore uxtheme bcrypt)
+target_link_options(ytec-main-image-restore-acceptance PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+ytec_configure_target(ytec-main-image-restore-acceptance)
+
+option(YTEC_BUILD_WINRE_STATUS_LIBFUZZER
+  "Build the opt-in in-memory REAgentC status parser fuzz target" OFF)
+if(YTEC_BUILD_WINRE_STATUS_LIBFUZZER)
+  if(MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "WinRE status libFuzzer requires MSVC 19.50 or newer")
+  endif()
+  # Only the production byte parser is instrumented; no process, disk, image
+  # probe, registration transaction, metadata session or publication backend.
+  add_library(ytec-winre-status-fuzz-codec STATIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/reagentc_status.cpp)
+  target_include_directories(ytec-winre-status-fuzz-codec PUBLIC
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/include
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include
+    ${PROJECT_SOURCE_DIR}/src/DiskModel/include)
+  ytec_configure_target(ytec-winre-status-fuzz-codec)
+  target_compile_definitions(ytec-winre-status-fuzz-codec PRIVATE
+    _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-winre-status-fuzz-codec PRIVATE
+    /fsanitize=fuzzer /fsanitize=address /Zi)
+  add_executable(ytec-winre-status-libfuzzer WinReStatusFuzz/reagentc_status_libfuzzer.cpp)
+  target_link_libraries(ytec-winre-status-libfuzzer PRIVATE ytec-winre-status-fuzz-codec)
+  ytec_configure_target(ytec-winre-status-libfuzzer)
+  target_compile_definitions(ytec-winre-status-libfuzzer PRIVATE
+    _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+  target_compile_options(ytec-winre-status-libfuzzer PRIVATE
+    /fsanitize=fuzzer /fsanitize=address /Zi)
+  target_link_options(ytec-winre-status-libfuzzer PRIVATE /INCREMENTAL:NO)
+endif()

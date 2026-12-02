@@ -80,6 +80,12 @@ struct DriverPackageCandidate final {
   std::wstring decision_summary;
 };
 
+// Opaque, per-discovery selection token: binds the canonical INF path and
+// package contents. This is not a persisted identifier or trust authority.
+// Rediscovery after a source change must not resolve an earlier selection.
+[[nodiscard]] clonecore::Result<std::string> make_driver_candidate_id_v2(
+    const DriverCandidateEvidence& evidence);
+
 struct DriverDiscoveryReport final {
   DriverOrigin origin{DriverOrigin::current_pc};
   std::filesystem::path inspected_root;
@@ -113,11 +119,13 @@ struct DriverInjectionItem final {
   std::uint64_t package_total_bytes{};
   std::size_t package_file_count{};
   std::wstring signer;
+  [[nodiscard]] bool operator==(const DriverInjectionItem&) const = default;
 };
 
 struct DriverInjectionCommand final {
   std::filesystem::path executable;
   std::vector<std::wstring> arguments;
+  [[nodiscard]] bool operator==(const DriverInjectionCommand&) const = default;
 };
 
 // No mutating accessor is exposed.  The plan contains only candidates that
@@ -168,10 +176,10 @@ build_driver_injection_plan(
 [[nodiscard]] clonecore::Status revalidate_driver_injection_plan(
     const DriverInjectionPlan& plan);
 
-// The current Windows rescue-media pipeline has no typed hand-off for this
-// plan yet.  Keep this false until the product WIM mount transaction consumes
-// DriverInjectionPlan and calls revalidate_driver_injection_plan immediately
-// before launching each command.
+// Full product acceptance is still outstanding: typed transport and the
+// native transaction exist, and the GUI has limited current-PC VM acceptance.
+// Keep this false until reviewed GUI selections complete the actual product
+// WIM/media route, including manufacturer inputs and failure/retention checks.
 inline constexpr bool kDriverInjectionProductionExecutionConnected = false;
 
 [[nodiscard]] std::wstring_view driver_origin_label(

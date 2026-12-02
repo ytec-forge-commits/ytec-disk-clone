@@ -203,7 +203,15 @@ void append_detail_line(
   output += line;
 }
 
-std::wstring sanitize_detail_text(const std::wstring_view source) {
+std::wstring sanitize_detail_text(const std::wstring_view source,
+    const ErrorPresentationLanguage language) {
+  const bool english = language == ErrorPresentationLanguage::english;
+  const std::wstring_view omission_marker = english
+      ? L"[Some details were omitted]" : kOmissionMarker;
+  const std::wstring_view secret_marker = english
+      ? L"[A line containing secret values was omitted]" : kSecretMarker;
+  const std::wstring_view path_marker = english
+      ? L"[A line containing a path was omitted]" : kPathMarker;
   const std::size_t bounded_length =
       (std::min)(source.size(), kMaximumSourceCharacters);
   const std::wstring_view bounded = source.substr(0U, bounded_length);
@@ -223,10 +231,10 @@ std::wstring sanitize_detail_text(const std::wstring_view source) {
     if (!line.empty()) {
       ++line_count;
       if (contains_secret_label(line)) {
-        append_detail_line(output, kSecretMarker, omitted);
+        append_detail_line(output, secret_marker, omitted);
         omitted = true;
       } else if (contains_absolute_path(line)) {
-        append_detail_line(output, kPathMarker, omitted);
+        append_detail_line(output, path_marker, omitted);
         omitted = true;
       } else if (looks_like_stack_line(line)) {
         omitted = true;
@@ -247,13 +255,44 @@ std::wstring sanitize_detail_text(const std::wstring_view source) {
   if (cursor < bounded.size()) {
     omitted = true;
   }
-  if (omitted && output.find(kOmissionMarker) == std::wstring::npos) {
-    append_detail_line(output, kOmissionMarker, omitted);
+  if (omitted && output.find(omission_marker) == std::wstring::npos) {
+    append_detail_line(output, omission_marker, omitted);
   }
   return truncate_with_marker(output, kMaximumErrorDetailCharacters);
 }
 
-std::wstring summary_for(const clonecore::ErrorCode code) {
+std::wstring summary_for(const clonecore::ErrorCode code,
+    const ErrorPresentationLanguage language) {
+  if (language == ErrorPresentationLanguage::english) {
+    switch (code) {
+      case clonecore::ErrorCode::invalid_argument:
+        return L"The input could not be validated";
+      case clonecore::ErrorCode::invalid_data:
+        return L"Data that cannot be handled safely was detected";
+      case clonecore::ErrorCode::access_denied:
+        return L"The required access could not be verified";
+      case clonecore::ErrorCode::enumeration_failed:
+      case clonecore::ErrorCode::query_failed:
+        return L"Connected disk information could not be verified";
+      case clonecore::ErrorCode::io_failed:
+        return L"The read/write operation did not complete safely";
+      case clonecore::ErrorCode::identity_mismatch:
+        return L"The reviewed target has changed";
+      case clonecore::ErrorCode::confirmation_required:
+        return L"The safety review is incomplete";
+      case clonecore::ErrorCode::unsupported_layout:
+        return L"This disk layout is not supported";
+      case clonecore::ErrorCode::verification_failed:
+        return L"Result verification failed";
+      case clonecore::ErrorCode::unsupported_platform:
+        return L"This environment is not supported";
+      case clonecore::ErrorCode::cancelled:
+        return L"The operation was cancelled";
+      case clonecore::ErrorCode::internal_error:
+      default:
+        return L"An internal error prevented the operation from continuing";
+    }
+  }
   switch (code) {
     case clonecore::ErrorCode::invalid_argument:
       return L"入力内容を確認できませんでした";
@@ -284,7 +323,38 @@ std::wstring summary_for(const clonecore::ErrorCode code) {
   return L"アプリ内部で処理を続けられませんでした";
 }
 
-std::wstring next_action_for(const clonecore::ErrorCode code) {
+std::wstring next_action_for(const clonecore::ErrorCode code,
+    const ErrorPresentationLanguage language) {
+  if (language == ErrorPresentationLanguage::english) {
+    switch (code) {
+      case clonecore::ErrorCode::invalid_argument:
+        return L"Check the input, then make your selection again.";
+      case clonecore::ErrorCode::invalid_data:
+        return L"Do not modify the target. Reload and review its contents.";
+      case clonecore::ErrorCode::access_denied:
+        return L"Check the save location and required permissions before retrying.";
+      case clonecore::ErrorCode::enumeration_failed:
+      case clonecore::ErrorCode::query_failed:
+        return L"Check connections, reload, then select the target again.";
+      case clonecore::ErrorCode::io_failed:
+        return L"Do not treat the target as complete. Check connections and the diagnostic log.";
+      case clonecore::ErrorCode::identity_mismatch:
+        return L"Do not start the operation. Reload and select the target again.";
+      case clonecore::ErrorCode::confirmation_required:
+        return L"Review the displayed target and precautions before retrying.";
+      case clonecore::ErrorCode::unsupported_layout:
+        return L"Select a supported layout or inspect it using rescue media.";
+      case clonecore::ErrorCode::verification_failed:
+        return L"Do not treat the target as complete. Review the details and diagnostic log.";
+      case clonecore::ErrorCode::unsupported_platform:
+        return L"Retry in a supported Windows or WinPE environment.";
+      case clonecore::ErrorCode::cancelled:
+        return L"If needed, review the target again and restart from the beginning.";
+      case clonecore::ErrorCode::internal_error:
+      default:
+        return L"Do not repeat the operation. Copy the details for diagnosis.";
+    }
+  }
   switch (code) {
     case clonecore::ErrorCode::invalid_argument:
       return L"入力内容を確認して、もう一度選択してください。";
@@ -361,25 +431,30 @@ std::wstring bounded_join(
 }  // namespace
 
 ErrorPresentation make_error_presentation(
-    const clonecore::Error& error) {
-  const std::wstring operation = sanitize_detail_text(error.operation);
-  const std::wstring message = sanitize_detail_text(error.message);
+    const clonecore::Error& error,
+    const ErrorPresentationLanguage language) {
+  const bool english = language == ErrorPresentationLanguage::english;
+  const auto normalized_language = english ? ErrorPresentationLanguage::english
+                                         : ErrorPresentationLanguage::japanese;
+  const std::wstring operation = sanitize_detail_text(error.operation, normalized_language);
+  const std::wstring message = sanitize_detail_text(error.message, normalized_language);
   std::wstring details;
-  append_labeled_detail(details, L"操作: ", operation);
-  append_labeled_detail(details, L"内容: ", message);
+  append_labeled_detail(details, english ? L"Operation: " : L"操作: ", operation);
+  append_labeled_detail(details, english ? L"Message: " : L"内容: ", message);
   append_labeled_detail(
-      details, L"内部コード: ", clonecore::error_code_name(error.code));
+      details, english ? L"Internal code: " : L"内部コード: ", clonecore::error_code_name(error.code));
   append_labeled_detail(
-      details, L"Nativeコード: ", native_code_text(error.native_code));
+      details, english ? L"Native code: " : L"Nativeコード: ", native_code_text(error.native_code));
   details = truncate_with_marker(details, kMaximumErrorDetailCharacters);
 
   ErrorPresentation presentation{
       .summary = truncate_with_marker(
-          summary_for(error.code), kMaximumErrorSummaryCharacters),
+          summary_for(error.code, normalized_language), kMaximumErrorSummaryCharacters),
       .code = make_code_text(error),
       .next_action = truncate_with_marker(
-          next_action_for(error.code), kMaximumErrorNextActionCharacters),
+          next_action_for(error.code, normalized_language), kMaximumErrorNextActionCharacters),
       .details = std::move(details),
+      .language = normalized_language,
   };
   presentation.details_expandable = !presentation.details.empty();
   presentation.details_copyable = !presentation.details.empty();
@@ -388,6 +463,7 @@ ErrorPresentation make_error_presentation(
 
 std::wstring format_error_primary(
     const ErrorPresentation& presentation) {
+  const bool english = presentation.language == ErrorPresentationLanguage::english;
   const std::wstring summary = sanitize_primary_field(
       presentation.summary, kMaximumErrorSummaryCharacters);
   const std::wstring code = sanitize_primary_field(
@@ -396,12 +472,15 @@ std::wstring format_error_primary(
       presentation.next_action, kMaximumErrorNextActionCharacters);
   std::wstring primary;
   primary.reserve(summary.size() + code.size() + next.size() + 32U);
-  primary += summary.empty() ? L"処理を続けられませんでした" : summary;
-  primary += L"\r\nコード: ";
+  primary += summary.empty()
+      ? (english ? L"The operation could not continue" : L"処理を続けられませんでした")
+      : summary;
+  primary += english ? L"\r\nCode: " : L"\r\nコード: ";
   primary += code.empty() ? L"internal_error" : code;
-  primary += L"\r\n次の操作: ";
+  primary += english ? L"\r\nNext action: " : L"\r\n次の操作: ";
   primary += next.empty()
-      ? L"詳細を確認し、対象を変更せずに停止してください。"
+      ? (english ? L"Review the details and stop without modifying the target."
+                 : L"詳細を確認し、対象を変更せずに停止してください。")
       : next;
   return truncate_with_marker(primary, kMaximumErrorPrimaryCharacters);
 }
@@ -410,9 +489,12 @@ std::wstring format_error_details_for_copy(
     const ErrorPresentation& presentation) {
   std::wstring copy = format_error_primary(presentation);
   if (presentation.details_copyable && !presentation.details.empty()) {
-    copy = bounded_join(copy, L"\r\n\r\n詳細:\r\n", kMaximumErrorCopyCharacters);
+    copy = bounded_join(copy,
+        presentation.language == ErrorPresentationLanguage::english
+            ? L"\r\n\r\nDetails:\r\n" : L"\r\n\r\n詳細:\r\n",
+        kMaximumErrorCopyCharacters);
     const std::wstring sanitized_details =
-        sanitize_detail_text(presentation.details);
+        sanitize_detail_text(presentation.details, presentation.language);
     copy = bounded_join(
         copy,
         truncate_with_marker(

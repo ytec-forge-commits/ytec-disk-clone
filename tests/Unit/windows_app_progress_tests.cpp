@@ -245,6 +245,46 @@ void test_clone_selection_safety() {
       "A SMART/NVMe abnormal target must fail closed");
 }
 
+void test_restore_and_clone_progress_do_not_claim_image_creation() {
+  using namespace ytec::windowsapp;
+  const ytec::clonecore::DiskOperationProgress data{
+    .stage=ytec::clonecore::DiskOperationStage::copying_data,
+    .total_read_bytes=64ULL*1024ULL*1024ULL,.total_write_bytes=64ULL*1024ULL*1024ULL,
+    .total_verify_bytes=64ULL*1024ULL*1024ULL,.read_bytes=32ULL*1024ULL*1024ULL,
+    .written_bytes=32ULL*1024ULL*1024ULL,.verified_bytes=32ULL*1024ULL*1024ULL,
+    .cancellation_allowed=true,.pause_allowed=true};
+  for(auto language:{UiLanguage::japanese,UiLanguage::english}) {
+    const auto restore=build_online_image_progress_view(data,std::chrono::seconds(4),TransferProgressOperation::image_restore,language);
+    check(restore.stage_label.find(language==UiLanguage::english?L"Restoring":L"復元")!=std::wstring::npos &&
+      restore.stage_label.find(L"Snapshot")==std::wstring::npos && restore.stage_label.find(L"VSS")==std::wstring::npos,
+      "Restore progress must describe image-to-destination restoration, not VSS image creation");
+    check(restore.fraction==0.5 && restore.read_label==L"32 / 64 MiB" && restore.write_label==L"32 / 64 MiB" &&
+      restore.verified_label==L"32 / 64 MiB" && restore.cancellation_allowed && restore.pause_allowed,
+      "Operation-specific labels must preserve measured counters and actual control availability");
+    const auto clone=build_online_image_progress_view(data,std::chrono::seconds(4),TransferProgressOperation::drive_clone,language);
+    check(clone.stage_label.find(language==UiLanguage::english?L"Cloning":L"複製")!=std::wstring::npos,
+      "Clone progress must describe destination cloning");
+    const auto create=build_online_image_progress_view(data,std::chrono::seconds(4),TransferProgressOperation::image_create,language);
+    check(create.stage_label.find(language==UiLanguage::english?L"image":L"イメージ")!=std::wstring::npos,
+      "Image creation must retain its own stage meaning");
+  }
+  const auto english=build_online_image_progress_view(data,std::chrono::seconds(4),TransferProgressOperation::image_restore,UiLanguage::english);
+  check(english.elapsed_label==L"4s" && english.remaining_label==L"4s","English restore ETA must not contain Japanese units");
+  auto verifying=data;verifying.stage=ytec::clonecore::DiskOperationStage::verifying_final;
+  const auto read_only_pass=build_online_image_progress_view(verifying,std::chrono::seconds(5),TransferProgressOperation::image_restore,UiLanguage::english);
+  check(read_only_pass.stage_label.find(L"Verifying")!=std::wstring::npos &&
+    read_only_pass.stage_label.find(L"destination")==std::wstring::npos && read_only_pass.remaining_label==L"Verifying",
+    "The shared full-verification stage may precede target writes; it cannot claim destination finalization");
+  auto final=data;final.stage=ytec::clonecore::DiskOperationStage::committing_partition_table;
+  final.cancellation_allowed=false;final.pause_allowed=false;
+  const auto commit=build_online_image_progress_view(final,std::chrono::seconds(5),TransferProgressOperation::image_restore,UiLanguage::english);
+  check(commit.stage_label.find(L"partition table")!=std::wstring::npos && commit.remaining_label==L"Finalizing" &&
+    !commit.cancellation_allowed && !commit.pause_allowed,"Layout commit must keep truthful finalization and disabled controls");
+  final.stage=ytec::clonecore::DiskOperationStage::completed;
+  const auto completed=build_online_image_progress_view(final,std::chrono::seconds(5),TransferProgressOperation::image_restore,UiLanguage::english);
+  check(completed.stage_label==L"Restore completed" && completed.fraction==1.0,"Restoration completion cannot be called image creation completion");
+}
+
 void test_transfer_mode_context_is_explicit_and_fail_closed() {
   using ytec::windowsapp::WindowsTransferModeChoice;
   using ytec::windowsapp::WindowsTransferModeContext;
@@ -412,6 +452,7 @@ int main() {
     test_eta_and_progress_are_bounded();
     test_terminal_labels();
     test_online_image_progress_keeps_work_streams_distinct();
+    test_restore_and_clone_progress_do_not_claim_image_creation();
     test_clone_selection_safety();
     test_transfer_mode_context_is_explicit_and_fail_closed();
     std::cout << "windows app progress tests: PASS\n";

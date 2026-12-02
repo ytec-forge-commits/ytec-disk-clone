@@ -1,6 +1,8 @@
 #include "ytec/windowsapp/online_direct_clone.h"
+#include "ytec/windowsapp/online_direct_gpt_capture_values.h"
 
 #include "ytec/bootrepair/clone_boot_finalization.h"
+#include "ytec/vssrequester/asr_bcd.h"
 
 #include "ytec/clonecore/gpt.h"
 #include "ytec/clonecore/mbr.h"
@@ -473,9 +475,19 @@ bool same_source_layout(
   if (left.partition_style != right.partition_style ||
       left.snapshot_partitions.size() != right.snapshot_partitions.size() ||
       left.locked_partitions.size() != right.locked_partitions.size() ||
+      left.esp_partition.has_value() != right.esp_partition.has_value() ||
       left.static_physical_ranges.size() !=
           right.static_physical_ranges.size()) {
     return false;
+  }
+  if (left.esp_partition) {
+    const auto& lhs = *left.esp_partition;
+    const auto& rhs = *right.esp_partition;
+    if (lhs.partition_index != rhs.partition_index ||
+        lhs.disk_offset != rhs.disk_offset || lhs.length != rhs.length ||
+        lhs.unique_guid != rhs.unique_guid) {
+      return false;
+    }
   }
   for (std::size_t index = 0;
        index < left.locked_partitions.size(); ++index) {
@@ -591,6 +603,42 @@ clonecore::Status validate_reviewed_layouts(
   return clonecore::success_status();
 }
 
+clonecore::Status validate_copied_gpt_target_layout(
+    const diskmodel::ReidentifiedPhysicalClone& observed) {
+  const auto& source=observed.source;
+  const auto& target=observed.target;
+  if(source.partition_style!=diskmodel::PartitionStyle::gpt ||
+      target.partition_style!=diskmodel::PartitionStyle::gpt ||
+      source.disk_identifier.empty() || target.disk_identifier.empty() ||
+      equals_case_insensitive(source.disk_identifier,target.disk_identifier) ||
+      source.partitions.empty() ||
+      source.partitions.size()!=target.partitions.size())
+    return clonecore::Status::failure(direct_error(
+        clonecore::ErrorCode::identity_mismatch,ERROR_DEVICE_REINITIALIZATION_NEEDED,
+        L"GPT synthetic copied target layout",
+        L"コピー後の対象GPT配置を一意に確認できません。 / Copied GPT layout is not unique."));
+  auto source_parts=source.partitions;
+  auto target_parts=target.partitions;
+  const auto by_offset=[](const auto& left,const auto& right){
+    return left.offset_bytes<right.offset_bytes;};
+  std::sort(source_parts.begin(),source_parts.end(),by_offset);
+  std::sort(target_parts.begin(),target_parts.end(),by_offset);
+  for(std::size_t i=0;i<source_parts.size();++i){
+    const auto& before=source_parts[i];
+    const auto& copied=target_parts[i];
+    if(before.type!=copied.type ||
+        before.offset_bytes!=copied.offset_bytes ||
+        before.size_bytes!=copied.size_bytes ||
+        before.identifier.empty() || copied.identifier.empty() ||
+        equals_case_insensitive(before.identifier,copied.identifier))
+      return clonecore::Status::failure(direct_error(
+          clonecore::ErrorCode::identity_mismatch,ERROR_DEVICE_REINITIALIZATION_NEEDED,
+          L"GPT synthetic copied target partition",
+          L"コピー後の対象区画がコピー元の役割・配置と一致しません。 / Copied GPT partition roles or ranges differ."));
+  }
+  return clonecore::success_status();
+}
+
 clonecore::Status validate_dependencies(
     const OnlineDirectCloneRequest& request,
     const OnlineDirectCloneDependencies& dependencies) {
@@ -630,7 +678,9 @@ clonecore::Status validate_dependencies(
       !dependencies.open_offline_target ||
       !dependencies.collect_mbr_signatures ||
       !dependencies.execute_clone_engine ||
-      !dependencies.finalize_target_boot) {
+      !dependencies.finalize_target_boot ||
+      (request.expected_source.is_system_disk &&
+       (!dependencies.inspect_source_winre || !dependencies.open_source_winre_snapshot))) {
     return clonecore::Status::failure(direct_error(
         clonecore::ErrorCode::invalid_argument,
         ERROR_INVALID_PARAMETER,
@@ -719,6 +769,50 @@ class RejectingNtfsUsedRangeProvider final
   }
 };
 
+// Borrows the retained ESP only while the owning VSS callback and its GPT
+// recovery capture remain in scope. Every copy read crosses both guards.
+class OnlineDirectOwnedGptEspReader final : public clonecore::ISourceDiskReader {
+ public:
+  OnlineDirectOwnedGptEspReader(
+      OnlineDirectGptOwnedCapture& capture,
+      bootrepair::CloneSourceSnapshotGuard guard)
+      : capture_(capture), guard_(std::move(guard)) {}
+
+  [[nodiscard]] std::uint64_t size_bytes() const noexcept override {
+    return capture_.delivery.esp_reader().size_bytes();
+  }
+  [[nodiscard]] std::uint32_t logical_sector_size() const noexcept override {
+    return capture_.delivery.esp_reader().logical_sector_size();
+  }
+  [[nodiscard]] clonecore::Result<std::vector<std::byte>> read(
+      std::uint64_t offset, std::size_t length) const override {
+    using R = clonecore::Result<std::vector<std::byte>>;
+    if (!capture_.held_recovery || !guard_)
+      return R::failure(direct_error(clonecore::ErrorCode::verification_failed,
+          ERROR_INVALID_HANDLE, L"GPT owned ESP copy route",
+          L"回復入力の所有が失われました。 / Recovery input ownership was lost."));
+    auto checked = guard_();
+    if (!checked) return R::failure(checked.error());
+    checked = capture_.held_recovery->revalidate();
+    if (!checked) return R::failure(checked.error());
+    auto bytes = capture_.delivery.esp_reader().read(offset, length);
+    if (!bytes) return bytes;
+    if (bytes.value().size() != length)
+      return R::failure(direct_error(clonecore::ErrorCode::io_failed,
+          ERROR_HANDLE_EOF, L"GPT owned ESP copy route",
+          L"保持ESPを完全に読み取れませんでした。 / Retained ESP read was short."));
+    checked = capture_.held_recovery->revalidate();
+    if (!checked) return R::failure(checked.error());
+    checked = guard_();
+    if (!checked) return R::failure(checked.error());
+    return bytes;
+  }
+
+ private:
+  OnlineDirectGptOwnedCapture& capture_;
+  bootrepair::CloneSourceSnapshotGuard guard_;
+};
+
 class OnlineDirectCompositeReader final
     : public clonecore::ISourceDiskReader {
  public:
@@ -726,11 +820,13 @@ class OnlineDirectCompositeReader final
       const clonecore::ISourceDiskReader* physical,
       std::vector<OnlineDirectSnapshotReader> snapshots,
       std::vector<OnlineDirectLockedReader> locked,
-      std::vector<clonecore::ByteRange> fixed)
+      std::vector<clonecore::ByteRange> fixed,
+      std::optional<OnlineDirectEspReaderRoute> esp)
       : physical_(physical),
         snapshots_(std::move(snapshots)),
         locked_(std::move(locked)),
-        fixed_(std::move(fixed)) {}
+        fixed_(std::move(fixed)),
+        esp_(std::move(esp)) {}
 
   [[nodiscard]] std::uint64_t size_bytes() const noexcept override {
     return physical_->size_bytes();
@@ -808,6 +904,33 @@ class OnlineDirectCompositeReader final
                 L"1回の読取りがVolume lock境界をまたいでいます"));
       }
     }
+    if (esp_) {
+      const auto& esp = *esp_;
+      const std::uint64_t route_end = esp.disk_offset + esp.length;
+      if (offset >= esp.disk_offset && end <= route_end) {
+        auto bytes = esp.reader->read(offset - esp.disk_offset, length);
+        if (!bytes || bytes.value().size() != length) {
+          return bytes
+              ? clonecore::Result<std::vector<std::byte>>::failure(
+                    direct_error(
+                        clonecore::ErrorCode::io_failed,
+                        ERROR_HANDLE_EOF,
+                        L"オンラインESP合成Reader",
+                        L"保持ESPから要求長を完全に読み取れませんでした"))
+              : clonecore::Result<std::vector<std::byte>>::failure(
+                    bytes.error());
+        }
+        return bytes;
+      }
+      if (offset < route_end && esp.disk_offset < end) {
+        return clonecore::Result<std::vector<std::byte>>::failure(
+            direct_error(
+                clonecore::ErrorCode::unsupported_layout,
+                ERROR_NOT_SUPPORTED,
+                L"オンラインESP合成Reader境界",
+                L"1回の読取りがESP境界をまたいでいます"));
+      }
+    }
     for (const auto& fixed : fixed_) {
       const std::uint64_t route_end = fixed.offset + fixed.length;
       if (offset >= fixed.offset && end <= route_end) {
@@ -838,6 +961,7 @@ class OnlineDirectCompositeReader final
   std::vector<OnlineDirectSnapshotReader> snapshots_;
   std::vector<OnlineDirectLockedReader> locked_;
   std::vector<clonecore::ByteRange> fixed_;
+  std::optional<OnlineDirectEspReaderRoute> esp_;
 };
 
 clonecore::Error append_offline_failure(
@@ -849,6 +973,36 @@ clonecore::Error append_offline_failure(
         offline.error().operation;
   }
   return primary;
+}
+
+clonecore::Status run_synthetic_existing_gpt_target_trial(
+    const OnlineDirectCloneRequest& request,
+    const OnlineDirectCloneDependencies& dependencies,
+    const vssrequester::SnapshotCopyContext& context,
+    OnlineDirectGptOwnedCapture& capture,
+    const bootrepair::CloneSourceSnapshotGuard& source_guard) {
+  auto checked=source_guard();
+  if(checked){
+    auto current=dependencies.reidentify_clone(
+        request.expected_source,request.expected_target,request.confirmation);
+    if(!current)checked=clonecore::Status::failure(current.error());
+    else checked=validate_copied_gpt_target_layout(current.value());
+  }
+  if(checked)checked=dependencies.synthetic_gpt_existing_target_trial(
+      context,capture,source_guard,request.expected_target);
+  const auto protected_offline=dependencies.set_physical_target_offline(
+      request.expected_target,request.confirmation,true);
+  if(!checked)return clonecore::Status::failure(
+      append_offline_failure(checked.error(),protected_offline));
+  if(!protected_offline)return protected_offline;
+  checked=context.revalidate_snapshot_generation();
+  if(checked)checked=context.revalidate_asr_evidence(context);
+  if(checked)checked=capture.held_recovery->revalidate();
+  if(!checked)return checked;
+  return clonecore::Status::failure(direct_error(
+      clonecore::ErrorCode::unsupported_layout,ERROR_NOT_SUPPORTED,
+      L"GPT synthetic existing target publication diagnostic",
+      L"合成VMの保持済みGPT対象で同一VSS世代の公開を検証しました。製品完了権限は発行しません。 / The synthetic existing GPT target publication was tested under an active VSS set; no product completion authority was issued."));
 }
 
 clonecore::Status reprotect_target_offline_after_exception(
@@ -1335,13 +1489,26 @@ build_online_direct_source_layout(
         }
       } else if (
           partition.type_guid == clonecore::gpt_type_efi_system()) {
+        if (layout.esp_partition) {
+          return clonecore::Result<OnlineDirectSourceLayout>::failure(
+              direct_error(
+                  clonecore::ErrorCode::unsupported_layout,
+                  ERROR_NOT_SUPPORTED,
+                  L"オンラインGPT ESP一意性",
+                  L"複数のESPを保持元として選択できません"));
+        }
         const auto fat = validate_boot_read(
             read_only_source, range.value(), false);
         if (!fat) {
           return clonecore::Result<OnlineDirectSourceLayout>::failure(
               fat.error());
         }
-        layout.static_physical_ranges.push_back(range.value());
+        layout.esp_partition = OnlineDirectEspPartition{
+            .partition_index = partition.entry_index,
+            .disk_offset = range.value().offset,
+            .length = range.value().length,
+            .unique_guid = partition.unique_guid,
+        };
       } else if (
           partition.type_guid ==
           clonecore::gpt_type_windows_recovery()) {
@@ -1351,7 +1518,18 @@ build_online_direct_source_layout(
           return clonecore::Result<OnlineDirectSourceLayout>::failure(
               ntfs.error());
         }
-        layout.static_physical_ranges.push_back(range.value());
+        const auto binding = find_binding(
+            partition.entry_index, volume_bindings, used);
+        if (!binding) {
+          return clonecore::Result<OnlineDirectSourceLayout>::failure(binding.error());
+        }
+        used[binding.value()] = 1;
+        layout.snapshot_partitions.push_back(OnlineDirectSnapshotPartition{
+            .partition_index = partition.entry_index,
+            .disk_offset = range.value().offset,
+            .length = range.value().length,
+            .volume_guid_path = volume_bindings[binding.value()].volume_device_path,
+        });
       } else if (
           partition.type_guid !=
           clonecore::gpt_type_microsoft_reserved()) {
@@ -1435,7 +1613,18 @@ build_online_direct_source_layout(
           return clonecore::Result<OnlineDirectSourceLayout>::failure(
               ntfs.error());
         }
-        layout.static_physical_ranges.push_back(range.value());
+        const auto binding = find_binding(
+            partition.table_index, volume_bindings, used);
+        if (!binding) {
+          return clonecore::Result<OnlineDirectSourceLayout>::failure(binding.error());
+        }
+        used[binding.value()] = 1;
+        layout.snapshot_partitions.push_back(OnlineDirectSnapshotPartition{
+            .partition_index = partition.table_index,
+            .disk_offset = range.value().offset,
+            .length = range.value().length,
+            .volume_guid_path = volume_bindings[binding.value()].volume_device_path,
+        });
       } else if (
           (partition.type == 0x0B || partition.type == 0x0C) &&
           partition.active) {
@@ -1514,15 +1703,17 @@ make_online_direct_composite_reader(
       std::move(static_physical_ranges));
 }
 
-clonecore::Result<std::unique_ptr<clonecore::ISourceDiskReader>>
-make_online_direct_composite_reader(
+static clonecore::Result<std::unique_ptr<clonecore::ISourceDiskReader>>
+make_online_direct_composite_reader_impl(
     const clonecore::ISourceDiskReader* read_only_physical_source,
     std::vector<OnlineDirectSnapshotReader> snapshot_readers,
     std::vector<OnlineDirectLockedReader> locked_readers,
-    std::vector<clonecore::ByteRange> static_physical_ranges) {
+    std::vector<clonecore::ByteRange> static_physical_ranges,
+    std::optional<OnlineDirectEspReaderRoute> esp_reader) {
   if (read_only_physical_source == nullptr ||
       (snapshot_readers.empty() && locked_readers.empty()) ||
-      static_physical_ranges.empty()) {
+      static_physical_ranges.empty() ||
+      read_only_physical_source->logical_sector_size() == 0) {
     return clonecore::Result<
         std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
         direct_error(
@@ -1607,6 +1798,63 @@ make_online_direct_composite_reader(
     }
     previous_end = end;
   }
+  if (esp_reader) {
+    const auto& esp = *esp_reader;
+    std::uint64_t end{};
+    if (!esp.reader || esp.length == 0 ||
+        !checked_add(esp.disk_offset, esp.length, end) ||
+        end > read_only_physical_source->size_bytes() ||
+        esp.reader->size_bytes() != esp.length ||
+        esp.reader->logical_sector_size() !=
+            read_only_physical_source->logical_sector_size() ||
+        esp.disk_offset % read_only_physical_source->logical_sector_size() != 0 ||
+        esp.length % read_only_physical_source->logical_sector_size() != 0) {
+      return clonecore::Result<
+          std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
+          direct_error(
+              clonecore::ErrorCode::identity_mismatch,
+              ERROR_INVALID_DATA,
+              L"オンラインESP Reader再確認",
+              L"保持ESP Readerの範囲、寸法、またはセクターが不正です"));
+    }
+    const auto overlaps_esp = [&](const std::uint64_t offset,
+                                  const std::uint64_t length) {
+      return esp.disk_offset < offset + length && offset < end;
+    };
+    for (const auto& snapshot : snapshot_readers) {
+      if (overlaps_esp(snapshot.disk_offset, snapshot.length)) {
+        return clonecore::Result<
+            std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
+            direct_error(
+                clonecore::ErrorCode::invalid_data,
+                ERROR_INVALID_DATA,
+                L"オンラインESP Reader経路分離",
+                L"ESP領域とSnapshot領域が重複しています"));
+      }
+    }
+    for (const auto& locked : locked_readers) {
+      if (overlaps_esp(locked.disk_offset, locked.length)) {
+        return clonecore::Result<
+            std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
+            direct_error(
+                clonecore::ErrorCode::invalid_data,
+                ERROR_INVALID_DATA,
+                L"オンラインESP Reader経路分離",
+                L"ESP領域とVolume lock領域が重複しています"));
+      }
+    }
+    for (const auto& fixed : static_physical_ranges) {
+      if (overlaps_esp(fixed.offset, fixed.length)) {
+        return clonecore::Result<
+            std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
+            direct_error(
+                clonecore::ErrorCode::invalid_data,
+                ERROR_INVALID_DATA,
+                L"オンラインESP Reader経路分離",
+                L"ESP領域と固定領域が重複しています"));
+      }
+    }
+  }
   for (const auto& snapshot : snapshot_readers) {
     const std::uint64_t snapshot_end =
         snapshot.disk_offset + snapshot.length;
@@ -1656,10 +1904,36 @@ make_online_direct_composite_reader(
           read_only_physical_source,
           std::move(snapshot_readers),
           std::move(locked_readers),
-          std::move(static_physical_ranges));
+          std::move(static_physical_ranges),
+          std::move(esp_reader));
   return clonecore::Result<
       std::unique_ptr<clonecore::ISourceDiskReader>>::success(
       std::move(reader));
+}
+
+clonecore::Result<std::unique_ptr<clonecore::ISourceDiskReader>>
+make_online_direct_composite_reader(
+    const clonecore::ISourceDiskReader* read_only_physical_source,
+    std::vector<OnlineDirectSnapshotReader> snapshot_readers,
+    std::vector<OnlineDirectLockedReader> locked_readers,
+    std::vector<clonecore::ByteRange> static_physical_ranges) {
+  return make_online_direct_composite_reader_impl(
+      read_only_physical_source, std::move(snapshot_readers),
+      std::move(locked_readers), std::move(static_physical_ranges),
+      std::nullopt);
+}
+
+clonecore::Result<std::unique_ptr<clonecore::ISourceDiskReader>>
+make_online_direct_composite_reader(
+    const clonecore::ISourceDiskReader* read_only_physical_source,
+    std::vector<OnlineDirectSnapshotReader> snapshot_readers,
+    std::vector<OnlineDirectLockedReader> locked_readers,
+    std::vector<clonecore::ByteRange> static_physical_ranges,
+    OnlineDirectEspReaderRoute esp_reader) {
+  return make_online_direct_composite_reader_impl(
+      read_only_physical_source, std::move(snapshot_readers),
+      std::move(locked_readers), std::move(static_physical_ranges),
+      std::move(esp_reader));
 }
 
 clonecore::Result<OnlineDirectCloneReport>
@@ -1770,6 +2044,54 @@ execute_online_direct_clone(
     return clonecore::Result<OnlineDirectCloneReport>::failure(
         layout.error());
   }
+  if (layout.value().esp_partition && !dependencies.synthetic_gpt_capture_trial) {
+    return clonecore::Result<OnlineDirectCloneReport>::failure(
+        direct_error(
+            clonecore::ErrorCode::unsupported_layout,
+            ERROR_NOT_SUPPORTED,
+            L"オンライン直接クローン GPT ESP所有",
+            L"保持ESPの所有Readerが製品経路に接続されていません。対象書込み前に停止します。 / The retained ESP reader is not bound to the product path; stopped before target writes."));
+  }
+  std::optional<bootrepair::CloneSourceWinReState> source_winre;
+  if (request.expected_source.is_system_disk) {
+    auto inspected = [&]() -> clonecore::Result<bootrepair::CloneSourceWinReState> {
+      try {
+        return dependencies.inspect_source_winre(initial.value().source);
+      } catch (...) {
+        return clonecore::Result<bootrepair::CloneSourceWinReState>::failure(direct_error(
+            clonecore::ErrorCode::internal_error, ERROR_UNHANDLED_EXCEPTION,
+            L"オンライン直接クローン WinRE元状態診断", L"読取り専用診断の例外により書込み前に停止しました"));
+      }
+    }();
+    if (!inspected) {
+      return clonecore::Result<OnlineDirectCloneReport>::failure(inspected.error());
+    }
+    const auto state_valid = bootrepair::validate_clone_source_winre_state(
+        inspected.value(), initial.value().source);
+    if (!state_valid) {
+      return clonecore::Result<OnlineDirectCloneReport>::failure(state_valid.error());
+    }
+    if(inspected.value().snapshot_content)
+      return clonecore::Result<OnlineDirectCloneReport>::failure(direct_error(
+          clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,L"Clone source preflight content",
+          L"事前診断をSnapshot所有の証明として使用できません。 / Preflight cannot supply snapshot ownership evidence."));
+    // The current native metadata backend accepts Enabled sources only.
+    // Disabled-preservation must acquire its own verified backend before this
+    // preflight gate is removed; do not copy the target and fail deterministically later.
+    if(inspected.value().enablement!=bootrepair::WinReEnablement::enabled)
+      return clonecore::Result<OnlineDirectCloneReport>::failure(direct_error(
+          clonecore::ErrorCode::unsupported_layout,ERROR_NOT_SUPPORTED,L"Online direct clone WinRE policy",
+          L"WinREが無効な状態を保持する処理は未対応のため、書込み前に停止します。 / Disabled WinRE preservation is not yet supported; no target writes were started."));
+    const bool windows_snapshotted = std::any_of(
+        layout.value().snapshot_partitions.begin(), layout.value().snapshot_partitions.end(),
+        [&](const auto& p) { return p.disk_offset == inspected.value().windows_partition_offset; });
+    if (!windows_snapshotted) {
+      return clonecore::Result<OnlineDirectCloneReport>::failure(direct_error(
+          clonecore::ErrorCode::identity_mismatch, ERROR_INVALID_DATA,
+          L"オンライン直接クローン WinRE元Windows区画", L"診断したWindows区画がNTFS Snapshot計画にありません"));
+    }
+    source_winre = inspected.take_value();
+  }
   vssrequester::WorkflowRequest workflow{
       .administrator = request.administrator,
   };
@@ -1787,6 +2109,7 @@ execute_online_direct_clone(
   const bool boot_finalization_required =
       request.expected_source.is_system_disk;
   bool boot_finalization_completed = false;
+  std::optional<bootrepair::CloneBootFinalizationReport> finalized_boot;
   std::optional<OnlineDirectCloneEngineReport> engine_report;
   const bool used_vss_snapshot = !layout.value().snapshot_partitions.empty();
   const auto copy_consistent_source =
@@ -1803,6 +2126,75 @@ execute_online_direct_clone(
               L"Snapshotコピーは1回だけ、計画と同じ件数でなければなりません"));
         }
         copy_callback_called = true;
+
+        // The workflow supplies request order, but verify the volume binding
+        // again at the reader boundary before opening any snapshot or target.
+        for (std::size_t index = 0; index < mappings.size(); ++index) {
+          if (!equals_case_insensitive(
+                  mappings[index].original_volume_guid_path,
+                  layout.value().snapshot_partitions[index].volume_guid_path)) {
+            return clonecore::Status::failure(direct_error(
+                clonecore::ErrorCode::identity_mismatch,
+                ERROR_INVALID_DATA,
+                L"オンライン直接クローン Snapshot元Volume対応",
+                L"Snapshotが確認済みコピー元Volumeに一致しません。 / Snapshot does not match the verified source volume."));
+          }
+        }
+
+        std::optional<OnlineDirectGptOwnedCapture> owned_gpt;
+        bootrepair::CloneSourceSnapshotGuard owned_gpt_guard;
+        bool gpt_target_layout_mutable=false;
+        if (layout.value().esp_partition) {
+          if (!dependencies.synthetic_gpt_capture_trial || !source_winre ||
+              !snapshot_context.acquire_owned_esp ||
+              !snapshot_context.owned_esp_ntfs_evidence) {
+            return clonecore::Status::failure(direct_error(
+                clonecore::ErrorCode::verification_failed,
+                ERROR_INVALID_HANDLE,
+                L"GPT synthetic product capture ownership",
+                L"同一Snapshot世代のESP・回復入力を所有できません。 / The same-set ESP and recovery inputs are not owned."));
+          }
+          owned_gpt_guard = [&]() {
+            auto current = dependencies.reidentify_clone(
+                request.expected_source, request.expected_target,
+                request.confirmation);
+            if (!current) return clonecore::Status::failure(current.error());
+            const auto safe = validate_observation(current.value());
+            if (!safe) return safe;
+            auto source_hash=imageformat::hash_tsumugi_physical_restore_target_layout_v1(
+                current.value().source);
+            if(!source_hash)return clonecore::Status::failure(source_hash.error());
+            if(source_hash.value()!=request.expected_source_layout_hash)
+              return clonecore::Status::failure(direct_error(
+                  clonecore::ErrorCode::identity_mismatch,ERROR_DEVICE_REINITIALIZATION_NEEDED,
+                  L"GPT source recovery owner layout",
+                  L"保持中にコピー元配置が変化しました。 / Source layout changed while held."));
+            if(!gpt_target_layout_mutable){
+              const auto layouts=validate_reviewed_layouts(
+                  request,current.value(),L"GPT回復入力保持中");
+              if(!layouts)return layouts;
+            }
+            return bootrepair::validate_clone_source_winre_state(
+                *source_winre, current.value().source);
+          };
+          auto delivery = snapshot_context.acquire_owned_esp();
+          if (!delivery) {
+            return clonecore::Status::failure(delivery.error());
+          }
+          auto captured = open_online_direct_owned_gpt_capture(
+              snapshot_context, layout.value(), *source_winre,
+              source.value().observed.observed, delivery.take_value(),
+              owned_gpt_guard);
+          if (!captured) {
+            return clonecore::Status::failure(captured.error());
+          }
+          owned_gpt.emplace(captured.take_value());
+          if (dependencies.synthetic_gpt_existing_target_trial) {
+            return run_synthetic_existing_gpt_target_trial(
+                request,dependencies,snapshot_context,*owned_gpt,
+                owned_gpt_guard);
+          }
+        }
 
         std::vector<OnlineDirectSnapshotReader> snapshot_readers;
         std::vector<clonecore::SnapshotVolumeBitmapBinding>
@@ -1877,11 +2269,27 @@ execute_online_direct_clone(
               .reader = reader.take_value(),
           });
         }
-        auto composite = make_online_direct_composite_reader(
-            source.value().reader.get(),
-            std::move(snapshot_readers),
-            std::move(locked_readers),
-            layout.value().static_physical_ranges);
+        std::optional<OnlineDirectEspReaderRoute> esp_route;
+        if (owned_gpt) {
+          const auto& esp = *layout.value().esp_partition;
+          esp_route.emplace(OnlineDirectEspReaderRoute{
+              .partition_index = esp.partition_index,
+              .disk_offset = esp.disk_offset,
+              .length = esp.length,
+              .reader = std::make_unique<OnlineDirectOwnedGptEspReader>(
+                  *owned_gpt, owned_gpt_guard),
+          });
+        }
+        auto composite = esp_route
+            ? make_online_direct_composite_reader(
+                  source.value().reader.get(), std::move(snapshot_readers),
+                  std::move(locked_readers),
+                  layout.value().static_physical_ranges,
+                  std::move(*esp_route))
+            : make_online_direct_composite_reader(
+                  source.value().reader.get(), std::move(snapshot_readers),
+                  std::move(locked_readers),
+                  layout.value().static_physical_ranges);
         if (!composite) {
           return clonecore::Status::failure(composite.error());
         }
@@ -1942,6 +2350,29 @@ execute_online_direct_clone(
                         L"Snapshot取得後にコピー元レイアウトが変更されました")
                    : current_layout.error());
         }
+        if (owned_gpt) {
+          auto checked = owned_gpt->held_recovery->revalidate();
+          if (!checked) return checked;
+          const auto& esp = *layout.value().esp_partition;
+          const auto first = composite.value()->read(
+              esp.disk_offset, request.expected_source.logical_sector_size);
+          if (!first) return clonecore::Status::failure(first.error());
+          const auto last = composite.value()->read(
+              esp.disk_offset + esp.length - request.expected_source.logical_sector_size,
+              request.expected_source.logical_sector_size);
+          if (!last) return clonecore::Status::failure(last.error());
+          checked = owned_gpt_guard();
+          if (!checked) return checked;
+          if (!dependencies.synthetic_gpt_copy_admission) {
+            return clonecore::Status::failure(direct_error(
+                clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+                L"GPT synthetic product composite proof",
+                L"合成VMで同一世代ESP・NTFS複合Readerを照合しました。BCD公開は未接続のため対象変更前に停止します。 / Synthetic same-set ESP/NTFS composite reader verified; BCD publication remains disconnected and target writes are disabled."));
+          }
+          checked = dependencies.synthetic_gpt_copy_admission(
+              final_observation.value());
+          if (!checked) return checked;
+        }
 
         std::unique_ptr<vssrequester::VssDiffAreaOperationMonitor>
             diff_area_monitor;
@@ -1974,6 +2405,108 @@ execute_online_direct_clone(
           }
           active_request.callbacks =
               diff_area_monitor->callbacks(request.callbacks);
+        }
+
+        std::unique_ptr<bootrepair::ICloneSourceRegisteredWinReSnapshot> source_snapshot;
+        if (owned_gpt) {
+          auto checked = owned_gpt->held_recovery->revalidate();
+          if (!checked) return checked;
+          checked = owned_gpt_guard();
+          if (!checked) return checked;
+          const auto& content = owned_gpt->values.evidence.content;
+          checked = bootrepair::verify_clone_source_winre_snapshot_content(
+              content, owned_gpt->held_recovery->files());
+          if (!checked) return checked;
+          if (owned_gpt->held_recovery->xml_snapshot().size() !=
+              content.files[0].length) {
+            return clonecore::Status::failure(direct_error(
+                clonecore::ErrorCode::verification_failed, ERROR_INVALID_DATA,
+                L"GPT synthetic retained XML",
+                L"保持したXMLの長さが一致しません。 / Retained XML length does not match."));
+          }
+          source_winre->snapshot_content = content;
+        }
+        if(boot_finalization_required && !owned_gpt) {
+          if(!snapshot_context.revalidate_snapshot_generation)
+            return clonecore::Status::failure(direct_error(clonecore::ErrorCode::verification_failed,
+                ERROR_INVALID_HANDLE,L"Clone source snapshot generation",
+                L"所有中のSnapshot世代を確認できません。 / Active snapshot generation is not verified."));
+          bootrepair::CloneSourceWinReSnapshotRequest capture{
+              .source=*source_winre,.reviewed_source=final_observation.value().source,
+              .snapshot_set_id=snapshot_context.snapshot_set_id};
+          const std::array<std::uint64_t,2> offsets{source_winre->windows_partition_offset,
+              *source_winre->registered_partition_offset};
+          for(std::size_t role=0;role<offsets.size();++role) {
+            const auto part=std::find_if(layout.value().snapshot_partitions.begin(),
+                layout.value().snapshot_partitions.end(),[&](const auto& p){return p.disk_offset==offsets[role];});
+            if(part==layout.value().snapshot_partitions.end())
+              return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+                  ERROR_NOT_FOUND,L"Clone source recovery snapshot mapping",
+                  L"回復入力のSnapshot対応がありません。 / Recovery inputs have no snapshot mapping."));
+            const auto index=static_cast<std::size_t>(part-layout.value().snapshot_partitions.begin());
+            const auto& mapping=mappings[index];
+            capture.volumes[role]={mapping.original_volume_guid_path,mapping.snapshot_device_path,
+                mapping.snapshot_id,mapping.provider_id,mapping.creation_timestamp,part->disk_offset,part->length};
+          }
+          const diskmodel::PartitionInfo* system_partition=nullptr;
+          for(const auto& partition:capture.reviewed_source.partitions) {
+            if(!partition.bootable)continue;
+            if(system_partition || !equals_case_insensitive(partition.type,L"0x07"))
+              return clonecore::Status::failure(direct_error(clonecore::ErrorCode::verification_failed,
+                  ERROR_NOT_SUPPORTED,L"Clone source system partition",
+                  L"起動領域を一意に確認できません。 / System partition is not uniquely verified."));
+            system_partition=&partition;
+          }
+          const auto system_part=std::find_if(layout.value().snapshot_partitions.begin(),
+              layout.value().snapshot_partitions.end(),[&](const auto& p){return system_partition &&
+                  p.disk_offset==system_partition->offset_bytes && p.length==system_partition->size_bytes;});
+          if(system_part==layout.value().snapshot_partitions.end())
+            return clonecore::Status::failure(direct_error(clonecore::ErrorCode::verification_failed,
+                ERROR_NOT_FOUND,L"Clone source system snapshot",
+                L"起動領域のSnapshotがありません。 / System partition has no snapshot mapping."));
+          const auto system_index=static_cast<std::size_t>(system_part-layout.value().snapshot_partitions.begin());
+          const auto system_mapping=mappings[system_index];
+          const bootrepair::CloneWinReSnapshotVolume system_volume{
+              system_mapping.original_volume_guid_path,system_mapping.snapshot_device_path,
+              system_mapping.snapshot_id,system_mapping.provider_id,system_mapping.creation_timestamp,
+              system_part->disk_offset,system_part->length};
+          const auto asr=vssrequester::validate_asr_ntfs_bcd_snapshot(snapshot_context,system_mapping);
+          if(!asr)return asr;
+          const auto planned=bootrepair::build_clone_source_ntfs_bcd_snapshot_plan(capture,system_volume);
+          if(!planned)return clonecore::Status::failure(planned.error());
+          const auto guard=[&,system_mapping]() -> clonecore::Status {
+            auto active=vssrequester::validate_asr_ntfs_bcd_snapshot(snapshot_context,system_mapping);if(!active)return active;
+            const auto current=dependencies.reidentify_clone_selection(request.expected_source,request.expected_target);
+            if(!current)return clonecore::Status::failure(current.error());
+            const auto identity=clonecore::validate_stable_identity(request.expected_source,
+                current.value().source_identity,L"Retained clone source");
+            if(!identity)return identity;
+            const auto source_valid=bootrepair::validate_clone_source_winre_state(*source_winre,current.value().source);
+            if(!source_valid)return source_valid;
+            const auto hash=imageformat::hash_tsumugi_physical_restore_target_layout_v1(current.value().source);
+            if(!hash)return clonecore::Status::failure(hash.error());
+            if(hash.value()!=request.expected_source_layout_hash)
+              return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+                  ERROR_DEVICE_REINITIALIZATION_NEEDED,L"Retained clone source layout",
+                  L"コピー元構成が変更されました。 / Source layout changed."));
+            return vssrequester::validate_asr_ntfs_bcd_snapshot(snapshot_context,system_mapping);
+          };
+          auto opened=dependencies.open_source_winre_snapshot(capture,system_volume,guard);
+          if(!opened)return clonecore::Status::failure(opened.error());
+          if(!opened.value())return clonecore::Status::failure(direct_error(clonecore::ErrorCode::internal_error,
+              ERROR_INVALID_HANDLE,L"Clone source snapshot ownership",
+              L"回復入力を保持できません。 / Recovery inputs were not retained."));
+          source_snapshot=opened.take_value();
+          auto checked=source_snapshot->revalidate();if(!checked)return checked;
+          bootrepair::CloneSourceWinReSnapshotContent content{.snapshot_set_id=snapshot_context.snapshot_set_id};
+          const auto& files=source_snapshot->files();
+          for(std::size_t i=0;i<files.size();++i)content.files[i]={files[i].identity.length,files[i].sha256};
+          checked=bootrepair::verify_clone_source_winre_snapshot_content(content,files);if(!checked)return checked;
+          if(source_snapshot->xml_snapshot().size()!=content.files[0].length)
+            return clonecore::Status::failure(direct_error(clonecore::ErrorCode::verification_failed,
+                ERROR_INVALID_DATA,L"Clone source retained XML",
+                L"保持したXMLの長さが一致しません。 / Retained XML length does not match."));
+          source_winre->snapshot_content=std::move(content);
         }
 
         const auto offline = dependencies.set_clone_target_offline(
@@ -2035,6 +2568,7 @@ execute_online_direct_clone(
               protected_offline));
         }
 
+        if(owned_gpt)gpt_target_layout_mutable=true;
         auto executed = dependencies.execute_clone_engine(
             OnlineDirectCloneEngineContext{
                 .partition_style = layout.value().partition_style,
@@ -2087,6 +2621,74 @@ execute_online_direct_clone(
               protected_offline));
         }
 
+        if(source_snapshot) {
+          const auto checked=source_snapshot->revalidate();
+          if(!checked)return clonecore::Status::failure(append_offline_failure(checked.error(),
+              dependencies.set_physical_target_offline(request.expected_target,request.confirmation,true)));
+        }
+        if (owned_gpt) {
+          auto checked = owned_gpt->held_recovery->revalidate();
+          if (checked) checked = owned_gpt_guard();
+          if (checked) checked = snapshot_context.revalidate_snapshot_generation();
+          if (checked) checked = snapshot_context.revalidate_asr_evidence(snapshot_context);
+          if (!checked) {
+            return clonecore::Status::failure(append_offline_failure(
+                checked.error(), dependencies.set_physical_target_offline(
+                    request.expected_target, request.confirmation, true)));
+          }
+          if (dependencies.synthetic_gpt_post_copy_trial) {
+            checked = dependencies.set_physical_target_offline(
+                request.expected_target, request.confirmation, false);
+            if (!checked) {
+              return clonecore::Status::failure(append_offline_failure(
+                  checked.error(), dependencies.set_physical_target_offline(
+                      request.expected_target, request.confirmation, true)));
+            }
+            const auto online_target_layout=[&]()->clonecore::Status {
+              auto current=dependencies.reidentify_clone(
+                  request.expected_source,request.expected_target,
+                  request.confirmation);
+              if(!current)return clonecore::Status::failure(current.error());
+              auto safe=validate_observation(current.value());
+              if(!safe)return safe;
+              return validate_copied_gpt_target_layout(current.value());
+            };
+            checked=online_target_layout();
+            if(checked)checked=owned_gpt_guard();
+            if(!checked){
+              return clonecore::Status::failure(append_offline_failure(
+                  checked.error(),dependencies.set_physical_target_offline(
+                      request.expected_target,request.confirmation,true)));
+            }
+            checked = dependencies.synthetic_gpt_post_copy_trial(
+                snapshot_context, *owned_gpt, owned_gpt_guard,
+                request.expected_target);
+            if(checked)checked=online_target_layout();
+            const auto protected_offline = dependencies.set_physical_target_offline(
+                request.expected_target, request.confirmation, true);
+            if (!checked) {
+              return clonecore::Status::failure(append_offline_failure(
+                  checked.error(), protected_offline));
+            }
+            if (!protected_offline) return protected_offline;
+            checked = owned_gpt->held_recovery->revalidate();
+            if (checked) checked = owned_gpt_guard();
+            if (checked) checked = snapshot_context.revalidate_snapshot_generation();
+            if (checked) checked = snapshot_context.revalidate_asr_evidence(snapshot_context);
+            if (!checked) return clonecore::Status::failure(checked.error());
+            return clonecore::Status::failure(direct_error(
+                clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+                L"GPT synthetic product post-copy diagnostic",
+                L"合成VMの同一VSS世代後処理を試験しました。通常製品の完了権限は発行しません。 / Same-set synthetic post-copy trial finished; no product completion authority was issued."));
+          }
+          const auto protected_offline = dependencies.set_physical_target_offline(
+              request.expected_target, request.confirmation, true);
+          if (!protected_offline) return protected_offline;
+          return clonecore::Status::failure(direct_error(
+              clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+              L"GPT synthetic product copy proof",
+              L"合成VMのコピーと読戻しを検証しました。BCD・WinRE公開前の対象をofflineで保持します。 / Synthetic copy and read-back verified; target remains offline before BCD and WinRE publication."));
+        }
         if (boot_finalization_required) {
           const auto brought_online =
               dependencies.set_physical_target_offline(
@@ -2102,8 +2704,8 @@ execute_online_direct_clone(
             return clonecore::Status::failure(append_offline_failure(
                 brought_online.error(), protected_offline));
           }
-          const auto boot_finalized = dependencies.finalize_target_boot(
-              request.expected_target, layout.value().partition_style);
+          auto boot_finalized = dependencies.finalize_target_boot(
+              request.expected_target, layout.value().partition_style, source_winre.value());
           const auto protected_offline =
               dependencies.set_physical_target_offline(
                   request.expected_target,
@@ -2116,6 +2718,27 @@ execute_online_direct_clone(
           if (!protected_offline) {
             return protected_offline;
           }
+          const auto source_checked=source_snapshot->revalidate();
+          if(!source_checked)return source_checked;
+          const auto& proof=boot_finalized.value();
+          const auto& repaired=proof.boot_repair;
+          const auto identity=clonecore::validate_stable_identity(request.expected_target,repaired.repaired.identity,
+              L"Clone finalization report target");
+          const bool recovery_verified=source_winre->enablement!=bootrepair::WinReEnablement::enabled ||
+              (proof.winre_metadata && proof.winre_metadata->outcome==bootrepair::WinReMetadataOutcome::committed &&
+               proof.winre_metadata->prepared_record_verified && proof.winre_metadata->replacement_pair_verified &&
+               proof.winre_metadata->terminal_record_verified);
+          if(!identity || !proof.temporary_mounts_released || !proof.final_target_reidentified ||
+              !proof.partition_layout_unchanged || !repaired.bcdboot.microsoft_signature_verified ||
+              repaired.bcdboot.exit_code!=0 || !repaired.bcdboot.fresh_store_verified || !repaired.boot_store_verified ||
+              !repaired.efi_ownership_revalidated || !repaired.nvram_unchanged ||
+              repaired.repaired.windows_partition.offset_bytes!=source_winre->windows_partition_offset ||
+              repaired.repaired.disk.partition_style!=(layout.value().partition_style==OnlineDirectClonePartitionStyle::gpt?
+                  diskmodel::PartitionStyle::gpt:diskmodel::PartitionStyle::mbr) || !recovery_verified)
+            return clonecore::Status::failure(identity?direct_error(clonecore::ErrorCode::verification_failed,
+                ERROR_INVALID_DATA,L"Clone finalization completion proof",
+                L"起動情報・回復設定・後処理の完了を確認できません。 / Boot, recovery metadata or cleanup is not verified."):identity.error());
+          finalized_boot=boot_finalized.take_value();
           boot_finalization_completed = true;
         } else {
           const auto protected_offline =
@@ -2234,6 +2857,8 @@ execute_online_direct_clone(
           .target_left_offline = true,
           .boot_finalization_required = boot_finalization_required,
           .boot_finalization_completed = boot_finalization_completed,
+          .source_winre_state = std::move(source_winre),
+          .boot_finalization = std::move(finalized_boot),
       });
 }
 
@@ -2270,13 +2895,13 @@ make_online_direct_clone_windows_dependencies() {
               [](const diskmodel::DiskInfo& disk,
                  const clonecore::GptDisk& gpt) {
                 return diskmodel::query_windows_volume_bitmap_bindings(
-                    disk, gpt);
+                    disk, gpt, true);
               },
           .query_mbr_bindings =
               [](const diskmodel::DiskInfo& disk,
                  const clonecore::MbrDisk& mbr) {
                 return diskmodel::query_windows_volume_bitmap_bindings(
-                    disk, mbr);
+                    disk, mbr, true);
               },
           .run_snapshot_workflow =
               [](const vssrequester::WorkflowRequest& workflow,
@@ -2337,9 +2962,12 @@ make_online_direct_clone_windows_dependencies() {
           .collect_mbr_signatures =
               collect_connected_mbr_signatures_with_windows_apis,
           .execute_clone_engine = execute_clone_engine_with_native_core,
+          .inspect_source_winre = bootrepair::inspect_clone_source_winre_with_windows_apis,
+          .open_source_winre_snapshot = bootrepair::open_clone_source_registered_winre_snapshot,
           .finalize_target_boot =
               [](const clonecore::StableDiskIdentity& target,
-                 const OnlineDirectClonePartitionStyle style) {
+                  const OnlineDirectClonePartitionStyle style,
+                  const bootrepair::CloneSourceWinReState& source_winre) {
                 auto inventory =
                     diskmodel::make_windows_disk_inventory_provider();
                 auto finalizer = bootrepair::
@@ -2351,11 +2979,10 @@ make_online_direct_clone_windows_dependencies() {
                             style == OnlineDirectClonePartitionStyle::gpt
                             ? diskmodel::PartitionStyle::gpt
                             : diskmodel::PartitionStyle::mbr,
+                        .expected_windows_partition_offset = source_winre.windows_partition_offset,
+                        .source_winre = source_winre,
                     });
-                if (!finalized) {
-                  return clonecore::Status::failure(finalized.error());
-                }
-                return clonecore::success_status();
+                return finalized;
               },
       };
 }

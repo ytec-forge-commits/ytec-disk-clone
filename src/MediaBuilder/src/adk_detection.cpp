@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <sstream>
 #include <utility>
@@ -23,6 +24,29 @@ constexpr wchar_t kRequiredDismProductCode[] =
     L"{765CB4D6-1A08-1F46-81D0-7016DA3604B2}";
 constexpr wchar_t kRequiredDismPatchCode[] =
     L"{BF926991-C615-45A6-BF73-AFC83E790865}";
+
+// Exact installed cohort from the locally verified official 26100.9457
+// offline layout. This is a separate release, not an application of the
+// 26100.2454 servicing MSPs. Unknown/newer releases require another audit.
+constexpr wchar_t kCurrentDeploymentToolsVersion[] = L"10.1.26100.9457";
+constexpr FileVersion kCurrentDismVersion{10U, 0U, 26100U, 9457U};
+constexpr std::array<std::wstring_view, 9> kCurrentProductCodes{
+    L"{A748CBCD-A4EA-8B0E-26F4-8361852E3D5A}",  // Deployment Tools
+    L"{6E30C55D-3215-F656-5C0F-5DC148F16E82}",  // Oscdimg
+    L"{BE487CBE-40A4-4A08-2D36-B4A13FC3E584}",  // DISM
+    L"{CFCDD5A7-FCA2-78B6-2A43-A30C5411FFAE}",  // Kits configuration
+    L"{3EDA100C-328E-E7CB-F374-03FADB19E73B}",  // Desktop boot files
+    L"{D0C2EFF9-83FA-CF5C-57FB-CC322859B360}",  // OneCore boot files
+    L"{649819FE-9A8C-F268-8544-6EE2DE26DE74}",  // WinPE optional packages
+    L"{B8AF719B-8125-6051-ADF1-675DBD8B9B78}",  // WinPE scripts
+    L"{345B3E17-D011-5E85-E2F7-DBF7595C6BFF}",  // WinPE WIMs
+};
+
+struct InstalledFilePin final {
+  std::filesystem::path path;
+  std::uint64_t bytes;
+  std::string_view sha256;
+};
 
 void add_diagnostic(
     AdkCandidateReport& report,
@@ -160,6 +184,84 @@ bool verify_servicing_patch(
         ERROR_REVISION_MISMATCH);
   }
   return applied;
+}
+
+bool verify_current_release(
+    AdkCandidateReport& report,
+    IAdkEnvironment& environment,
+    const std::wstring& deployment_version) {
+  report.deployment_tools_version = deployment_version;
+  bool cohort_ok = true;
+  for (const auto product_code : kCurrentProductCodes) {
+    const auto version = environment.query_msi_product_version(product_code);
+    if (!version || version.value() != kCurrentDeploymentToolsVersion) {
+      add_diagnostic(
+          report, DiagnosticSeverity::error, "ADK_CURRENT_COHORT_MISMATCH",
+          report.root,
+          L"ADK 26100.9457の必須MSI構成が欠落、混在、または照会不能です。 / "
+          L"The required ADK 26100.9457 MSI cohort is missing, mixed, or unreadable.",
+          version ? ERROR_REVISION_MISMATCH : version.error().native_code);
+      cohort_ok = false;
+    }
+  }
+
+  const auto api_path = report.dism_path.parent_path() / L"dismapi.dll";
+  const bool api_regular = require_path_kind(
+      report, environment, api_path, PathKind::regular_file,
+      "ADK_DISM_API_MISSING",
+      L"amd64版DISM APIが見つかりません。 / The amd64 DISM API is missing.");
+  const bool api_trusted =
+      api_regular && verify_microsoft_tool(report, environment, api_path);
+  report.microsoft_tools_trusted =
+      report.microsoft_tools_trusted && api_trusted;
+  report.base_layout_ready = report.base_layout_ready && api_regular && api_trusted;
+  report.bootex_layout_ready = report.base_layout_ready && report.bootex_supported;
+
+  bool versions_ok = true;
+  for (const auto& path : {report.dism_path, api_path}) {
+    const auto version = environment.query_file_version(path);
+    if (!version || version.value() != kCurrentDismVersion) {
+      add_diagnostic(
+          report, DiagnosticSeverity::error, "ADK_CURRENT_DISM_VERSION_MISMATCH",
+          path,
+          L"DISM 10.0.26100.9457の検証済み版と一致しません。 / "
+          L"DISM does not match the verified 10.0.26100.9457 release.",
+          version ? ERROR_REVISION_MISMATCH : version.error().native_code);
+      versions_ok = false;
+    }
+    if (path == report.dism_path && version) {
+      report.dism_file_version = version.value();
+    }
+  }
+
+  const std::array<InstalledFilePin, 6> pins{{
+      {report.dism_path, 334272U,
+       "D1C3112796A419A9ABB4EA6163ECFD50204C4868628F2EFCB3BFF74EA7F2B8C4"},
+      {api_path, 1337768U,
+       "081192A3E4DF9BC6DDC9C12BDF061D8A0DF31C3515FC3E32B2E4DFB1D9CFF45C"},
+      {report.oscdimg_path, 154024U,
+       "D2709F8099DDD202BC41BCB399ECD5638503C6466F416D1A321769AF83A70C3A"},
+      {report.base_winpe_wim_path, 340134390U,
+       "FBCBDB1C6651AB3A69384E9D4F95F2C02321318603849453B252E21E827C8197"},
+      {report.copype_path, 6262U,
+       "7AA313CDF0E51B8C6992A80A4EFF2B85F4C914B8DD07A9620862D013F51794D6"},
+      {report.make_winpe_media_path, 8075U,
+       "B22F8638042186661C59F1539CED5909F02B27BD86553ABAA8EA2AA80E695938"},
+  }};
+  bool payloads_ok = true;
+  for (const auto& pin : pins) {
+    const auto digest = environment.query_file_sha256(pin.path, pin.bytes);
+    if (!digest || digest.value() != pin.sha256) {
+      add_diagnostic(
+          report, DiagnosticSeverity::error, "ADK_CURRENT_PAYLOAD_MISMATCH",
+          pin.path,
+          L"ADK構成要素の長さまたはSHA-256が検証済みの取得物と一致しません。 / "
+          L"The ADK component length or SHA-256 differs from the audited source.",
+          digest ? ERROR_INVALID_DATA : digest.error().native_code);
+      payloads_ok = false;
+    }
+  }
+  return cohort_ok && api_trusted && versions_ok && payloads_ok;
 }
 
 }  // namespace
@@ -335,7 +437,22 @@ AdkCandidateReport inspect_adk_candidate(
                              script_readable;
   report.bootex_layout_ready =
       report.base_layout_ready && report.bootex_supported;
-  if (report.base_layout_ready) {
+  if (!report.base_layout_ready) {
+    return report;
+  }
+  const auto current_version =
+      environment.query_msi_product_version(kCurrentProductCodes.front());
+  if (current_version) {
+    report.version_and_servicing_verified =
+        verify_current_release(report, environment, current_version.value());
+  } else if (current_version.error().native_code != ERROR_UNKNOWN_PRODUCT) {
+    add_diagnostic(
+        report, DiagnosticSeverity::error, "ADK_CURRENT_VERSION_QUERY_FAILED",
+        report.root,
+        L"新版ADKの登録状態が不明なためメディア作成を許可しません。 / "
+        L"Media creation is blocked because the current ADK registration is unreadable.",
+        current_version.error().native_code);
+  } else {
     bool deployment_version_ok = false;
     const auto deployment_version = environment.query_msi_product_version(
         kRequiredDeploymentToolsProductCode);
@@ -425,7 +542,10 @@ AdkCandidateReport inspect_adk_candidate(
           DiagnosticSeverity::information,
           "ADK_VERSION_SERVICING_VERIFIED",
           report.root,
-          L"ADK 10.1.26100.2454とKB5101684の必須更新を読取り専用で確認しました。");
+          report.deployment_tools_version == kCurrentDeploymentToolsVersion
+              ? L"ADK 10.1.26100.9457のMSI構成・署名・版・SHA-256を確認しました。 / "
+                L"ADK 10.1.26100.9457 MSI cohort, signatures, versions and SHA-256 were verified."
+              : L"ADK 10.1.26100.2454とKB5101684の必須更新を読取り専用で確認しました。");
     } else {
       add_diagnostic(
           report,

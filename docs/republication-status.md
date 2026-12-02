@@ -1,5 +1,21 @@
 # 再公開の範囲 / Republication Scope
 
+## 2026-12-03 · `1.0.0-internal-beta-20261203`
+
+このブランチでは、開発中のソース、合成テスト、日英の操作手順を公開します。開発元でこの版のWindows全体ビルドと非物理CTest 160件が通過しました。
+
+- 合成VMでは、同じVSSスナップショット世代のWindows・回復領域を使う試験経路で、対象ディスク単独の起動、WinREへの移行、Windowsへの復帰を確認しました。
+- その後、Recovery領域からESPの作業領域へBCDとログをコピーする処理を確認し、回復設定の編集入口を追加しました。この編集入口を含む新規クローンでの単独起動とWinRE往復は未確認です。
+- 通常のGPTシステムクローンは対象書込み前に停止します。実機受入と正式バイナリの配布は保留中です。評価には消去可能な合成データを使ってください。
+
+This branch contains the development source, synthetic tests, and operating manuals in Japanese and English. The Windows build and all 160 nonphysical CTest cases passed in the development checkout for this version.
+
+- An earlier synthetic VM trial used Windows and recovery volumes from the same VSS snapshot set. The target booted independently, entered WinRE and returned to Windows.
+- Later tests verified copying the BCD store and its logs from the recovery volume into an ESP staging area. The new recovery editing entry point still needs a fresh clone, target-only boot and WinRE round trip.
+- The standard GPT system clone stops before writing to the target. Representative hardware acceptance and official binary distribution are pending. Use disposable synthetic data for evaluation.
+
+## 2026-09-29 · 過去の公開記録 / Previous publication
+
 確認日 / Checked: 2026-09-29
 
 対象版 / Version: `1.0.0-internal-beta`
