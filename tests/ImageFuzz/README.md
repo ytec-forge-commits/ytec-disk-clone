@@ -45,4 +45,6 @@ MSVC 19.50以降と同梱libFuzzer runtimeがある環境では、opt-inのcover
 
 libFuzzerの出力に`Loaded ... inline 8-bit counters`、coverage／feature増加、最終統計が記録されることを確認します。corpusとcrash artifactはそれぞれ`out/fuzz/image-v1/corpus`、`out/fuzz/image-v1/artifacts`へ残ります。短時間smokeはharnessがcoverage-guidedで動く証拠ですが、リリースゲートとしての長時間campaign実施済み証拠ではありません。またこのharnessは不正なメモリ入力に対するReader境界であり、VM、物理ディスク、USB、実復元を検証しません。
 
+チェックアウト移動前のCMake cacheを保全する場合は、`-BuildDirectory out/build/image-v1-libfuzzer-new`で新しい構成先を指定できます。指定先はプロジェクトの`out/build`配下に限定され、既存の旧cacheを移し替えません。
+
 通常CTestから到達しないGolden fixture監査用の明示引数だけを同じ開発バイナリに境界化しています。これは製品へリンクされず、既存fixtureを上書きしません。利用条件と恒久fixture追加手順は`tests/ImageGolden/README.md`を参照してください。

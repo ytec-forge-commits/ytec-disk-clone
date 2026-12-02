@@ -53,6 +53,12 @@ class ISystemVolumeMountApi {
   [[nodiscard]] virtual clonecore::Status detach(
       const std::wstring& temporary_root,
       const std::wstring& expected_volume_name) = 0;
+
+  // Flush only an independently re-bound target volume. This does not open
+  // files for editing or flush the source. Unsupported adapters fail closed.
+  [[nodiscard]] virtual clonecore::Status flush_verified_volume(
+      const std::wstring& volume_name,
+      const BootRepairVolumeLocation& expected_location);
 };
 
 class TemporarySystemVolumeMount final {

@@ -927,6 +927,8 @@ struct VerifiedHandle final {
   TsumugiStreamInspection inspection;
   std::optional<TsumugiKey> key;
   std::uint64_t image_length{};
+  std::uint64_t logical_payload_bytes{};
+  std::uint64_t verification_work_bytes{};
 };
 
 clonecore::Result<std::vector<std::byte>> decode_chunk(
@@ -3975,10 +3977,8 @@ clonecore::Result<TsumugiStreamInspection> verify_tsumugi_file_v1(
       callbacks,
       clonecore::DiskOperationProgress{
           .stage = clonecore::DiskOperationStage::verifying_source,
-          .total_verify_bytes = opened.value().second.size +
-              verified.value().inspection.header.source_disk_size,
-          .verified_bytes = opened.value().second.size +
-              verified.value().inspection.header.source_disk_size,
+          .total_verify_bytes = verified.value().verification_work_bytes,
+          .verified_bytes = verified.value().verification_work_bytes,
           .cancellation_allowed = false,
           .pause_allowed = false,
       });
@@ -4034,10 +4034,8 @@ read_verified_tsumugi_file_v1(
       callbacks,
       clonecore::DiskOperationProgress{
           .stage = clonecore::DiskOperationStage::verifying_source,
-          .total_verify_bytes = opened.value().second.size +
-              verified.value().inspection.header.source_disk_size,
-          .verified_bytes = opened.value().second.size +
-              verified.value().inspection.header.source_disk_size,
+          .total_verify_bytes = verified.value().verification_work_bytes,
+          .verified_bytes = verified.value().verification_work_bytes,
           .cancellation_allowed = true,
           .pause_allowed = false,
       });
@@ -4078,6 +4076,9 @@ read_verified_tsumugi_file_v1(
         cancelled_error(L"Tsumugi復元書込み開始前"));
   }
 
+  // Disk geometry includes unselected gaps. Transfer work is the verified
+  // record payload, including explicit zero-filled ranges.
+  const std::uint64_t payload_bytes = verified.value().logical_payload_bytes;
   std::uint64_t delivered_bytes = 0U;
   std::uint64_t delivered_chunks = 0U;
   for (std::uint64_t index = 0U;
@@ -4126,10 +4127,9 @@ read_verified_tsumugi_file_v1(
         callbacks,
         clonecore::DiskOperationProgress{
             .stage = clonecore::DiskOperationStage::copying_data,
-            .total_read_bytes =
-                verified.value().inspection.header.source_disk_size,
-            .total_write_bytes =
-                verified.value().inspection.header.source_disk_size,
+            .total_read_bytes = payload_bytes,
+            .total_write_bytes = payload_bytes,
+            .total_verify_bytes = payload_bytes,
             .read_bytes = delivered_bytes,
             .written_bytes = delivered_bytes,
             .verified_bytes = delivered_bytes,
@@ -4155,10 +4155,9 @@ read_verified_tsumugi_file_v1(
       callbacks,
       clonecore::DiskOperationProgress{
           .stage = clonecore::DiskOperationStage::flushing_data,
-          .total_read_bytes =
-              verified.value().inspection.header.source_disk_size,
-          .total_write_bytes =
-              verified.value().inspection.header.source_disk_size,
+          .total_read_bytes = payload_bytes,
+          .total_write_bytes = payload_bytes,
+          .total_verify_bytes = payload_bytes,
           .read_bytes = delivered_bytes,
           .written_bytes = delivered_bytes,
           .verified_bytes = delivered_bytes,
@@ -5446,6 +5445,19 @@ clonecore::Result<VerifiedHandle> verify_open_handle(
         parsed_metadata.error());
   }
 
+  std::uint64_t logical_payload_bytes=0U;
+  for(const auto& record:parsed_metadata.value().records){
+    if(!checked_add(logical_payload_bytes,record.logical_length,logical_payload_bytes)){
+      return clonecore::Result<VerifiedHandle>::failure(data_error(
+        L"Tsumugi検証進捗合計",L"検証予定payloadのバイト数が範囲を超えました"));
+    }
+  }
+  std::uint64_t verification_work_bytes=0U;
+  if(!checked_add(header.footer.offset,logical_payload_bytes,verification_work_bytes)){
+    return clonecore::Result<VerifiedHandle>::failure(data_error(
+      L"Tsumugi検証進捗合計",L"全体Hashとpayload検証の合計が範囲を超えました"));
+  }
+
   // Authenticate the bounded metadata first so a missing or wrong password is
   // rejected without scanning a TB-scale payload. Restoration is still gated
   // on both the following whole-file hash and every plaintext chunk hash.
@@ -5469,8 +5481,7 @@ clonecore::Result<VerifiedHandle> verify_open_handle(
               clonecore::DiskOperationProgress{
                   .stage =
                       clonecore::DiskOperationStage::verifying_final,
-                  .total_verify_bytes =
-                      header.footer.offset + header.source_disk_size,
+                  .total_verify_bytes = verification_work_bytes,
                   .verified_bytes = globally_verified,
                   .cancellation_allowed = true,
                   .pause_allowed = true,
@@ -5537,8 +5548,7 @@ clonecore::Result<VerifiedHandle> verify_open_handle(
         callbacks,
         clonecore::DiskOperationProgress{
             .stage = clonecore::DiskOperationStage::verifying_final,
-            .total_verify_bytes =
-                header.footer.offset + header.source_disk_size,
+            .total_verify_bytes = verification_work_bytes,
             .verified_bytes = globally_verified + chunks_verified,
             .cancellation_allowed = true,
             .pause_allowed = true,
@@ -5572,6 +5582,8 @@ clonecore::Result<VerifiedHandle> verify_open_handle(
       .inspection = std::move(inspection),
       .key = std::move(key),
       .image_length = image_length,
+      .logical_payload_bytes = logical_payload_bytes,
+      .verification_work_bytes = verification_work_bytes,
   });
 }
 

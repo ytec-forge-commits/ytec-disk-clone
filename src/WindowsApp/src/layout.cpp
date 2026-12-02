@@ -5,6 +5,43 @@
 
 namespace ytec::windowsapp {
 
+WorkAreaViewport calculate_work_area_viewport(
+    const int height, const int required, const int requested) noexcept {
+  const int safe_height = (std::clamp)(height, 210, 32768);
+  const int virtual_height = (std::max)(
+      safe_height, (std::clamp)(required, 210, 32768));
+  const int maximum = virtual_height - safe_height;
+  return {118, safe_height - 92, virtual_height, maximum,
+      (std::clamp)(requested, 0, maximum)};
+}
+
+int reveal_work_area_control(
+    const WorkAreaViewport& viewport, const int top, const int bottom) noexcept {
+  int requested = viewport.scroll;
+  if (top < viewport.top + requested) {
+    requested = top - viewport.top;
+  } else if (bottom > viewport.bottom + requested) {
+    requested = bottom - viewport.bottom;
+  }
+  return (std::clamp)(requested, 0, viewport.maximum_scroll);
+}
+
+MainHeaderLayout calculate_main_header_layout(const int width) noexcept {
+  return {
+      {286, (std::max)(286, width - 290)},
+      {width - 274, width - 170},
+      {width - 152, width - 36}};
+}
+
+CloneVerticalLayout calculate_clone_vertical_layout(
+    const int height, const bool details_expanded) noexcept {
+  if (height < 600) {
+    return {166, 174, 346, 204, 240, 264, 292, 316, 358};
+  }
+  return {166, 244, 448, 274, 310, 342, 371, 400, 464,
+      176, 232, 464, details_expanded ? 620 : 500};
+}
+
 CloneColumnLayout calculate_clone_column_layout(
     const int client_width) noexcept {
   constexpr int kContentLeft = 286;
@@ -104,7 +141,7 @@ BottomActionLayout calculate_bottom_action_layout(
   constexpr int kContentLeft = 286;
   constexpr int kRightMargin = 36;
   constexpr int kButtonGap = 18;
-  constexpr int kSecondaryWidth = 202;
+  constexpr int kSecondaryWidth = 280;
   constexpr int kPreferredPrimaryWidth = 320;
 
   const int right = (std::max)(kContentLeft, client_width - kRightMargin);

@@ -3,9 +3,15 @@
 #include "ytec/clonecore/error.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace ytec::uisupport {
+
+enum class ErrorPresentationLanguage : std::uint8_t {
+  japanese,
+  english,
+};
 
 inline constexpr std::size_t kMaximumErrorSummaryCharacters = 80U;
 inline constexpr std::size_t kMaximumErrorCodeCharacters = 80U;
@@ -24,14 +30,18 @@ struct ErrorPresentation final {
   std::wstring details;
   bool details_expandable{};
   bool details_copyable{};
+  ErrorPresentationLanguage language{ErrorPresentationLanguage::japanese};
 };
 
-// Converts an engine error into bounded Japanese UI text. Recognized secret
+// Converts an engine error into bounded localized UI text. Recognized secret
 // labels, absolute paths, stack-trace lines, control characters, and excessive
 // input are omitted from expandable details. Raw error text is never used in
 // summary, code, or next_action.
+// Unsupported languages fall back to Japanese. Raw technical details retain
+// their original language after the same sanitization in either locale.
 [[nodiscard]] ErrorPresentation make_error_presentation(
-    const clonecore::Error& error);
+    const clonecore::Error& error,
+    ErrorPresentationLanguage language = ErrorPresentationLanguage::japanese);
 
 // Formats the always-visible portion: short summary, stable code, next action.
 [[nodiscard]] std::wstring format_error_primary(

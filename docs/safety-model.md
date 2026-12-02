@@ -179,6 +179,57 @@ read-only inventory
 - 「このPC向け」と明示された場合だけNVRAMを変更し、既存ブート順を不必要に破壊しない。他PC向けではESP内に限定する。
 - WinREを安全に特定できなければ通常起動だけを修復し、部分修復と表示する。
 
+### 10.1 WinRE metadataの所有記録（実装部品の境界）
+
+- BCD/XMLの組更新coreは、不変planのprepared記録の永続性を確認してからlive fileを移動する。
+  失敗時は全roleの実配置を観測し、認識できるprepared状態だけを逆順で復旧する。
+  committedは巻き戻さず、旧backupと新stageの自動削除もしない。
+- Windows部品は、明示targetのstable identity・実volume extent・祖先directory・fileを保持する。
+  journalは同じBCD親の固定transaction名へ`CREATE_NEW`で新規作成し、同processが保持する
+  exact file objectだけを所有する。既存journalは一致内容でも採用・上書きしない。
+- 記録は有界v1 prepared＋最大1terminalだけ。短い追記・未知tail・別planを切捨てたり、
+  cached状態へ戻して解釈したりしない。fileと確認済みtarget volumeのflush後、別read handleで
+  exact ID・前後identity・全bytesを確認した場合だけ、そのreadへ永続性のproofを付ける。
+  読取り／flush／再識別の失敗ではproofを返さない。
+- CRCは破損検出であり認証ではない。parserは常に永続性flag falseを返す。
+  このnative APIは同process内の公開・復旧用で、再起動後の復旧を認可するAPIではない。
+  再起動後には別途trusted owning-operation checkpointと保存objectの結合が必要で、未接続である。
+  対象clone内に見つかった記録、path、CRC、file IDだけを復旧権限にしない。
+- この部品の合成file VM受入を、実BCD/XML/WIMの意味整合、製品WinRE引継ぎ、電源断や
+  実機の合格として扱わない。旧非対応REAgentC mutatorのnative拒否は維持する。
+
+The native metadata journal is currently owned by a single live process through
+its newly created, exclusively held file object. It refuses every pre-existing
+journal and proves each returned record only after target-bound flushes and
+independent handle readback. CRC is not authentication. Restart admission still
+requires a trusted owning-operation checkpoint; this API does not provide it.
+
+### 10.2 BCD deviceの読取りと権限の分離
+
+- device decoderはREG_BINARY／最大512 bytesの観測済みqualified-partition／ramdisk形式だけを扱い、
+  予約領域・未知形式・欠落ID・非正規pathは拒否する。WMIの意味enumとraw wire値を混同しない。
+- 論理対応はMBR署名＋全64-bit offset、またはGPT disk／partition双方のGUIDを完全一致で照合する。
+  期待値は独立に確定したlayoutから導出し、非信頼BCD自身の値を対象証明へ循環利用しない。
+- decoderと論理対応APIはI/Oも物理書込み権限も持たない。呼出し側のstable target再識別、
+  実volume extent・file objectの保持、BCD/XML/WIM全体の整合と公開transactionを代替しない。
+
+Typed BCD decoding establishes only the accepted wire shape and exact logical
+partition reference. It does not authorize a physical disk, open a path or prove
+the complete boot/recovery graph. Unknown observed profiles remain unsupported.
+
+- WinREの明示参照subgraphは1回の最大16MiB読取りから検証し、別々のfile openによる
+  異なる時点のelementを合成しない。13必須edgeと3object role、両deviceのoptions／区画／pathを
+  照合する。optionalな主loader WinPE flagも、破損やkey内value欠損を「存在しない」と解釈しない。
+  この確認は全inherit設定・boot manager・XML／WIM／SDI実内容と、実file／targetの保持・
+  再識別・公開transactionを代替しない。
+
+- WinRE BCD stage planは通常Windowsと回復loaderの同一object typeを区別し、両区画／既知path／
+  非PEを満たす一意の通常loaderだけを選ぶ。optional resumeも実参照と既知pathを照合する。
+  新GUIDは既存全objectと衝突せず、新設inherit edgeは明示宛先の存在とroleを確認する。
+  生成物は固定command tailだけであり、実executorは全commandに所有stageの/storeを必須とし、
+  trusted executable、実target／volume／祖先／file保持とseal後検証、組公開を別途保証する。
+  native volume文字列やplan成功から物理書込み権限を導出しない。
+
 ## 11. BitLocker境界
 
 - 元ディスクを完全復号する操作を本製品から行わない。

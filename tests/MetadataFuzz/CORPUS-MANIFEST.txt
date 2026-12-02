@@ -1,0 +1,13 @@
+# SHA-256 of decoded bytes, byte length, filename
+c93148e2e08698ba2cd89eec5e6881b5ecd0fe1372c82b7f9fb517c491622f91 384 prior-mask-0-prepared.hex
+411d53a4e6bf30815b5b56d85f665b55d0fce163f4f5d1d79ac94b589c8b315a 768 prior-mask-0-committed.hex
+4e872feff19ff8f2b377b12b162fe09c64857b21c3fc8de370e1bbfee8f89857 768 prior-mask-0-rolled-back.hex
+d4e032bca6c5a5d9ebf67a8853158d47fd95961b8c85cbf8b72fd952afbd3891 384 prior-mask-1-prepared.hex
+73d9c535f654edc09a28e8b57df0fd010732ec10f9d8c17c4c90de073beb2b4a 768 prior-mask-1-committed.hex
+d3ba9af850844e3dd33f8223f90d2b82a505815d09bad67b4aeaa6a589e5bbda 768 prior-mask-1-rolled-back.hex
+2c66d422e191888b80734da93289375b3f40ea03c9b32b485d4f285a556f7691 384 prior-mask-2-prepared.hex
+21ec229fdbee88d43e4d5c3041ca24894f2ee3e36ee9248f534bdfc5e357a1e9 768 prior-mask-2-committed.hex
+26327379c91f36f6eacf4b48e058ac452cd70fb47bdcffe01704f70b87049768 768 prior-mask-2-rolled-back.hex
+bcf083df8a824c8fcd1d2307e19085a74c6baab0af93646bc031c47a184b54c2 384 prior-mask-3-prepared.hex
+65cec3d9a38bc141722e60df4056cffd6b8559d43f9c1e6f71827e8824d845b9 768 prior-mask-3-committed.hex
+3e18b35895b8e222a40724b9adf6f4d5fdca5d03838e3d769f3957322694a245 768 prior-mask-3-rolled-back.hex

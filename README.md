@@ -4,17 +4,12 @@
 
 操作マニュアル: [日本語](docs/operation-manual.md) | [English](docs/operation-manual.en.md)
 
-今回の再公開はソースコードと文書を対象にしています。製品ZIPの一般配布は保留中です。
-ソースコード: <https://github.com/ytec-forge-commits/ytec-disk-clone>
-紹介ページ: <https://ytec.cloudfree.jp/forge/projects/tsumugi-drive/>
-お問い合わせ: <https://ytec.cloudfree.jp/forge/contact/>
-今回の固定ソースは日本語UIです。元フォルダーの未コミット英語UI・アイコン変更は
-今回へ統合していません。詳細は[再公開の範囲](docs/republication-status.md)を参照してください。
+2026年12月3日の開発版には、日英UI、VSSを使うクローン、BCD・WinREの回復設定に関する更新が含まれます。通常のGPTシステムクローンは対象への書込み前に停止します。試験済みの構成と残件は[公開範囲と検証結果](docs/republication-status.md)にまとめています。
 
 Windows上とWinPE上の両方で、ディスクのクローン、イメージ作成・復元、
 起動修復を安全側に行うWindows x64ネイティブアプリです。
 
-> **現在は`1.0.0-internal-beta`という開発識別子の公開前検証候補です。正式版1.0.0ではありません。**
+> **現在は`1.0.0-internal-beta-20261203`という開発識別子の公開前検証候補です。正式版1.0.0ではありません。**
 > 代表実機受入と正式配布監査は未完了です。
 > 重要データ、業務端末、唯一のバックアップには使用しないでください。
 
@@ -25,8 +20,7 @@ Windows上とWinPE上の両方で、ディスクのクローン、イメージ�
 最上位仕様は[開発仕様書 v2.0](DiskClone_Development_Spec.md)です。過去のPhase文書や
 旧形式の試験結果は、安全部品を再利用するための履歴証跡であり、1.0.0の製品入口が
 完成したことを意味しません。
-今回の再公開はMarkdownを文書正本とし、旧DOCXと旧PDFは持ち込みません。
-操作マニュアルのPDFは、このソースのMarkdownから新規生成した文書です。
+現行の操作手順は上記の日英Markdownマニュアルを参照してください。PDFは2026年9月公開時点の資料です。
 
 ## 1.0.0の完成像
 

@@ -1,6 +1,8 @@
 #include "ytec/diskmodel/physical_disk.h"
 
 #include <Windows.h>
+#include <winioctl.h>
+#include <cstring>
 
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,40 @@ void check(const bool condition, const std::string& message) {
   if (!condition) {
     throw TestFailure{message};
   }
+}
+
+void test_physical_extent_rejects_ram_sentinel_and_malformed_ranges() {
+  VOLUME_DISK_EXTENTS input{};
+  input.NumberOfDiskExtents=1U;
+  input.Extents[0].DiskNumber=0U;
+  input.Extents[0].StartingOffset.QuadPart=1048576;
+  input.Extents[0].ExtentLength.QuadPart=8388608;
+  const auto decode=[&]{return ytec::diskmodel::decode_single_physical_volume_extent(
+      std::as_bytes(std::span(&input,1U)));};
+  auto accepted=decode();
+  check(accepted && accepted.value().disk_number==0U &&
+      accepted.value().offset_bytes==1048576U && accepted.value().length_bytes==8388608U,
+      "ordinary single physical extent preserves its disk and range");
+  input.Extents[0].DiskNumber=MAXDWORD;
+  check(!decode(),"WinPE RAM sentinel must never identify a physical disk");
+  input.Extents[0].DiskNumber=0U;
+  input.Extents[0].StartingOffset.QuadPart=-1;
+  check(!decode(),"negative physical start cannot become an unsigned range");
+  input.Extents[0].StartingOffset.QuadPart=0;
+  input.Extents[0].ExtentLength.QuadPart=0;
+  check(!decode(),"empty physical extent cannot identify backing storage");
+  input.Extents[0].ExtentLength.QuadPart=8388608;
+  input.Extents[0].StartingOffset.QuadPart=MAXLONGLONG;
+  check(!decode(),"overflowing signed native range cannot become backing storage");
+  input.Extents[0].StartingOffset.QuadPart=0;
+  for(const DWORD count:{0U,2U,MAXDWORD}){
+    input.NumberOfDiskExtents=count;
+    check(!decode(),"unknown and multi-disk extents cannot select the first disk");
+  }
+  input.NumberOfDiskExtents=1U;
+  const auto bytes=std::as_bytes(std::span(&input,1U));
+  check(!ytec::diskmodel::decode_single_physical_volume_extent(bytes.first(bytes.size()-1U)),
+      "truncated native extent cannot be dereferenced");
 }
 
 ytec::clonecore::Error fake_error(const std::wstring& operation) {
@@ -110,6 +146,7 @@ class FakeBackend final
           std::unique_ptr<ytec::clonecore::ISourceDiskReader>>::failure(
           fake_error(L"モックコピー元オープン"));
     }
+    if (after_source_open) { after_source_open(); }
     return ytec::clonecore::Result<
         std::unique_ptr<ytec::clonecore::ISourceDiskReader>>::success(
         std::make_unique<DummySource>(
@@ -172,12 +209,22 @@ class FakeBackend final
   }
 
   FakeInventory& inventory_;
+  ytec::clonecore::Status refresh_target_layout(const ytec::diskmodel::DiskInfo& selected) override {
+    ++refresh_calls;
+    if(fail_refresh){return ytec::clonecore::Status::failure(fake_error(L"refresh"));}
+    for(auto& d:inventory_.report.disks){if(d.disk_number==selected.disk_number){
+      d.partition_style=ytec::diskmodel::PartitionStyle::gpt;d.disk_identifier=L"published-gpt";
+      if(make_online_after_refresh){d.offline=false;}if(replace_after_refresh){d.serial_suffix="OTHER";}}}
+    return ytec::clonecore::success_status();
+  }
+  int refresh_calls{};bool fail_refresh{},make_online_after_refresh{},replace_after_refresh{};
   int source_open_count{};
   int target_open_count{};
   int state_change_count{};
   int source_read_only_change_count{};
   bool reflect_state_change{true};
   bool fail_source_open{};
+  std::function<void()> after_source_open;
   bool wrong_source_geometry{};
   bool fail_target_open{};
   bool wrong_target_geometry{};
@@ -281,6 +328,41 @@ void test_read_only_clone_selection_precedes_confirmation() {
           destructive.error().code ==
               ytec::clonecore::ErrorCode::confirmation_required,
       "Destructive boundary must still reject lowercase confirmation");
+}
+
+void test_distinct_vm_disks_with_colliding_serial_suffix() {
+  Fixture fixture;
+  auto source = fixture.source;
+  auto target = fixture.target;
+  target.model = source.model;
+  target.serial_suffix = source.serial_suffix;
+  check(target.disk_number != source.disk_number &&
+            target.device_instance_id != source.device_instance_id &&
+            target.size_bytes > source.size_bytes,
+        "VM regression requires distinct disk numbers, PnP identities and capacities");
+  check(ytec::clonecore::validate_clone_selection(
+            source, source, target, target).has_value(),
+        "Short serial suffix collision must not merge different-size VM disks");
+  auto same_instance = target;
+  same_instance.device_instance_id = source.device_instance_id;
+  check(!ytec::clonecore::validate_clone_selection(
+            source, source, same_instance, same_instance),
+        "Matching PnP identity must remain a same-disk refusal");
+  auto same_size = target;
+  same_size.size_bytes = source.size_bytes;
+  check(!ytec::clonecore::validate_clone_selection(
+            source, source, same_size, same_size),
+        "Colliding serial and equal geometry must remain conservative");
+  auto unknown_instance = target;
+  unknown_instance.device_instance_id.clear();
+  check(!ytec::clonecore::validate_clone_selection(
+            source, source, unknown_instance, unknown_instance),
+        "Serial collision without two PnP identities must remain refused");
+  auto same_number = target;
+  same_number.disk_number = source.disk_number;
+  check(!ytec::clonecore::validate_clone_selection(
+            source, source, same_number, same_number),
+        "One disk number cannot be source and target in the same inventory");
 }
 
 void test_confirmation_failure_blocks_backend() {
@@ -550,6 +632,68 @@ void test_read_only_source_reader_geometry_is_rechecked() {
       "Reader geometry substitution should be an identity mismatch");
 }
 
+void test_read_only_source_same_geometry_substitution_is_rejected_while_handle_held() {
+  for (int substitution = 0; substitution < 4; ++substitution) {
+    Fixture fixture;
+    FakeBackend backend(fixture.inventory);
+    backend.after_source_open = [&]() {
+      auto& disk = fixture.inventory.report.disks[0];
+      switch (substitution) {
+        case 0: disk.serial_suffix = "SWAP00001"; break;
+        case 1: disk.model = L"Synthetic substituted disk"; break;
+        case 2: disk.device_instance_id = L"SYNTHETIC\\SUBSTITUTED"; break;
+        case 3:
+          disk.disk_number = 19U;
+          disk.device_path = L"\\\\.\\PhysicalDrive19";
+          break;
+      }
+    };
+    auto opened = ytec::diskmodel::open_verified_read_only_physical_disk(
+        fixture.source, fixture.inventory, backend);
+    check(!opened && opened.error().code == ytec::clonecore::ErrorCode::identity_mismatch &&
+              backend.source_open_count == 1 && backend.target_open_count == 0,
+          "Same-geometry identity or opened disk-number substitution must fail before returning a reader");
+  }
+}
+
+void test_opened_descriptor_rejects_same_geometry_other_model_serial_and_malformed_offsets() {
+  Fixture fixture;
+  const auto& expected = fixture.inventory.report.disks[0];
+  std::vector<std::byte> bytes(sizeof(STORAGE_DEVICE_DESCRIPTOR), std::byte{});
+  STORAGE_DEVICE_DESCRIPTOR descriptor{};
+  descriptor.Version = sizeof(descriptor);
+  const auto add_text = [&](const std::string& text) {
+    const auto offset = static_cast<DWORD>(bytes.size());
+    for (const char character : text) { bytes.push_back(static_cast<std::byte>(character)); }
+    bytes.push_back(std::byte{});
+    return offset;
+  };
+  descriptor.VendorIdOffset = add_text("VBOX");
+  descriptor.ProductIdOffset = add_text("SOURCE");
+  descriptor.SerialNumberOffset = add_text(expected.serial_suffix);
+  descriptor.Size = static_cast<DWORD>(bytes.size());
+  std::memcpy(bytes.data(), &descriptor, sizeof(descriptor));
+  check(ytec::diskmodel::validate_opened_physical_descriptor_identity(expected, bytes).has_value(),
+        "The same opened descriptor must match the normalized reviewed identity");
+  for (int fault = 0; fault < 5; ++fault) {
+    auto changed = bytes;
+    switch (fault) {
+      case 0: changed[descriptor.ProductIdOffset] = std::byte{'X'}; break;
+      case 1: changed[descriptor.SerialNumberOffset + 7U] = std::byte{'X'}; break;
+      case 2: {
+        auto invalid = descriptor;
+        invalid.SerialNumberOffset = MAXDWORD;
+        std::memcpy(changed.data(), &invalid, sizeof(invalid));
+        break;
+      }
+      case 3: changed.back() = std::byte{'X'}; break;
+      case 4: changed.resize(offsetof(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties)); break;
+    }
+    check(!ytec::diskmodel::validate_opened_physical_descriptor_identity(expected, changed),
+          "Other same-geometry model/serial or malformed descriptor must fail before raw reader/writer publication");
+  }
+}
+
 void test_inventory_diagnostic_blocks_read_only_source_open() {
   Fixture fixture;
   fixture.inventory.report.issues.push_back(
@@ -626,14 +770,37 @@ void test_local_path_disk_mapping_rejects_nonlocal_and_parent_traversal() {
       "Parent traversal must fail before destination mapping");
 }
 
+void test_layout_refresh_gates_and_revalidates_without_data_handles() {
+  Fixture f;FakeBackend b(f.inventory);f.inventory.report.disks[1].offline=true;
+  f.inventory.report.disks[1].partition_style=ytec::diskmodel::PartitionStyle::raw;
+  auto result=ytec::diskmodel::refresh_verified_physical_target_layout(f.target,f.confirmation,f.inventory,b);
+  check(result.has_value() && f.inventory.report.disks[1].disk_identifier==L"published-gpt" &&
+      f.inventory.report.disks[1].offline.value_or(false),"completed target layout must become visible while offline");
+  check(b.source_open_count==0 && b.target_open_count==0 && b.state_change_count==0,"refresh must not open data writers or change disk attributes");
+  for(int variant=0;variant<4;++variant){Fixture blocked;FakeBackend backend(blocked.inventory);blocked.inventory.report.disks[1].offline=true;
+    if(variant==0){blocked.confirmation.typed_token=L"ok";}if(variant==1){blocked.inventory.report.disks[1].is_system_disk=true;}
+    if(variant==2){blocked.inventory.report.disks[1].offline=false;}if(variant==3){blocked.inventory.report.disks[1].serial_suffix="OTHER";}
+    check(!ytec::diskmodel::refresh_verified_physical_target_layout(blocked.target,blocked.confirmation,blocked.inventory,backend) && backend.refresh_calls==0,
+        "unconfirmed/system/online/replaced targets must fail before OS refresh");
+    if(variant==0){check(blocked.inventory.call_count==0,"unconfirmed publication must stop before native inventory access");}}
+  for(int variant=0;variant<3;++variant){Fixture changed;FakeBackend backend(changed.inventory);changed.inventory.report.disks[1].offline=true;
+    backend.fail_refresh=variant==0;backend.make_online_after_refresh=variant==1;backend.replace_after_refresh=variant==2;
+    check(!ytec::diskmodel::refresh_verified_physical_target_layout(changed.target,changed.confirmation,changed.inventory,backend),
+        "OS failure, online transition and identity drift must never count as publication");}
+}
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"layout_refresh_gates_and_revalidates_without_data_handles",test_layout_refresh_gates_and_revalidates_without_data_handles},
+      {"physical_extent_rejects_ram_sentinel_and_malformed_ranges",
+       test_physical_extent_rejects_ram_sentinel_and_malformed_ranges},
       {"reidentification_does_not_trust_disk_number",
        test_reidentification_does_not_trust_disk_number},
       {"read_only_clone_selection_precedes_confirmation",
        test_read_only_clone_selection_precedes_confirmation},
+      {"distinct_vm_disks_with_colliding_serial_suffix",
+       test_distinct_vm_disks_with_colliding_serial_suffix},
       {"confirmation_failure_blocks_backend",
        test_confirmation_failure_blocks_backend},
       {"system_target_is_rejected", test_system_target_is_rejected},
@@ -659,6 +826,10 @@ int main() {
        test_read_only_source_reidentifies_and_allows_system_disk},
       {"read_only_source_reader_geometry_is_rechecked",
        test_read_only_source_reader_geometry_is_rechecked},
+      {"read_only_source_same_geometry_substitution_is_rejected_while_handle_held",
+       test_read_only_source_same_geometry_substitution_is_rejected_while_handle_held},
+      {"opened_descriptor_rejects_same_geometry_other_model_serial_and_malformed_offsets",
+       test_opened_descriptor_rejects_same_geometry_other_model_serial_and_malformed_offsets},
       {"inventory_diagnostic_blocks_read_only_source_open",
        test_inventory_diagnostic_blocks_read_only_source_open},
       {"source_read_only_transition_is_nonpersistent_boundary",

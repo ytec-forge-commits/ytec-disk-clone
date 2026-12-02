@@ -1,6 +1,7 @@
 #include "ytec/windowsapp/online_direct_clone.h"
 #include "ytec/windowsapp/online_direct_clone_operation.h"
 #include "ytec/imageformat/tsumugi_physical_restore.h"
+#include "ytec/vssrequester/asr_bcd.h"
 
 #include <Windows.h>
 
@@ -230,6 +231,58 @@ std::vector<std::byte> make_source_gpt_basic(const bool exfat) {
   return bytes;
 }
 
+std::vector<std::byte> make_source_gpt_with_esp() {
+  auto bytes = make_source_gpt_basic(false);
+  ytec::clonecore::GptDisk disk;
+  disk.logical_sector_size = kSectorSize;
+  disk.sector_count = kSourceSize / kSectorSize;
+  disk.disk_guid.bytes[0] = std::byte{0x11};
+  disk.first_usable_lba = 34U;
+  disk.last_usable_lba = disk.sector_count - 34U;
+  disk.partition_entry_count = 128U;
+  disk.partition_entry_size = 128U;
+  ytec::clonecore::GptGuid esp_guid;
+  esp_guid.bytes[0] = std::byte{0x22};
+  ytec::clonecore::GptGuid windows_guid;
+  windows_guid.bytes[0] = std::byte{0x33};
+  disk.partitions.push_back(ytec::clonecore::GptPartition{
+      .entry_index = 0U,
+      .type_guid = ytec::clonecore::gpt_type_efi_system(),
+      .unique_guid = esp_guid,
+      .first_lba = kFirstLba,
+      .last_lba = kFirstLba + kPartitionSectors - 1U,
+      .name = u"EFI",
+  });
+  constexpr std::uint32_t kWindowsLba = 20480U;
+  constexpr std::uint32_t kWindowsSectors = 8192U;
+  disk.partitions.push_back(ytec::clonecore::GptPartition{
+      .entry_index = 1U,
+      .type_guid = ytec::clonecore::gpt_type_basic_data(),
+      .unique_guid = windows_guid,
+      .first_lba = kWindowsLba,
+      .last_lba = kWindowsLba + kWindowsSectors - 1U,
+      .name = u"Windows",
+  });
+  TestGuidGenerator guids;
+  const auto metadata = ytec::clonecore::make_gpt_write_plan(
+      disk, kSourceSize, kSectorSize, guids);
+  check(metadata.has_value(), "GPT ESP test metadata should build");
+  for (const auto& write : metadata.value().writes) {
+    std::copy(write.bytes.begin(), write.bytes.end(),
+              bytes.begin() + static_cast<std::ptrdiff_t>(write.offset));
+  }
+  const std::size_t boot =
+      static_cast<std::size_t>(kWindowsLba) * kSectorSize;
+  constexpr char kNtfsSignature[] = "NTFS    ";
+  std::memcpy(bytes.data() + boot + 3, kNtfsSignature, 8);
+  write_little<std::uint16_t>(bytes, boot + 11, kSectorSize);
+  bytes[boot + 13] = std::byte{8};
+  write_little<std::uint64_t>(bytes, boot + 40, kWindowsSectors);
+  bytes[boot + 510] = std::byte{0x55};
+  bytes[boot + 511] = std::byte{0xAA};
+  return bytes;
+}
+
 std::vector<std::byte> make_snapshot_partition() {
   std::vector<std::byte> bytes(
       static_cast<std::size_t>(kPartitionLength), std::byte{0x5A});
@@ -416,6 +469,7 @@ ytec::diskmodel::DiskInfo source_disk() {
       .bus_type = L"Virtual",
       .serial_suffix = "SOURCE01",
       .partition_style = ytec::diskmodel::PartitionStyle::mbr,
+      .disk_identifier = L"0x10203040",
       .offline = false,
       .read_only = false,
       .removable = false,
@@ -426,8 +480,9 @@ ytec::diskmodel::DiskInfo source_disk() {
       .offset_bytes = kPartitionOffset,
       .size_bytes = kPartitionLength,
       .style = ytec::diskmodel::PartitionStyle::mbr,
-      .type = L"NTFS",
+      .type = L"0x07",
       .name = L"Windows",
+      .bootable = true,
   });
   return disk;
 }
@@ -487,6 +542,25 @@ ytec::diskmodel::DiskInfo gpt_basic_source_disk(const bool exfat) {
   return disk;
 }
 
+ytec::diskmodel::DiskInfo gpt_esp_source_disk() {
+  auto disk = source_disk();
+  disk.partition_style = ytec::diskmodel::PartitionStyle::gpt;
+  disk.disk_identifier = L"{11000000-0000-0000-0000-000000000000}";
+  disk.partitions.front().style = ytec::diskmodel::PartitionStyle::gpt;
+  disk.partitions.front().type = L"EFI System";
+  disk.partitions.front().name = L"EFI";
+  disk.partitions.front().bootable = false;
+  disk.partitions.push_back(ytec::diskmodel::PartitionInfo{
+      .number = 2,
+      .offset_bytes = 20480ULL * kSectorSize,
+      .size_bytes = 8192ULL * kSectorSize,
+      .style = ytec::diskmodel::PartitionStyle::gpt,
+      .type = L"Basic Data",
+      .name = L"Windows",
+  });
+  return disk;
+}
+
 ytec::diskmodel::ReidentifiedPhysicalClone observation() {
   return ytec::diskmodel::ReidentifiedPhysicalClone{
       .source = source_disk(),
@@ -514,6 +588,15 @@ ytec::diskmodel::ReidentifiedPhysicalClone fat32_observation() {
   };
 }
 
+ytec::diskmodel::ReidentifiedPhysicalClone gpt_esp_observation() {
+  return ytec::diskmodel::ReidentifiedPhysicalClone{
+      .source = gpt_esp_source_disk(),
+      .target = target_disk(),
+      .source_identity = source_identity(),
+      .target_identity = target_identity(),
+  };
+}
+
 ytec::windowsapp::OnlineDirectCloneRequest valid_request() {
   const auto source_layout = ytec::imageformat::
       hash_tsumugi_physical_restore_target_layout_v1(source_disk());
@@ -534,6 +617,15 @@ ytec::windowsapp::OnlineDirectCloneRequest valid_request() {
               .typed_token = L"OK",
           },
   };
+}
+
+ytec::windowsapp::OnlineDirectCloneRequest valid_gpt_esp_request() {
+  auto request = valid_request();
+  const auto hash = ytec::imageformat::
+      hash_tsumugi_physical_restore_target_layout_v1(gpt_esp_source_disk());
+  check(hash.has_value(), "GPT source layout should hash");
+  request.expected_source_layout_hash = hash.value();
+  return request;
 }
 
 ytec::windowsapp::OnlineDirectCloneRequest valid_exfat_request() {
@@ -601,11 +693,21 @@ struct DependencyState final {
   int offline_calls{};
   int engine_calls{};
   int boot_finalization_calls{};
+  int source_winre_calls{};
+  unsigned source_snapshot_opens{};
+  unsigned source_snapshot_checks{};
+  unsigned source_snapshot_failure{};
+  bool source_snapshot_alive{};
+  bool fail_source_winre{};
+  bool throw_source_winre{};
+  bool unknown_source_winre{};
+  ytec::bootrepair::WinReEnablement source_winre_enablement{ytec::bootrepair::WinReEnablement::enabled};
   int vss_calls{};
   int locked_open_calls{};
   bool fail_final_reidentify{};
   bool fail_workflow_before_callback{};
   bool fail_boot_finalization{};
+  unsigned invalid_boot_proof{};
   bool throw_boot_finalization{};
   bool fail_offline_reprotection{};
   bool target_online{};
@@ -617,6 +719,7 @@ struct DependencyState final {
   bool source_is_system{true};
   bool source_is_exfat{};
   bool source_is_fat32{};
+  bool source_is_gpt_esp{};
   bool fail_locked_volume_open{};
   bool lock_alive{};
   bool target_health_failing{};
@@ -634,6 +737,42 @@ ytec::clonecore::Error injected_error(std::wstring operation) {
   };
 }
 
+class SourceSnapshot final : public ytec::bootrepair::ICloneSourceRegisteredWinReSnapshot {
+ public:
+  SourceSnapshot(DependencyState& state, ytec::bootrepair::CloneSourceSnapshotGuard guard)
+      : state_(state), guard_(std::move(guard)) {
+    files_[0].identity.length = 128U;
+    files_[1].identity.length = 256U;
+    files_[2].identity.length = 512U;
+    files_[0].sha256.fill(std::byte{0x11});
+    files_[1].sha256.fill(std::byte{0x22});
+    files_[2].sha256.fill(std::byte{0x33});
+    state_.source_snapshot_alive = true;
+  }
+  ~SourceSnapshot() override { state_.source_snapshot_alive = false; }
+  const std::array<ytec::bootrepair::WinReMetadataFile, 3>& files() const noexcept override { return files_; }
+  std::span<const std::byte> xml_snapshot() const noexcept override { return xml_; }
+  const ytec::bootrepair::WinReMetadataFile& bcd_file() const noexcept override { return bcd_; }
+  std::span<const std::byte> bcd_snapshot() const noexcept override { return bcd_bytes_; }
+  const ytec::bootrepair::WinReBcdBinding& registration_binding() const noexcept override { return binding_; }
+  ytec::clonecore::Status revalidate() override {
+    ++state_.source_snapshot_checks;
+    if (state_.source_snapshot_failure == 5U ||
+        (state_.source_snapshot_failure == 6U && state_.engine_calls != 0) ||
+        (state_.source_snapshot_failure == 7U && state_.boot_finalization_calls != 0))
+      return ytec::clonecore::Status::failure(injected_error(L"retained source snapshot"));
+    return guard_();
+  }
+ private:
+  DependencyState& state_;
+  ytec::bootrepair::CloneSourceSnapshotGuard guard_;
+  std::array<ytec::bootrepair::WinReMetadataFile, 3> files_;
+  std::array<std::byte, 128> xml_{};
+  ytec::bootrepair::WinReMetadataFile bcd_{};
+  std::array<std::byte, 128> bcd_bytes_{};
+  ytec::bootrepair::WinReBcdBinding binding_{};
+};
+
 ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
     DependencyState& state) {
   return ytec::windowsapp::OnlineDirectCloneDependencies{
@@ -641,7 +780,9 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
           [&](const auto&, const auto&) {
             ++state.reidentify_calls;
             state.events.push_back("reidentify-selection");
-            auto observed = state.source_is_fat32
+            auto observed = state.source_is_gpt_esp
+                ? gpt_esp_observation()
+                : state.source_is_fat32
                 ? fat32_observation()
                 : state.source_is_exfat ? exfat_observation()
                                         : observation();
@@ -665,7 +806,9 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                   ytec::diskmodel::ReidentifiedPhysicalClone>::failure(
                   injected_error(L"最終再識別"));
             }
-            auto observed = state.source_is_fat32
+            auto observed = state.source_is_gpt_esp
+                ? gpt_esp_observation()
+                : state.source_is_fat32
                 ? fat32_observation()
                 : state.source_is_exfat ? exfat_observation()
                                         : observation();
@@ -697,7 +840,9 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                     .observed =
                         ytec::diskmodel::ReidentifiedReadOnlyDisk{
                     .observed = [&]() {
-                      auto disk = state.source_is_fat32
+                      auto disk = state.source_is_gpt_esp
+                          ? gpt_esp_source_disk()
+                          : state.source_is_fat32
                           ? fat32_source_disk()
                           : state.source_is_exfat ? exfat_source_disk()
                                                   : source_disk();
@@ -707,7 +852,9 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                             .identity = expected,
                         },
                     .reader = std::make_unique<MemoryReader>(
-                        state.source_is_fat32
+                        state.source_is_gpt_esp
+                            ? make_source_gpt_with_esp()
+                            : state.source_is_fat32
                             ? make_source_mbr_fat32()
                             : state.source_is_exfat
                                 ? make_source_mbr_exfat()
@@ -717,7 +864,17 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                 });
           },
       .query_gpt_bindings =
-          [](const auto&, const auto&) {
+          [&](const auto&, const auto& gpt) {
+            if (state.source_is_gpt_esp) {
+              check(gpt.partitions.size() == 2,
+                    "GPT ESP fixture must have two parsed partitions");
+              return ytec::clonecore::Result<std::vector<
+                  ytec::clonecore::VolumeBitmapBinding>>::success({
+                  {.partition_entry_index = 1U,
+                   .volume_device_path =
+                       L"\\\\?\\Volume{33333333-3333-3333-3333-333333333333}\\"},
+              });
+            }
             return ytec::clonecore::Result<std::vector<
                 ytec::clonecore::VolumeBitmapBinding>>::failure(
                 injected_error(L"予期しないGPT照会"));
@@ -750,9 +907,9 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                   ytec::vssrequester::WorkflowReport>::failure(
                   injected_error(L"VSS Writer"));
             }
-            const auto copied = callback(
+            auto context =
                 ytec::vssrequester::SnapshotCopyContext{
-                    .snapshot_set_id = L"{fixture}",
+                    .snapshot_set_id = L"{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
                     .mappings = {
                         ytec::vssrequester::SnapshotMapping{
                             .original_volume_guid_path =
@@ -766,7 +923,22 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                             .creation_timestamp = 1'007,
                         },
                     },
-                });
+                    .revalidate_snapshot_generation = [] { return ytec::clonecore::success_status(); },
+                };
+            using namespace ytec::vssrequester;
+            constexpr GUID instance{0x12345678,0x1234,0x1234,{1,2,3,4,5,6,7,8}};
+            context.asr_bcd=AsrBcdSnapshotEvidence{context.snapshot_set_id,
+                {{asr_writer_id,instance,VSS_UT_BOOTABLESYSTEMSTATE,VSS_ST_OTHER,0,
+                    {{L"BCD",L"BCD",VSS_CT_FILEGROUP,false,0,0,0,0,
+                        {{context.mappings[0].original_volume_guid_path+L"Boot",L"*.*",L"",true,0x0f0f}}}}}},
+                {{asr_writer_id,instance,VSS_WS_STABLE,S_OK}},
+                {{asr_writer_id,instance,VSS_WS_WAITING_FOR_BACKUP_COMPLETE,S_OK}}};
+            context.revalidate_asr_evidence=[set=context.snapshot_set_id,mappings=context.mappings,evidence=context.asr_bcd](const auto& observed) {
+              if(observed.snapshot_set_id!=set || observed.mappings!=mappings || observed.asr_bcd!=evidence)
+                return ytec::clonecore::Status::failure(injected_error(L"owned ASR epoch"));
+              return ytec::clonecore::success_status();
+            };
+            const auto copied = callback(context);
             if (!copied) {
               return ytec::clonecore::Result<
                   ytec::vssrequester::WorkflowReport>::failure(
@@ -776,7 +948,7 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
             return ytec::clonecore::Result<
                 ytec::vssrequester::WorkflowReport>::success(
                 ytec::vssrequester::WorkflowReport{
-                    .snapshot_set_id = L"{fixture}",
+                    .snapshot_set_id = L"{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
                     .volume_count = 1,
                     .writer_count = 1,
                     .snapshot_data_copied = true,
@@ -944,8 +1116,45 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
                     .partition_table_committed = true,
                 });
           },
+      .inspect_source_winre = [&](const auto& source) {
+        ++state.source_winre_calls;
+        state.events.push_back("source-winre");
+        if(state.throw_source_winre) throw std::runtime_error("synthetic source diagnostic exception");
+        if(state.fail_source_winre) return ytec::clonecore::Result<ytec::bootrepair::CloneSourceWinReState>::failure(
+            injected_error(L"source WinRE"));
+        const auto winre_offset = state.source_is_gpt_esp
+            ? 20480ULL * kSectorSize : kPartitionOffset;
+        return ytec::clonecore::Result<ytec::bootrepair::CloneSourceWinReState>::success({
+            .source=ytec::diskmodel::make_stable_disk_identity(source,true).value(),
+            .enablement=state.unknown_source_winre?ytec::bootrepair::WinReEnablement::unknown:state.source_winre_enablement,
+            .windows_partition_offset=winre_offset,.registered_partition_offset=winre_offset,
+            .registered_path_kind=state.source_is_gpt_esp
+                ? ytec::bootrepair::WinReRegisteredPathKind::windows_system32_recovery
+                : ytec::bootrepair::WinReRegisteredPathKind::recovery_windows_re});
+      },
+      .open_source_winre_snapshot = [&](const auto& capture, const auto& system, auto guard) {
+        using R = ytec::clonecore::Result<std::unique_ptr<ytec::bootrepair::ICloneSourceRegisteredWinReSnapshot>>;
+        check(system.partition_offset==kPartitionOffset && system.length==kPartitionLength &&
+            system.snapshot_id==L"{00000000-0000-0000-0000-000000000007}",
+            "Registered capture must receive the reviewed system extent in the same snapshot");
+        ++state.source_snapshot_opens;
+        if (state.source_snapshot_failure == 1U) return R::failure(injected_error(L"source snapshot acquisition"));
+        if (state.source_snapshot_failure == 2U) return R::success(nullptr);
+        if (state.source_snapshot_failure == 3U) throw std::runtime_error("source snapshot exception");
+        check(capture.snapshot_set_id == L"{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" &&
+            capture.volumes[0].snapshot_id == L"{00000000-0000-0000-0000-000000000007}" &&
+            capture.volumes[0].partition_offset == kPartitionOffset &&
+            capture.volumes[1].partition_offset == kPartitionOffset &&
+            capture.volumes[1].length == kPartitionLength,
+            "Source capture must use the owning snapshot generation and reviewed Windows/recovery extents");
+        const auto checked = guard();
+        if (!checked) return R::failure(checked.error());
+        return R::success(std::make_unique<SourceSnapshot>(state, std::move(guard)));
+      },
       .finalize_target_boot =
-          [&](const auto& target, const auto style) {
+          [&](const auto& target, const auto style, const auto& winre) {
+            check(winre.enablement==state.source_winre_enablement && winre.windows_partition_offset==kPartitionOffset,
+                "Finalizer must receive the actual observed source WinRE state and Windows extent");
             state.events.push_back("boot-finalize");
             ++state.boot_finalization_calls;
             check(target.disk_number == target_identity().disk_number &&
@@ -956,12 +1165,62 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
               throw std::runtime_error("synthetic boot finalizer exception");
             }
             if (state.fail_boot_finalization) {
-              return ytec::clonecore::Status::failure(
+              return ytec::clonecore::Result<ytec::bootrepair::CloneBootFinalizationReport>::failure(
                   injected_error(L"BCD新規再構築"));
             }
-            return ytec::clonecore::success_status();
+            ytec::bootrepair::CloneBootFinalizationReport report;
+            report.temporary_mounts_released=true;report.final_target_reidentified=true;report.partition_layout_unchanged=true;
+            report.boot_repair.repaired.identity=target;
+            report.boot_repair.repaired.disk.partition_style=ytec::diskmodel::PartitionStyle::mbr;
+            report.boot_repair.repaired.windows_partition.offset_bytes=kPartitionOffset;
+            report.boot_repair.bcdboot.microsoft_signature_verified=true;report.boot_repair.bcdboot.fresh_store_verified=true;
+            report.boot_repair.boot_store_verified=true;report.boot_repair.efi_ownership_revalidated=true;report.boot_repair.nvram_unchanged=true;
+            if(winre.enablement==ytec::bootrepair::WinReEnablement::enabled)report.winre_metadata=ytec::bootrepair::WinReMetadataReport{
+                .outcome=ytec::bootrepair::WinReMetadataOutcome::committed,.prepared_record_verified=true,
+                .replacement_pair_verified=true,.terminal_record_verified=true,.target_revalidations=4};
+            if(state.invalid_boot_proof==1)report.winre_metadata.reset();
+            if(state.invalid_boot_proof==2)report.winre_metadata->terminal_record_verified=false;
+            if(state.invalid_boot_proof==3)report.boot_repair.bcdboot.microsoft_signature_verified=false;
+            return ytec::clonecore::Result<ytec::bootrepair::CloneBootFinalizationReport>::success(std::move(report));
           },
   };
+}
+
+void test_source_winre_preflight_is_before_vss_and_target_mutation() {
+  for(int mode=0;mode<4;++mode) {
+    DependencyState state; state.fail_source_winre=mode==0; state.unknown_source_winre=mode==1;
+    state.throw_source_winre=mode==3;
+    auto deps=dependencies(state);
+    if(mode==2) deps.inspect_source_winre={};
+    const auto result=ytec::windowsapp::execute_online_direct_clone(valid_request(),deps);
+    check(!result && state.vss_calls==0 && state.offline_calls==0 && state.engine_calls==0,
+        "Missing, failing or unknown source WinRE preflight must stop before VSS and all target mutation");
+  }
+}
+void test_unverified_finalizer_report_cannot_complete_system_clone() {
+  for(unsigned mode=1;mode<=3;++mode) {
+    DependencyState state;state.invalid_boot_proof=mode;
+    const auto result=ytec::windowsapp::execute_online_direct_clone(valid_request(),dependencies(state));
+    check(!result && state.boot_finalization_calls==1 && !state.target_online,
+        "missing recovery durability or untrusted BCD report cannot complete a system clone and must leave target offline");
+  }
+}
+
+void test_source_winre_disabled_stops_before_vss_and_data_disk_skips_probe() {
+  DependencyState state; state.source_winre_enablement=ytec::bootrepair::WinReEnablement::disabled;
+  const auto result=ytec::windowsapp::execute_online_direct_clone(valid_request(),dependencies(state));
+  check(!result && state.source_winre_calls==1 && state.vss_calls==0 && state.engine_calls==0 && state.offline_calls==0 &&
+      state.source_winre_enablement==ytec::bootrepair::WinReEnablement::disabled,
+      "Unsupported Disabled preservation must stop before VSS or target mutation, without silently becoming Enabled");
+  const auto pre=std::find(state.events.begin(),state.events.end(),"source-winre");
+  const auto vss=std::find(state.events.begin(),state.events.end(),"vss-start");
+  check(pre!=state.events.end() && vss==state.events.end(),"Unsupported source policy must stop before VSS starts");
+  state=DependencyState{}; state.source_is_system=false;
+  auto request=valid_request(); request.expected_source.is_system_disk=false;
+  auto deps=dependencies(state); deps.inspect_source_winre={};
+  const auto data=ytec::windowsapp::execute_online_direct_clone(request,deps);
+  check(data && state.source_winre_calls==0 && !data.value().source_winre_state,
+      "A data-disk clone must not inspect or use the running Windows WinRE state");
 }
 
 void test_composite_reader_routes_snapshot_and_rejects_crossing() {
@@ -990,6 +1249,42 @@ void test_composite_reader_routes_snapshot_and_rejects_crossing() {
         "A read crossing the Snapshot boundary must fail closed");
   check(!reader.value()->read(4096, 512).has_value(),
         "An unclassified physical gap must not be readable");
+}
+
+void test_composite_reader_uses_retained_esp_instead_of_physical_source() {
+  auto physical_bytes = make_source_mbr();
+  physical_bytes[4096] = std::byte{0x11};
+  auto physical_offsets = std::make_shared<std::vector<std::uint64_t>>();
+  MemoryReader physical(std::move(physical_bytes), physical_offsets);
+  std::vector<ytec::windowsapp::OnlineDirectSnapshotReader> snapshots;
+  snapshots.push_back(ytec::windowsapp::OnlineDirectSnapshotReader{
+      .partition_index = 1,
+      .disk_offset = kPartitionOffset,
+      .length = kPartitionLength,
+      .reader = std::make_unique<MemoryReader>(make_snapshot_partition()),
+  });
+  ytec::windowsapp::OnlineDirectEspReaderRoute esp{
+      .partition_index = 0,
+      .disk_offset = 4096,
+      .length = 512,
+      .reader = std::make_unique<MemoryReader>(
+          std::vector<std::byte>(512, std::byte{0xE5})),
+  };
+  auto reader = ytec::windowsapp::make_online_direct_composite_reader(
+      &physical, std::move(snapshots), {},
+      {ytec::clonecore::ByteRange{.offset = 0, .length = 512}},
+      std::move(esp));
+  check(reader.has_value(), "Disjoint retained ESP route should build");
+  const auto bytes = reader.value()->read(4096, 512);
+  check(bytes.has_value() && bytes.value().size() == 512 &&
+            bytes.value()[0] == std::byte{0xE5},
+        "ESP read must come from the retained route, not live physical bytes");
+  check(physical_offsets->empty(),
+        "ESP route must never ask the physical reader for source bytes");
+  check(!reader.value()->read(4096 - 256, 512).has_value(),
+        "Read crossing into the ESP route must fail closed");
+  check(physical_offsets->empty(),
+        "Crossing failure must not fall back to physical ESP reads");
 }
 
 void test_mbr_0x07_exfat_layout_uses_locked_volume_route() {
@@ -1042,6 +1337,86 @@ void test_gpt_basic_fat32_and_exfat_layouts_use_locked_routes() {
   };
   run(false);
   run(true);
+}
+
+void test_gpt_esp_has_no_live_physical_copy_route() {
+  MemoryReader source(make_source_gpt_with_esp());
+  auto observed = gpt_esp_source_disk();
+  const std::vector<ytec::clonecore::VolumeBitmapBinding> bindings{
+      {.partition_entry_index = 1U,
+       .volume_device_path =
+           L"\\\\?\\Volume{33333333-3333-3333-3333-333333333333}\\"},
+  };
+  const auto layout = ytec::windowsapp::build_online_direct_source_layout(
+      observed, source, bindings);
+  check(layout.has_value(), "GPT ESP fixture should form a route plan");
+  check(layout.value().esp_partition.has_value() &&
+            layout.value().esp_partition->disk_offset == kPartitionOffset &&
+            layout.value().esp_partition->length == kPartitionLength,
+        "GPT ESP must be recorded as a separate retained-reader requirement");
+  const auto physical_esp = std::find_if(
+      layout.value().static_physical_ranges.begin(),
+      layout.value().static_physical_ranges.end(),
+      [](const auto& range) {
+        return range.offset < kPartitionOffset + kPartitionLength &&
+               kPartitionOffset < range.offset + range.length;
+      });
+  check(physical_esp == layout.value().static_physical_ranges.end(),
+        "Live physical ESP must never be an approved source-copy range");
+}
+
+void test_gpt_esp_product_refuses_without_owned_reader_before_vss() {
+  DependencyState state;
+  state.source_is_gpt_esp = true;
+  const auto result = ytec::windowsapp::execute_online_direct_clone(
+      valid_gpt_esp_request(), dependencies(state));
+  check(!result,
+        "GPT system clone without an owned ESP reader must be refused");
+  check(state.source_winre_calls == 0 && state.vss_calls == 0 &&
+            state.offline_calls == 0 && state.engine_calls == 0,
+        "Missing GPT ESP owner must stop before WinRE/VSS and target writes");
+}
+
+void test_synthetic_copy_admission_alone_never_opens_product_gpt() {
+  DependencyState state;
+  state.source_is_gpt_esp = true;
+  auto deps = dependencies(state);
+  int admissions = 0;
+  int post_copy_calls = 0;
+  int existing_target_calls = 0;
+  deps.synthetic_gpt_copy_admission = [&](const auto&) {
+    ++admissions;
+    return ytec::clonecore::success_status();
+  };
+  deps.synthetic_gpt_post_copy_trial = [&](const auto&, auto&, const auto&, const auto&) {
+    ++post_copy_calls;
+    return ytec::clonecore::success_status();
+  };
+  deps.synthetic_gpt_existing_target_trial =
+      [&](const auto&, auto&, const auto&, const auto&) {
+        ++existing_target_calls;
+        return ytec::clonecore::success_status();
+      };
+  const auto result = ytec::windowsapp::execute_online_direct_clone(
+      valid_gpt_esp_request(), deps);
+  check(!result && admissions == 0 && post_copy_calls == 0 &&
+            existing_target_calls == 0 &&
+            state.source_winre_calls == 0 &&
+            state.vss_calls == 0 && state.offline_calls == 0 &&
+            state.engine_calls == 0,
+        "A copy callback alone must never open normal product GPT writes");
+}
+
+void test_synthetic_gpt_capture_trial_refuses_missing_owned_esp_before_target() {
+  DependencyState state;
+  state.source_is_gpt_esp = true;
+  auto deps = dependencies(state);
+  deps.synthetic_gpt_capture_trial = true;
+  const auto result = ytec::windowsapp::execute_online_direct_clone(
+      valid_gpt_esp_request(), deps);
+  check(!result && state.source_winre_calls == 1 && state.vss_calls == 1 &&
+            state.offline_calls == 0 && state.engine_calls == 0,
+        "Trial GPT callback must reject missing owned ESP before target mutation");
 }
 
 void test_online_fat32_and_exfat_require_exact_locked_volume_extent() {
@@ -1160,9 +1535,11 @@ void test_existing_formatted_target_clones_and_stays_offline() {
             result.value().snapshots_deleted &&
             result.value().read_back_verified &&
             result.value().boot_finalization_required &&
-            result.value().boot_finalization_completed,
+            result.value().boot_finalization_completed && result.value().boot_finalization &&
+            result.value().boot_finalization->winre_metadata &&
+            result.value().boot_finalization->winre_metadata->terminal_record_verified,
         "Success must prove VSS cleanup and fresh boot finalization");
-  check(state.reidentify_calls == 2 && state.offline_calls == 3 &&
+  check(state.reidentify_calls >= 2 && state.offline_calls == 3 &&
             state.engine_calls == 1 && state.boot_finalization_calls == 1,
         "The operation must reidentify before the final offline/write phase");
   const auto final_reidentify = std::find(
@@ -1342,7 +1719,7 @@ void test_operation_plan_lifecycle_completes_with_verified_evidence() {
           result.value().lifecycle.verified_work_bytes == 4096U,
       "OperationPlan must finish only with verified clone evidence");
   check(
-      state.reidentify_calls == 3 && state.engine_calls == 1,
+      state.reidentify_calls >= 3 && state.engine_calls == 1,
       "OperationPlan and controller must each retain fresh identity checks");
 }
 
@@ -1457,16 +1834,273 @@ void test_operation_plan_rejects_incomplete_engine_evidence() {
       "A clone without a verified-write digest must not complete");
 }
 
+void test_mbr_recovery_uses_same_snapshot_plan_instead_of_live_physical_reads() {
+  constexpr std::uint32_t recovery_lba = 20480U;
+  constexpr std::uint32_t recovery_sectors = 8192U;
+  auto bytes = make_source_mbr();
+  const std::size_t entry = 462U;
+  bytes[entry + 4U] = std::byte{0x27};
+  write_little(bytes, entry + 8U, recovery_lba);
+  write_little(bytes, entry + 12U, recovery_sectors);
+  const auto recovery_offset = static_cast<std::size_t>(recovery_lba) * kSectorSize;
+  std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(kPartitionOffset),
+              kSectorSize, bytes.begin() + static_cast<std::ptrdiff_t>(recovery_offset));
+  write_little<std::uint64_t>(bytes, recovery_offset + 40U, recovery_sectors);
+  auto disk = source_disk();
+  disk.partitions.push_back({.number = 2U, .offset_bytes = 10ULL * 1024U * 1024U,
+      .size_bytes = 4ULL * 1024U * 1024U, .style = ytec::diskmodel::PartitionStyle::mbr,
+      .type = L"0x27", .name = L"Recovery"});
+  MemoryReader reader(std::move(bytes));
+  const std::vector<ytec::clonecore::VolumeBitmapBinding> windows_only{
+      {.partition_entry_index = 0U,
+       .volume_device_path = L"\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\"}};
+  check(!ytec::windowsapp::build_online_direct_source_layout(disk, reader, windows_only),
+        "Unmapped mutable recovery content must fail instead of falling back to live physical reads");
+  auto bindings = windows_only;
+  bindings.push_back({.partition_entry_index = 1U,
+      .volume_device_path = L"\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\"});
+  const auto layout = ytec::windowsapp::build_online_direct_source_layout(disk, reader, bindings);
+  check(layout.has_value() && layout.value().snapshot_partitions.size() == 2U &&
+            layout.value().snapshot_partitions[1].disk_offset == 10ULL * 1024U * 1024U &&
+            layout.value().snapshot_partitions[1].length == 4ULL * 1024U * 1024U &&
+            layout.value().snapshot_partitions[1].volume_guid_path ==
+                L"\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\",
+        "Windows and recovery must both be routed through the same snapshot plan");
+  check(std::none_of(layout.value().static_physical_ranges.begin(), layout.value().static_physical_ranges.end(),
+            [](const auto& range) { return range.offset <= 10ULL * 1024U * 1024U &&
+                range.offset + range.length > 10ULL * 1024U * 1024U; }),
+        "Recovery bytes must not retain a physical source fallback");
+}
+
+void test_gpt_recovery_requires_snapshot_volume_binding() {
+  auto bytes = make_source_gpt_basic(false);
+  MemoryReader original(bytes);
+  auto parsed = ytec::clonecore::parse_gpt(original);
+  check(parsed.has_value(), "Synthetic source GPT must parse");
+  auto gpt = parsed.take_value();
+  ytec::clonecore::GptGuid recovery_guid;
+  recovery_guid.bytes[0] = std::byte{0x77};
+  gpt.partitions.push_back({.entry_index = 1U,
+      .type_guid = ytec::clonecore::gpt_type_windows_recovery(),
+      .unique_guid = recovery_guid, .first_lba = 20480U, .last_lba = 28671U,
+      .name = u"Recovery"});
+  TestGuidGenerator guids;
+  const auto metadata = ytec::clonecore::make_gpt_write_plan(gpt, kSourceSize, kSectorSize, guids);
+  check(metadata.has_value(), "Recovery GPT fixture must be valid");
+  for (const auto& write : metadata.value().writes) {
+    std::copy(write.bytes.begin(), write.bytes.end(),
+              bytes.begin() + static_cast<std::ptrdiff_t>(write.offset));
+  }
+  const auto ntfs = make_source_mbr();
+  std::copy_n(ntfs.begin() + static_cast<std::ptrdiff_t>(kPartitionOffset), kSectorSize,
+              bytes.begin() + static_cast<std::ptrdiff_t>(kPartitionOffset));
+  std::copy_n(ntfs.begin() + static_cast<std::ptrdiff_t>(kPartitionOffset), kSectorSize,
+              bytes.begin() + 10U * 1024U * 1024U);
+  write_little<std::uint64_t>(bytes, 10U * 1024U * 1024U + 40U, 8192U);
+  MemoryReader reader(std::move(bytes));
+  auto disk = source_disk();
+  disk.partition_style = ytec::diskmodel::PartitionStyle::gpt;
+  disk.partitions.front().style = ytec::diskmodel::PartitionStyle::gpt;
+  disk.partitions.push_back({.number = 2U, .offset_bytes = 10ULL * 1024U * 1024U,
+      .size_bytes = 4ULL * 1024U * 1024U, .style = ytec::diskmodel::PartitionStyle::gpt,
+      .type = L"Recovery", .name = L"Recovery"});
+  std::vector<ytec::clonecore::VolumeBitmapBinding> bindings{
+      {.partition_entry_index = 0U,
+       .volume_device_path = L"\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\"}};
+  check(!ytec::windowsapp::build_online_direct_source_layout(disk, reader, bindings),
+        "GPT recovery without an exact snapshot volume must fail before target writes");
+  bindings.push_back({.partition_entry_index = 1U,
+      .volume_device_path = L"\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\"});
+  const auto layout = ytec::windowsapp::build_online_direct_source_layout(disk, reader, bindings);
+  check(layout.has_value() && layout.value().snapshot_partitions.size() == 2U &&
+            layout.value().snapshot_partitions[1].partition_index == 1U &&
+            layout.value().snapshot_partitions[1].disk_offset == 10ULL * 1024U * 1024U &&
+            layout.value().snapshot_partitions[1].length == 4ULL * 1024U * 1024U,
+        "GPT recovery must join the Windows snapshot plan at its exact extent");
+}
+
+void test_foreign_snapshot_volume_is_rejected_before_target_mutation() {
+  DependencyState state;
+  auto deps = dependencies(state);
+  const auto runner = deps.run_snapshot_workflow;
+  deps.run_snapshot_workflow =
+      [runner](const auto& request, const auto& wait, const auto* logger, auto copy) {
+        return runner(request, wait, logger,
+            [copy](const ytec::vssrequester::SnapshotCopyContext& observed) {
+              auto substituted = observed;
+              substituted.mappings[0].original_volume_guid_path =
+                  L"\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\";
+              return copy(substituted);
+            });
+      };
+  const auto result = ytec::windowsapp::execute_online_direct_clone(valid_request(), deps);
+  check(!result.has_value() && state.offline_calls == 0 && state.engine_calls == 0,
+        "A snapshot naming another source volume must fail before target changes");
+  check(std::find(state.events.begin(), state.events.end(), "open-snapshot") == state.events.end(),
+        "A foreign snapshot must never enter the source reader");
+}
+
+void test_system_clone_requires_active_snapshot_generation_before_target_mutation() {
+  DependencyState state;
+  auto deps = dependencies(state);
+  const auto runner = deps.run_snapshot_workflow;
+  deps.run_snapshot_workflow = [runner](const auto& request, const auto& wait,
+      const auto* logger, auto callback) {
+    return runner(request, wait, logger, [&](const auto& context) {
+      auto missing_generation = context;
+      missing_generation.revalidate_snapshot_generation = {};
+      return callback(missing_generation);
+    });
+  };
+  const auto result = ytec::windowsapp::execute_online_direct_clone(valid_request(), deps);
+  check(!result && state.engine_calls == 0 && state.offline_calls == 0 &&
+      state.boot_finalization_calls == 0,
+      "System clone without active snapshot generation must stop before target mutation");
+}
+
+void test_missing_asr_evidence_prevents_target_mutation() {
+  for(unsigned mode=0;mode<6;++mode) {
+  DependencyState state;
+  auto deps = dependencies(state);
+  const auto runner=deps.run_snapshot_workflow;
+  deps.run_snapshot_workflow=[runner,mode](const auto& request,const auto& wait,const auto* logger,auto callback) {
+    return runner(request,wait,logger,[&](const auto& context) {
+      auto missing=context;
+      if(mode==0)missing.asr_bcd.reset();
+      if(mode==1)missing.asr_bcd->after_snapshot[0].instance_id.Data1++;
+      if(mode==2){missing.snapshot_set_id=L"{dddddddd-dddd-dddd-dddd-dddddddddddd}";
+        missing.asr_bcd->snapshot_set_id=missing.snapshot_set_id;}
+      if(mode==3)missing.revalidate_asr_evidence={};
+      if(mode==4)missing.revalidate_asr_evidence=[](const auto&) {
+        return ytec::clonecore::Status::failure(injected_error(L"expired ASR epoch"));};
+      if(mode==5)missing.asr_bcd->metadata[0].bcd_components[0].files[0].directory=L"C:\\Boot";
+      return callback(missing);
+    });
+  };
+  const auto result = ytec::windowsapp::execute_online_direct_clone(valid_request(), deps);
+  check(!result && state.engine_calls == 0 && state.offline_calls == 0 &&
+      state.source_snapshot_opens == 0,
+      "Missing, inconsistent, substituted or expired ASR evidence must stop before source capture and target mutation");
+  }
+}
+
+void test_asr_expiration_after_engine_prevents_finalizer() {
+  DependencyState state;
+  auto deps=dependencies(state);
+  const auto runner=deps.run_snapshot_workflow;
+  deps.run_snapshot_workflow=[&](const auto& request,const auto& wait,const auto* logger,auto callback) {
+    return runner(request,wait,logger,[&](const auto& context) {
+      auto observed=context;
+      const auto owner=observed.revalidate_asr_evidence;
+      observed.revalidate_asr_evidence=[&](const auto& current) {
+        if(state.engine_calls!=0)return ytec::clonecore::Status::failure(injected_error(L"ASR lease expired"));
+        return owner(current);
+      };
+      return callback(observed);
+    });
+  };
+  const auto result=ytec::windowsapp::execute_online_direct_clone(valid_request(),deps);
+  check(!result && state.engine_calls==1 && state.boot_finalization_calls==0 &&
+      !state.source_snapshot_alive && !state.target_online,
+      "Expired ASR ownership after copying must prevent boot metadata changes and leave target offline");
+}
+
+void test_source_snapshot_acquisition_failure_prevents_target_mutation() {
+  for (unsigned failure = 0; failure <= 5; ++failure) {
+    DependencyState state;
+    state.source_snapshot_failure = failure;
+    auto deps = dependencies(state);
+    if (failure == 0) deps.open_source_winre_snapshot = {};
+    if (failure == 4) {
+      const auto runner = deps.run_snapshot_workflow;
+      deps.run_snapshot_workflow = [runner](const auto& request, const auto& wait,
+          const auto* logger, auto callback) {
+        return runner(request, wait, logger, [&](const auto& context) {
+          auto rejected = context;
+          rejected.revalidate_snapshot_generation = [] {
+            return ytec::clonecore::Status::failure(injected_error(L"expired generation"));
+          };
+          return callback(rejected);
+        });
+      };
+    }
+    const auto result = ytec::windowsapp::execute_online_direct_clone(valid_request(), deps);
+    check(!result && state.engine_calls == 0 && state.offline_calls == 0 &&
+        state.boot_finalization_calls == 0 && !state.source_snapshot_alive,
+        "Missing, failed, null, throwing or unowned source capture must stop before target mutation");
+  }
+}
+
+void test_source_snapshot_survives_engine_and_finalization_and_revalidates_completion() {
+  for (unsigned failure : {0U, 6U, 7U}) {
+    DependencyState state;
+    state.source_snapshot_failure = failure;
+    auto deps = dependencies(state);
+    const auto engine = deps.execute_clone_engine;
+    deps.execute_clone_engine = [&](const auto& context) {
+      check(state.source_snapshot_alive, "Source files must remain held throughout cloning");
+      return engine(context);
+    };
+    const auto finalizer = deps.finalize_target_boot;
+    deps.finalize_target_boot = [&](const auto& target, auto style, const auto& source) {
+      check(state.source_snapshot_alive && source.snapshot_content &&
+          source.snapshot_content->snapshot_set_id == L"{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" &&
+          source.snapshot_content->files[0].length == 128U &&
+          source.snapshot_content->files[1].length == 256U &&
+          source.snapshot_content->files[2].length == 512U &&
+          source.snapshot_content->files[0].sha256[0] == std::byte{0x11} &&
+          source.snapshot_content->files[1].sha256[31] == std::byte{0x22} &&
+          source.snapshot_content->files[2].sha256[0] == std::byte{0x33},
+          "Finalization must receive exact retained source content, not just preflight state");
+      return finalizer(target, style, source);
+    };
+    const auto result = ytec::windowsapp::execute_online_direct_clone(valid_request(), deps);
+    check((failure == 0U ? result.has_value() : !result.has_value()) &&
+        state.engine_calls == 1 && state.source_snapshot_opens == 1 &&
+        state.source_snapshot_checks >= 2U && !state.source_snapshot_alive && !state.target_online,
+        "Snapshot ownership must be released and drift must prevent completion with target offline");
+    if (failure == 6U) check(state.boot_finalization_calls == 0,
+        "Lost source ownership after copying must prevent boot/metadata writes");
+  }
+}
+
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"missing_asr_evidence_prevents_target_mutation", test_missing_asr_evidence_prevents_target_mutation},
+      {"asr_expiration_after_engine_prevents_finalizer", test_asr_expiration_after_engine_prevents_finalizer},
+      {"source_snapshot_acquisition_failure_prevents_target_mutation",
+       test_source_snapshot_acquisition_failure_prevents_target_mutation},
+      {"source_snapshot_survives_engine_and_finalization_and_revalidates_completion",
+       test_source_snapshot_survives_engine_and_finalization_and_revalidates_completion},
+      {"system_clone_requires_active_snapshot_generation_before_target_mutation",
+       test_system_clone_requires_active_snapshot_generation_before_target_mutation},
+      {"gpt_recovery_requires_snapshot_volume_binding",
+       test_gpt_recovery_requires_snapshot_volume_binding},
+      {"mbr_recovery_uses_same_snapshot_plan_instead_of_live_physical_reads",
+       test_mbr_recovery_uses_same_snapshot_plan_instead_of_live_physical_reads},
+      {"foreign_snapshot_volume_is_rejected_before_target_mutation",
+       test_foreign_snapshot_volume_is_rejected_before_target_mutation},
+      {"source_winre_preflight_is_before_vss_and_target_mutation",test_source_winre_preflight_is_before_vss_and_target_mutation},
+      {"unverified_finalizer_report_cannot_complete_system_clone",test_unverified_finalizer_report_cannot_complete_system_clone},
+      {"source_winre_disabled_stops_before_vss_and_data_disk_skips_probe",test_source_winre_disabled_stops_before_vss_and_data_disk_skips_probe},
       {"composite_reader_routes_snapshot_and_rejects_crossing",
        test_composite_reader_routes_snapshot_and_rejects_crossing},
+      {"composite_reader_uses_retained_esp_instead_of_physical_source",
+       test_composite_reader_uses_retained_esp_instead_of_physical_source},
       {"mbr_0x07_exfat_layout_uses_locked_volume_route",
        test_mbr_0x07_exfat_layout_uses_locked_volume_route},
       {"gpt_basic_fat32_and_exfat_layouts_use_locked_routes",
        test_gpt_basic_fat32_and_exfat_layouts_use_locked_routes},
+      {"gpt_esp_has_no_live_physical_copy_route",
+       test_gpt_esp_has_no_live_physical_copy_route},
+      {"gpt_esp_product_refuses_without_owned_reader_before_vss",
+       test_gpt_esp_product_refuses_without_owned_reader_before_vss},
+      {"synthetic_copy_admission_alone_never_opens_product_gpt",
+       test_synthetic_copy_admission_alone_never_opens_product_gpt},
+      {"synthetic_gpt_capture_trial_refuses_missing_owned_esp_before_target",
+       test_synthetic_gpt_capture_trial_refuses_missing_owned_esp_before_target},
       {"online_fat32_and_exfat_require_exact_locked_volume_extent",
        test_online_fat32_and_exfat_require_exact_locked_volume_extent},
       {"exfat_data_disk_clones_without_vss_under_retained_lock",

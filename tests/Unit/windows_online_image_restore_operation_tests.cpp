@@ -479,10 +479,34 @@ void test_unallocated_partition_selection_is_bound_and_dispatched() {
         "unallocated placement must dispatch only its preserving individual engine");
 }
 
+void test_publication_failure_reaches_failed_lifecycle_for_whole_and_individual_restore() {
+  for(const bool individual:{false,true}){
+    Fixture fixture;auto request=fixture.request();
+    if(individual){
+      fixture.reviewed.partition_style=ytec::diskmodel::PartitionStyle::gpt;
+      fixture.observed=fixture.reviewed;fixture.opened=fixture.reviewed;request=fixture.request();
+      request.restore.individual_partition=ytec::imageformat::TsumugiPhysicalIndividualPartitionRestoreSelection{
+          .source_table_index=1U,.target=ytec::imageformat::TsumugiPhysicalUnallocatedRestoreSelection{
+              .target_offset=4ULL*1024ULL*1024ULL,.target_size=kPayloadBytes}};
+    }
+    auto dependencies=fixture.dependencies();
+    dependencies.publish_verified_final_layout=[](const auto&){
+      return ytec::clonecore::Status::failure({.code=ytec::clonecore::ErrorCode::io_failed,
+          .native_code=ERROR_GEN_FAILURE,.operation=L"synthetic publication",.message=L"failure"});
+    };
+    const auto result=ytec::windowsapp::execute_online_image_restore_operation(request,dependencies);
+    check(result && result.value().lifecycle.outcome==ytec::operationcore::OperationOutcome::failed &&
+        result.value().lifecycle.phase==ytec::operationcore::OperationPhase::executing && !result.value().restore &&
+        fixture.offline==std::vector<bool>{true,true},
+        "whole and individual layout-publication failures must prevent completed product lifecycle");
+  }
+}
+
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"publication_failure_reaches_failed_lifecycle_for_whole_and_individual_restore",test_publication_failure_reaches_failed_lifecycle_for_whole_and_individual_restore},
       {"plan_and_successful_lifecycle_are_bound",
        test_plan_and_successful_lifecycle_are_bound},
       {"exact_ok_is_enforced_before_offline",

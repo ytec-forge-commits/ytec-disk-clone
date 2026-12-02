@@ -335,6 +335,39 @@ clonecore::Result<BootVolumeObservation> inspect_drive_root(
 
 class WindowsSystemVolumeMountApi final : public ISystemVolumeMountApi {
  public:
+  clonecore::Status flush_verified_volume(
+      const std::wstring& volume_name,
+      const BootRepairVolumeLocation& expected_location) override {
+    if (!valid_volume_name(volume_name) || volume_name.size() != 49U ||
+        expected_location.extent_length == 0U) {
+      return clonecore::Status::failure(mount_error(
+          clonecore::ErrorCode::invalid_argument, ERROR_INVALID_PARAMETER,
+          L"対象filesystem flush引数", L"対象Volume GUIDまたは範囲が不正です"));
+    }
+    auto device = volume_name;
+    device.pop_back();
+    clonecore::UniqueHandle handle(CreateFileW(
+        device.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0U, nullptr));
+    if (!handle) {
+      return clonecore::Status::failure(clonecore::make_win32_error(
+          clonecore::ErrorCode::io_failed, L"対象filesystem flushオープン", GetLastError()));
+    }
+    // Query the actual opened handle, without a caller-trusted extent fallback.
+    const auto observed = query_volume_location(handle.get(), volume_name);
+    if (!observed) { return clonecore::Status::failure(observed.error()); }
+    if (!same_location(observed.value(), expected_location)) {
+      return clonecore::Status::failure(mount_error(
+          clonecore::ErrorCode::identity_mismatch, ERROR_DEVICE_NOT_CONNECTED,
+          L"対象filesystem flush物理対応", L"開いたvolumeが確認済み対象区画と一致しません"));
+    }
+    if (!FlushFileBuffers(handle.get())) {
+      return clonecore::Status::failure(clonecore::make_win32_error(
+          clonecore::ErrorCode::io_failed, L"対象filesystem flush", GetLastError()));
+    }
+    return clonecore::success_status();
+  }
+
   clonecore::Status attach(
       const std::wstring& temporary_root,
       const std::wstring& volume_name) override {
@@ -426,6 +459,13 @@ class WindowsSystemVolumeMountApi final : public ISystemVolumeMountApi {
 };
 
 }  // namespace
+
+clonecore::Status ISystemVolumeMountApi::flush_verified_volume(
+    const std::wstring&, const BootRepairVolumeLocation&) {
+  return clonecore::Status::failure(mount_error(
+      clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+      L"対象filesystem flush", L"このadapterは対象filesystemの確定に対応していません"));
+}
 
 clonecore::Result<TemporarySystemVolumeMountPlan>
 plan_temporary_system_volume_mount(

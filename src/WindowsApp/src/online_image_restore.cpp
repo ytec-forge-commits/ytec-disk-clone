@@ -57,6 +57,21 @@ clonecore::Result<OnlineImageRestoreReport> execute_online_image_restore(
     return clonecore::Result<OnlineImageRestoreReport>::failure(
         restored.error());
   }
+  if (dependencies.publish_verified_final_layout) {
+    try {
+      const auto published = dependencies.publish_verified_final_layout(request);
+      if (!published) {
+        return clonecore::Result<OnlineImageRestoreReport>::failure(published.error());
+      }
+    } catch (...) {
+      return clonecore::Result<OnlineImageRestoreReport>::failure({
+          .code = clonecore::ErrorCode::internal_error,
+          .native_code = ERROR_UNHANDLED_EXCEPTION,
+          .operation = L"復元先構成情報の公開",
+          .message = L"構成情報更新中の例外により復元完了を確認できません",
+      });
+    }
+  }
   return clonecore::Result<OnlineImageRestoreReport>::success({
       .restore = std::move(restored.value().restore),
       .initial_image_verification_completed =
@@ -148,6 +163,10 @@ make_online_image_restore_windows_dependencies() {
                     revalidate_locked_target,
                     callbacks);
           },
+      .publish_verified_final_layout = [](const OnlineImageRestoreRequest& request) {
+        return diskmodel::refresh_verified_physical_target_layout_with_windows_apis(
+            request.expected_target, request.confirmation);
+      },
   };
 }
 

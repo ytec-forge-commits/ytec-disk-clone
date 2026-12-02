@@ -97,6 +97,10 @@ struct OnlineImageRestoreDependencies final {
   OnlineImageRestoreEngine execute_engine;
   OnlineImageRestoreIndividualPartitionEngine
       execute_individual_partition_engine;
+  // Native adapters publish the verified offline layout before reporting
+  // completion; memory-only adapters need no operating-system cache update.
+  std::function<clonecore::Status(const OnlineImageRestoreRequest&)>
+      publish_verified_final_layout;
 };
 
 // Native dependency factory is public so the shared OperationPlan bridge and

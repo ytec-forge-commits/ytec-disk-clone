@@ -12,7 +12,6 @@ add_library(
     src/direct_image_create_resume.cpp
     src/direct_image_restore.cpp
     src/direct_shrink_image_restore.cpp
-    src/direct_image_restore_resume.cpp
     src/direct_image_restore_resume_backend.cpp
     src/direct_image_restore_resume_storage.cpp
     src/image_create_ui.cpp
@@ -45,6 +44,7 @@ target_link_libraries(
     ytec::direct_shrink_target
     ytec::image_format
     ytec::operation_core
+    ytec::restore_resume
     ytec::windows_shrink_restore
     ytec::windows_shrink_analysis
   PRIVATE
@@ -80,6 +80,11 @@ target_compile_definitions(
 
 ytec_configure_target(ytec-winpe-app)
 
+set_source_files_properties(src/winpe_gui.rc PROPERTIES OBJECT_DEPENDS
+  "${PROJECT_SOURCE_DIR}/src/WindowsApp/src/assets/tsumugi-drive.ico")
+set_source_files_properties("${YTEC_BRAND_RESOURCE}" PROPERTIES OBJECT_DEPENDS
+  "${YTEC_BRAND_DEPENDENCIES}")
+
 add_executable(
   ytec-winpe-gui
   WIN32
@@ -87,6 +92,7 @@ add_executable(
     src/winpe_gui.manifest
     src/winpe_gui.rc
     ${YTEC_LINE_SEED_FONT_RESOURCE}
+    ${YTEC_BRAND_RESOURCE}
 )
 
 target_link_libraries(
@@ -118,6 +124,7 @@ add_executable(
     src/winpe_gui.manifest
     src/winpe_gui.rc
     ${YTEC_LINE_SEED_FONT_RESOURCE}
+    ${YTEC_BRAND_RESOURCE}
 )
 
 target_link_libraries(

@@ -23,12 +23,20 @@ bool has_secondary_identifier(const StableDiskIdentity& identity) {
 }
 
 bool same_device(const StableDiskIdentity& left, const StableDiskIdentity& right) {
+  if (left.disk_number == right.disk_number) return true;
+  if (!left.device_instance_id.empty() &&
+      left.device_instance_id == right.device_instance_id) return true;
   if (!left.serial_suffix.empty() && !right.serial_suffix.empty() &&
       left.serial_suffix == right.serial_suffix && left.model == right.model) {
-    return true;
+    // Only eight printable serial characters are retained. Distinct devices
+    // can collide on that suffix, so require two different PnP identities and
+    // different geometry before treating the collision as separate disks.
+    return left.device_instance_id.empty() ||
+           right.device_instance_id.empty() ||
+           (left.size_bytes == right.size_bytes &&
+            left.logical_sector_size == right.logical_sector_size);
   }
-  return !left.device_instance_id.empty() &&
-         left.device_instance_id == right.device_instance_id;
+  return false;
 }
 
 }  // namespace

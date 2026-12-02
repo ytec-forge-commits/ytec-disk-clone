@@ -1,5 +1,9 @@
 #pragma once
 
+#include "ytec/bootrepair/clone_source_winre.h"
+#include "ytec/bootrepair/clone_source_ntfs_bcd_snapshot.h"
+#include "ytec/bootrepair/clone_boot_finalization.h"
+
 #include "ytec/clonecore/block_device.h"
 #include "ytec/clonecore/disk_identity.h"
 #include "ytec/clonecore/log.h"
@@ -15,11 +19,14 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace ytec::windowsapp {
+
+struct OnlineDirectGptOwnedCapture;
 
 enum class OnlineDirectClonePartitionStyle : std::uint8_t {
   gpt,
@@ -70,11 +77,19 @@ struct OnlineDirectLockedPartition final {
       OnlineDirectLockedFileSystem::fat32};
 };
 
+struct OnlineDirectEspPartition final {
+  std::uint32_t partition_index{};
+  std::uint64_t disk_offset{};
+  std::uint64_t length{};
+  clonecore::GptGuid unique_guid;
+};
+
 struct OnlineDirectSourceLayout final {
   OnlineDirectClonePartitionStyle partition_style{
       OnlineDirectClonePartitionStyle::gpt};
   std::vector<OnlineDirectSnapshotPartition> snapshot_partitions;
   std::vector<OnlineDirectLockedPartition> locked_partitions;
+  std::optional<OnlineDirectEspPartition> esp_partition;
   std::vector<clonecore::ByteRange> static_physical_ranges;
 };
 
@@ -94,6 +109,15 @@ struct OnlineDirectLockedReader final {
   std::unique_ptr<clonecore::ISourceDiskReader> reader;
 };
 
+// A bounded read route only. Its presence does not prove VSS ownership or
+// authorization to use ESP content for a product clone.
+struct OnlineDirectEspReaderRoute final {
+  std::uint32_t partition_index{};
+  std::uint64_t disk_offset{};
+  std::uint64_t length{};
+  std::unique_ptr<clonecore::ISourceDiskReader> reader;
+};
+
 struct OnlineDirectLockedVolumeOpenRequest final {
   std::uint32_t physical_disk_number{};
   std::uint32_t partition_index{};
@@ -106,8 +130,9 @@ struct OnlineDirectLockedVolumeOpenRequest final {
 };
 
 // Parses and classifies one freshly opened, read-only Windows source. Every
-// mutable NTFS partition must have exactly one Volume GUID binding. Only known
-// boot/recovery regions are permitted to use the physical read-only reader.
+// mutable NTFS partition, including recovery, must have exactly one Volume GUID
+// binding and join the same VSS set. Only fixed boot/metadata regions may use
+// the physical read-only reader; recovery content has no live-read fallback.
 [[nodiscard]] clonecore::Result<OnlineDirectSourceLayout>
 build_online_direct_source_layout(
     const diskmodel::DiskInfo& observed_source,
@@ -134,6 +159,15 @@ make_online_direct_composite_reader(
     std::vector<OnlineDirectSnapshotReader> snapshot_readers,
     std::vector<OnlineDirectLockedReader> locked_readers,
     std::vector<clonecore::ByteRange> static_physical_ranges);
+
+[[nodiscard]] clonecore::Result<
+    std::unique_ptr<clonecore::ISourceDiskReader>>
+make_online_direct_composite_reader(
+    const clonecore::ISourceDiskReader* read_only_physical_source,
+    std::vector<OnlineDirectSnapshotReader> snapshot_readers,
+    std::vector<OnlineDirectLockedReader> locked_readers,
+    std::vector<clonecore::ByteRange> static_physical_ranges,
+    OnlineDirectEspReaderRoute esp_reader);
 
 // Opens a canonical Volume GUID read-only, proves one exact physical extent,
 // obtains an exclusive volume lock, and re-identifies FAT32/exFAT through the
@@ -179,12 +213,16 @@ struct OnlineDirectCloneReport final {
   std::uint32_t locked_volume_count{};
   bool source_consistency_verified{};
   bool target_left_offline{};
-  // Phase-one backend truth: the native clone engine verifies disk data, but
-  // the BCD fresh-rebuild transaction is a separate controller connection.
-  // Callers must not describe a system target as boot-ready while this is
-  // false.
+  // System clones require separately verified fresh-BCD and recovery metadata
+  // finalization. A verified commit is not WinRE boot or hardware acceptance.
+  // Callers cannot describe an unfinished system target as ready for swapping.
   bool boot_finalization_required{true};
   bool boot_finalization_completed{};
+  // Source preflight plus, for a completed system clone, the retained snapshot
+  // content summary. The summary alone grants no authority and proves neither
+  // target enablement nor successful WinRE boot/return.
+  std::optional<bootrepair::CloneSourceWinReState> source_winre_state;
+  std::optional<bootrepair::CloneBootFinalizationReport> boot_finalization;
 };
 
 using OnlineDirectCloneReidentifier = std::function<clonecore::Result<
@@ -257,11 +295,50 @@ using OnlineDirectCloneEngine = std::function<clonecore::Result<
     OnlineDirectCloneEngineReport>(
     const OnlineDirectCloneEngineContext&)>;
 
-using OnlineDirectBootFinalizer = std::function<clonecore::Status(
+using OnlineDirectBootFinalizer = std::function<clonecore::Result<bootrepair::CloneBootFinalizationReport>(
     const clonecore::StableDiskIdentity&,
-    OnlineDirectClonePartitionStyle)>;
+    OnlineDirectClonePartitionStyle,
+    const bootrepair::CloneSourceWinReState&)>;
+
+using OnlineDirectSourceWinReInspector = std::function<clonecore::Result<
+    bootrepair::CloneSourceWinReState>(const diskmodel::DiskInfo&)>;
+
+using OnlineDirectSourceWinReSnapshotOpener = std::function<clonecore::Result<
+    std::unique_ptr<bootrepair::ICloneSourceRegisteredWinReSnapshot>>(
+    const bootrepair::CloneSourceWinReSnapshotRequest&,
+    const bootrepair::CloneWinReSnapshotVolume&,
+    bootrepair::CloneSourceSnapshotGuard)>;
 
 struct OnlineDirectCloneDependencies final {
+  // Opt-in synthetic VM capture trial. Without the separate exact-disk copy
+  // admission below, even a successful capture returns before target writes.
+  // The shipping adapter leaves this false until finalization is complete.
+  bool synthetic_gpt_capture_trial{};
+  // Isolated synthetic VM only. The shipping adapter never supplies this
+  // callback. A trial must bind the exact reviewed source and empty target
+  // before any target mutation; copied system targets remain offline/incomplete.
+  std::function<clonecore::Status(
+      const diskmodel::ReidentifiedPhysicalClone&)>
+      synthetic_gpt_copy_admission;
+  // Isolated VM diagnostic only. Called after a verified GPT copy while the
+  // exact source VSS callback and its ESP/NTFS owners remain alive. The target
+  // is temporarily online, then returned offline even if this callback fails.
+  // A successful callback never completes or approves the product clone.
+  std::function<clonecore::Status(
+      const vssrequester::SnapshotCopyContext&,
+      OnlineDirectGptOwnedCapture&,
+      const bootrepair::CloneSourceSnapshotGuard&,
+      const clonecore::StableDiskIdentity&)>
+      synthetic_gpt_post_copy_trial;
+  // Isolated VM diagnostic for a previously copied, independently reviewed
+  // GPT target. Runs under a new active source VSS owner before any clone
+  // engine call, then offlines the target. It never completes a product clone.
+  std::function<clonecore::Status(
+      const vssrequester::SnapshotCopyContext&,
+      OnlineDirectGptOwnedCapture&,
+      const bootrepair::CloneSourceSnapshotGuard&,
+      const clonecore::StableDiskIdentity&)>
+      synthetic_gpt_existing_target_trial;
   // Read-only inventory path used by OperationCore before it validates the
   // typed confirmation. It must never accept or perform a destructive action.
   OnlineDirectCloneSelectionReidentifier reidentify_clone_selection;
@@ -278,6 +355,8 @@ struct OnlineDirectCloneDependencies final {
   OnlineDirectTargetOpener open_offline_target;
   OnlineDirectMbrSignatureCollector collect_mbr_signatures;
   OnlineDirectCloneEngine execute_clone_engine;
+  OnlineDirectSourceWinReInspector inspect_source_winre;
+  OnlineDirectSourceWinReSnapshotOpener open_source_winre_snapshot;
   OnlineDirectBootFinalizer finalize_target_boot;
   vssrequester::WindowsVssDiffAreaOperationMonitorFactory
       make_diff_area_monitor;

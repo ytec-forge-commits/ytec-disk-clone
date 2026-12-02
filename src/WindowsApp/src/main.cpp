@@ -8,16 +8,21 @@
 #include "ytec/imageformat/tsumugi_physical_restore.h"
 #include "ytec/imageformat/tsumugi_stream.h"
 #include "ytec/uisupport/error_presentation.h"
+#include "ytec/uisupport/branding.h"
 #include "ytec/uisupport/private_fonts.h"
 #include "ytec/vssrequester/windows_backend.h"
 #include "ytec/windowsapp/adk_management.h"
 #include "ytec/windowsapp/adk_product_ui.h"
 #include "ytec/windowsapp/completion_power_ui.h"
+#include "ytec/windowsapp/combo_labels.h"
 #include "ytec/windowsapp/first_run_guidance.h"
+#include "ytec/windowsapp/diagnostic_presentation.h"
 #include "ytec/windowsapp/layout.h"
+#include "ytec/windowsapp/localization.h"
 #include "ytec/windowsapp/log_retention.h"
 #include "ytec/windowsapp/manual_update.h"
 #include "ytec/windowsapp/media_creation.h"
+#include "ytec/windowsapp/media_driver_picker.h"
 #include "ytec/windowsapp/media_preflight.h"
 #include "ytec/windowsapp/media_wizard.h"
 #include "ytec/windowsapp/online_direct_clone.h"
@@ -82,6 +87,7 @@ namespace {
 #endif
 
 constexpr wchar_t kWindowClass[] = L"YtecTsumugiDriveMainWindow";
+constexpr wchar_t kWorkAreaClass[] = L"YtecTsumugiDriveWorkArea";
 constexpr wchar_t kWindowTitle[] = L"Y-TEC Tsumugi Drive";
 constexpr std::string_view kAppVersion{YTEC_PRODUCT_VERSION};
 constexpr wchar_t kOfficialAdkInstallGuideUrl[] =
@@ -130,6 +136,8 @@ constexpr int kMediaUsbFileSystemComboId = 217;
 constexpr int kClonePartitionStyleComboId = 218;
 constexpr int kClonePartitionCapacityActionId = 219;
 constexpr int kPostMigrationCheckActionId = 220;
+constexpr int kLanguageComboId = 221;
+constexpr int kCloneDetailsId = 222;
 constexpr int kAdkOfficialDownloadInstallId = 3101;
 constexpr int kAdkOfflineLayoutInstallId = 3102;
 constexpr int kAdkCreateOfflineLayoutId = 3103;
@@ -151,17 +159,17 @@ static_assert(
     kMaximumErrorDialogDetailCharacters <=
         ytec::uisupport::kMaximumErrorDetailCharacters);
 
-constexpr COLORREF kCanvas = RGB(244, 247, 249);
-constexpr COLORREF kSidebar = RGB(29, 37, 49);
-constexpr COLORREF kSidebarSelected = RGB(51, 64, 81);
-constexpr COLORREF kInk = RGB(29, 40, 52);
-constexpr COLORREF kMuted = RGB(91, 105, 118);
-constexpr COLORREF kBorder = RGB(214, 222, 228);
+constexpr COLORREF kCanvas = ytec::uisupport::brand::canvas;
+constexpr COLORREF kSidebar = ytec::uisupport::brand::sidebar;
+constexpr COLORREF kSidebarSelected = ytec::uisupport::brand::selected;
+constexpr COLORREF kInk = ytec::uisupport::brand::ink;
+constexpr COLORREF kMuted = ytec::uisupport::brand::muted;
+constexpr COLORREF kBorder = ytec::uisupport::brand::border;
 constexpr COLORREF kCard = RGB(255, 255, 255);
-constexpr COLORREF kTsumugiBlue = RGB(30, 145, 160);
-constexpr COLORREF kTsumugiPurple = RGB(121, 91, 174);
-constexpr COLORREF kSafeGreen = RGB(42, 137, 93);
-constexpr COLORREF kWarning = RGB(183, 112, 26);
+constexpr COLORREF kTsumugiBlue = ytec::uisupport::brand::teal;
+constexpr COLORREF kTsumugiPurple = ytec::uisupport::brand::purple;
+constexpr COLORREF kSafeGreen = RGB(28, 112, 78);
+constexpr COLORREF kWarning = ytec::uisupport::brand::warning;
 
 class UiComApartment final {
  public:
@@ -246,7 +254,7 @@ enum class Page : std::uint8_t {
 
 struct InventoryPayload final {
   std::optional<ytec::diskmodel::InventoryReport> report;
-  std::wstring error;
+  std::optional<ytec::clonecore::Error> error;
 };
 
 struct BackupPayload final {
@@ -331,6 +339,8 @@ struct RestoreProgressPayload final {
 };
 
 struct RestorePayload final {
+  std::optional<ytec::restoreresume::DirectImageRestoreResumeOutcome> persistent_report;
+  bool persistent_restore{};
   std::optional<
       ytec::windowsapp::OnlineImageRestoreOperationReport> report;
   std::optional<
@@ -398,7 +408,12 @@ struct ClonePartitionCapacityChoiceState final {
 
 struct AppState final {
   HWND window{};
+  HWND work_area{};
+  int work_scroll{};
+  int work_required_height{720};
+  int wheel_remainder{};
   std::array<HWND, 6> navigation{};
+  HWND language_combo{};
   HWND refresh{};
   HWND source_combo{};
   HWND target_combo{};
@@ -417,6 +432,8 @@ struct AppState final {
   HWND primary_action{};
   HWND pause_action{};
   HWND clone_partition_capacity_action{};
+  HWND clone_details_action{};
+  bool clone_details_expanded{};
   HWND manual_update_action{};
   HWND post_migration_check_action{};
   HWND first_run_guidance_action{};
@@ -425,18 +442,26 @@ struct AppState final {
   HFONT heading_font{};
   HFONT brand_font{};
   ytec::uisupport::PrivateFontCollection private_fonts;
+  ytec::windowsapp::UiLanguage language{
+      ytec::windowsapp::determine_default_ui_language()};
   Page page{Page::clone};
+  std::optional<ytec::windowsapp::WindowsRestoreResumeReviewV1> restore_resume_review;
   ytec::clonecore::BoundedRamLogRouter log_router;
   std::optional<ytec::clonecore::Logger> logger;
   std::wstring log_path;
   std::wstring log_error;
-  std::wstring first_run_guidance_status;
+  ytec::windowsapp::FirstRunGuidanceUiStatus first_run_guidance_status{
+      ytec::windowsapp::FirstRunGuidanceUiStatus::none};
+  std::uint32_t first_run_guidance_native_code{};
+  std::optional<ytec::clonecore::Error> first_run_guidance_error;
+  ytec::windowsapp::StartupLogIsolationReason startup_log_isolation_reason{
+      ytec::windowsapp::StartupLogIsolationReason::awaiting_targets};
   std::shared_ptr<std::atomic_bool> persistent_log_error_detected;
   std::optional<ytec::clonecore::StableDiskIdentity>
       persistent_log_backing_identity;
   ytec::windowsapp::StartupDataPolicy startup_data_policy;
   std::optional<ytec::diskmodel::InventoryReport> inventory;
-  std::wstring inventory_error;
+  std::optional<ytec::clonecore::Error> inventory_error;
   std::atomic_bool inventory_loading{false};
   std::thread inventory_thread;
   std::atomic_bool clone_running{false};
@@ -780,40 +805,42 @@ void update_manual_pause_button(
     const HWND button,
     const bool operation_running,
     const std::shared_ptr<ytec::clonecore::ManualPauseController>&
-        controller) {
+        controller,
+    const ytec::windowsapp::UiLanguage language) {
+  using ytec::windowsapp::StringId;
   ShowWindow(button, operation_running ? SW_SHOW : SW_HIDE);
   if (!operation_running || controller == nullptr) {
     EnableWindow(button, FALSE);
-    SetWindowTextW(button, L"一時停止不可");
+    SetWindowTextW(button, std::wstring(ytec::windowsapp::localized_string(language,StringId::pause_unavailable)).c_str());
     return;
   }
 
   const auto snapshot = controller->snapshot();
-  std::wstring_view label = L"一時停止不可";
+  StringId label = StringId::pause_unavailable;
   bool enabled = false;
   switch (snapshot.state) {
     case ytec::clonecore::ManualPauseState::running:
       enabled = snapshot.availability ==
           ytec::clonecore::ManualPauseAvailability::
               available_at_safe_boundary;
-      label = enabled ? L"一時停止" : L"一時停止不可";
+      label = enabled ? StringId::pause_request : StringId::pause_unavailable;
       break;
     case ytec::clonecore::ManualPauseState::pause_requested:
-      label = L"停止要求を取り消す";
+      label = StringId::pause_cancel_request;
       enabled = true;
       break;
     case ytec::clonecore::ManualPauseState::paused:
-      label = L"再開";
+      label = StringId::pause_resume;
       enabled = true;
       break;
     case ytec::clonecore::ManualPauseState::cancelling:
-      label = L"取消処理中";
+      label = StringId::pause_cancelling;
       break;
     case ytec::clonecore::ManualPauseState::completed:
-      label = L"完了";
+      label = StringId::pause_completed;
       break;
   }
-  SetWindowTextW(button, std::wstring(label).c_str());
+  SetWindowTextW(button, std::wstring(ytec::windowsapp::localized_string(language,label)).c_str());
   EnableWindow(button, enabled ? TRUE : FALSE);
 }
 
@@ -836,20 +863,19 @@ bool toggle_manual_pause(
 }
 
 std::wstring diagnostic_only_message(const AppState& state) {
-  std::wstring message =
-      L"この起動では書き込み／破壊操作を行いません。\n\n"
-      L"EXEと同じフォルダーの「data」を、通常の非reparseディレクトリとして作成し、書込み・flush・読戻し・削除まで確認できなかったため、診断専用モードで起動しています。\n"
-      L"AppDataなど別の保存先へ自動退避はしません。";
-  if (!state.startup_data_policy.diagnostic.empty()) {
-    message += L"\n\n理由: " + state.startup_data_policy.diagnostic;
-  }
-  if (state.startup_data_policy.native_code != ERROR_SUCCESS) {
-    message += L"\nWindows error: " +
-               std::to_wstring(state.startup_data_policy.native_code);
-  }
+  const bool en=state.language==ytec::windowsapp::UiLanguage::english;
+  std::wstring message = en
+      ? L"This session does not permit writes or destructive operations.\n\n"
+        L"The data folder beside the EXE could not be verified as a regular, non-reparse directory with successful write, flush, read-back and deletion checks. The application is running in diagnostics-only mode.\n"
+        L"AppData or other locations are not used as a fallback."
+      : L"この起動では書き込み／破壊操作を行いません。\n\n"
+        L"EXEと同じフォルダーの「data」を、通常の非reparseディレクトリとして作成し、書込み・flush・読戻し・削除まで確認できなかったため、診断専用モードで起動しています。\n"
+        L"AppDataなど別の保存先へ自動退避はしません。";
+  message += en?L"\n\nReason: ":L"\n\n理由: ";
+  message += ytec::windowsapp::format_startup_data_reason(
+      state.startup_data_policy,state.startup_log_isolation_reason,state.language);
   return message;
 }
-
 bool require_startup_write_access(
     AppState& state,
     const std::wstring_view operation) {
@@ -863,7 +889,7 @@ bool require_startup_write_access(
   MessageBoxW(
       state.window,
       diagnostic_only_message(state).c_str(),
-      L"診断専用モード",
+      state.language==ytec::windowsapp::UiLanguage::english?L"Diagnostics Only":L"診断専用モード",
       MB_OK | MB_ICONWARNING);
   return false;
 }
@@ -903,6 +929,7 @@ struct ConfirmationDialogState final {
   std::wstring token;
   std::wstring confirm_button_label{L"OK"};
   HFONT font{};
+  ytec::windowsapp::UiLanguage language{ytec::windowsapp::UiLanguage::japanese};
 };
 
 void erase_secret(std::string& value) noexcept {
@@ -951,14 +978,121 @@ struct TsumugiPasswordPromptResult final {
   std::shared_ptr<SecureAsciiPassword> password;
 };
 
-constexpr std::array<std::wstring_view, 6> kNavigationLabels{
-    L"ドライブをクローン",
-    L"イメージを作成",
-    L"イメージを復元",
-    L"起動を修復",
-    L"レスキューメディア",
-    L"ログ・診断",
+constexpr std::array<ytec::windowsapp::StringId, 6> kNavigationStringIds{
+    ytec::windowsapp::StringId::navigation_clone_drive,
+    ytec::windowsapp::StringId::navigation_create_image,
+    ytec::windowsapp::StringId::navigation_restore_image,
+    ytec::windowsapp::StringId::navigation_repair_boot,
+    ytec::windowsapp::StringId::navigation_rescue_media,
+    ytec::windowsapp::StringId::navigation_logs_and_diagnostics,
 };
+
+constexpr std::array<ytec::windowsapp::StringId, 6> kHeadingStringIds{
+    ytec::windowsapp::StringId::heading_clone_drive,
+    ytec::windowsapp::StringId::heading_create_image,
+    ytec::windowsapp::StringId::heading_restore_image,
+    ytec::windowsapp::StringId::heading_repair_boot,
+    ytec::windowsapp::StringId::heading_rescue_media,
+    ytec::windowsapp::StringId::heading_logs_and_diagnostics,
+};
+
+std::wstring_view localized_navigation_label(
+    const AppState& state,
+    const std::size_t index) noexcept {
+  return ytec::windowsapp::localized_string(
+      state.language, kNavigationStringIds[index]);
+}
+
+std::wstring_view localized_heading(
+    const AppState& state,
+    const std::size_t index) noexcept {
+  return ytec::windowsapp::localized_string(
+      state.language, kHeadingStringIds[index]);
+}
+
+std::wstring_view localized_transfer_label(const AppState& state,
+    const ytec::windowsapp::WindowsTransferModeChoice choice) {
+  using enum ytec::windowsapp::WindowsTransferModeChoice;
+  using ytec::windowsapp::StringId;
+  switch (choice) {
+    case exact: return ytec::windowsapp::localized_string(state.language, StringId::mode_exact);
+    case shrink: return ytec::windowsapp::localized_string(state.language, StringId::mode_shrink);
+    case rescue: return ytec::windowsapp::localized_string(state.language, StringId::mode_rescue);
+    default: return {};
+  }
+}
+
+std::wstring_view localized_partition_style_label(const AppState& state,
+    const ytec::windowsapp::WindowsPartitionStyleChoice choice) {
+  using enum ytec::windowsapp::WindowsPartitionStyleChoice;
+  using ytec::windowsapp::StringId;
+  switch (choice) {
+    case preserve: return ytec::windowsapp::localized_string(state.language, StringId::partition_style_preserve);
+    case mbr_to_gpt: return ytec::windowsapp::localized_string(state.language, StringId::partition_style_mbr_to_gpt);
+    default: return {};
+  }
+}
+
+bool refresh_selection_labels(AppState& state) {
+  using ytec::windowsapp::StringId;
+  using ytec::windowsapp::relabel_combo_choices;
+  // Transfer/style identity belongs to item data, not the translated text or
+  // current display index. Relabelling must never synchronize/reset a choice.
+  std::array<std::wstring_view, 3> transfer_labels{};
+  for (std::size_t index = 0; index < transfer_labels.size(); ++index) {
+    const auto choice = ytec::windowsapp::decode_windows_transfer_mode_item_data(
+        static_cast<std::uintptr_t>(SendMessageW(
+            state.transfer_mode_combo, CB_GETITEMDATA, index, 0)));
+    if (!choice.has_value()) { return false; }
+    transfer_labels[index] = localized_transfer_label(state, *choice);
+  }
+  std::array<std::wstring_view, 2> style_labels{};
+  for (std::size_t index = 0; index < style_labels.size(); ++index) {
+    const auto choice = ytec::windowsapp::decode_windows_partition_style_item_data(
+        static_cast<std::uintptr_t>(SendMessageW(
+            state.clone_partition_style_combo, CB_GETITEMDATA, index, 0)));
+    if (!choice.has_value()) { return false; }
+    style_labels[index] = localized_partition_style_label(state, *choice);
+  }
+  const auto pair = [&](const HWND combo, const StringId first, const StringId second) {
+    const std::array labels{
+        ytec::windowsapp::localized_string(state.language, first),
+        ytec::windowsapp::localized_string(state.language, second)};
+    return relabel_combo_choices(combo, labels);
+  };
+  return relabel_combo_choices(state.transfer_mode_combo, transfer_labels) &&
+      relabel_combo_choices(state.clone_partition_style_combo, style_labels) &&
+      pair(state.image_verification_mode_combo, StringId::verification_complete, StringId::verification_fast) &&
+      pair(state.media_kind_combo, StringId::media_kind_iso, StringId::media_kind_usb) &&
+      pair(state.media_profile_combo, StringId::media_profile_2011, StringId::media_profile_2023) &&
+      pair(state.media_usb_mode_combo, StringId::media_usb_initialize, StringId::media_usb_refresh) &&
+      pair(state.media_usb_file_system_combo, StringId::media_fs_ntfs, StringId::media_fs_exfat);
+}
+
+void apply_display_language(AppState& state) {
+  if (!refresh_selection_labels(state)) {
+    MessageBoxW(state.window,
+        state.language == ytec::windowsapp::UiLanguage::english
+            ? L"Some option labels could not be updated. Your existing choices have been preserved."
+            : L"一部の選択肢の表示を更新できませんでした。選択内容は維持しています。",
+        kWindowTitle, MB_OK | MB_ICONWARNING);
+  }
+  SetWindowTextW(state.work_area,
+      state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Work area (Ctrl+Page Up / Page Down to scroll)"
+          : L"作業領域（Ctrl+PageUp／PageDownでスクロール）");
+  for (std::size_t index = 0; index < state.navigation.size(); ++index) {
+    SetWindowTextW(
+        state.navigation[index],
+        localized_navigation_label(state, index).data());
+  }
+  SetWindowTextW(
+      state.refresh,
+      ytec::windowsapp::localized_string(
+          state.language, ytec::windowsapp::StringId::action_reload)
+          .data());
+  InvalidateRect(state.window, nullptr, FALSE);
+}
 
 std::wstring format_bytes(const std::uint64_t bytes) {
   return ytec::windowsapp::format_bytes(bytes);
@@ -1041,18 +1175,21 @@ make_vss_diff_area_review_callback(const HWND owner) {
 }
 
 std::wstring partition_style_text(
-    const ytec::diskmodel::PartitionStyle style) {
+    const ytec::diskmodel::PartitionStyle style,
+    const ytec::windowsapp::UiLanguage language =
+        ytec::windowsapp::UiLanguage::japanese) {
+  const bool english = language == ytec::windowsapp::UiLanguage::english;
   switch (style) {
     case ytec::diskmodel::PartitionStyle::gpt:
       return L"GPT";
     case ytec::diskmodel::PartitionStyle::mbr:
       return L"MBR";
     case ytec::diskmodel::PartitionStyle::raw:
-      return L"未初期化";
+      return english ? L"Uninitialized" : L"未初期化";
     case ytec::diskmodel::PartitionStyle::unknown:
-      return L"不明";
+      return english ? L"Unknown" : L"不明";
   }
-  return L"不明";
+  return english ? L"Unknown" : L"不明";
 }
 
 std::wstring_view migration_partition_role_text(
@@ -1733,36 +1870,37 @@ std::wstring disk_label(const ytec::diskmodel::DiskInfo& disk) {
   label += disk.model.empty() ? L"モデル不明" : disk.model;
   label += L"  (" + format_bytes(disk.size_bytes) + L")";
   if (disk.is_system_disk) {
-    label += L"  [Windows]";
+    label += L"  •  Windows";
   }
-  label += L"  [健康: " +
-           std::wstring(ytec::diskmodel::disk_health_state_name(
-               disk.health.state));
-  if (disk.health.temperature_celsius.has_value()) {
-    label += L" / " +
-             std::to_wstring(disk.health.temperature_celsius.value()) +
-             L"°C";
-  }
-  if (disk.health.temperature_warning) {
-    label += L" 温度警告";
-  }
-  label += L"]";
+  // Health, temperature and warning details remain visible in the disk card.
+  // The selector itself should prioritize a readable stable identity.
   return label;
 }
 
 std::wstring disk_health_summary(
-    const ytec::diskmodel::DiskInfo& disk) {
-  std::wstring summary = L"健康: " + std::wstring(
-      ytec::diskmodel::disk_health_state_name(disk.health.state));
+    const ytec::diskmodel::DiskInfo& disk,
+    const ytec::windowsapp::UiLanguage language =
+        ytec::windowsapp::UiLanguage::japanese) {
+  const bool english = language == ytec::windowsapp::UiLanguage::english;
+  std::wstring_view health = ytec::diskmodel::disk_health_state_name(disk.health.state);
+  if (english) {
+    switch (disk.health.state) {
+      case ytec::diskmodel::DiskHealthState::healthy: health = L"No warning"; break;
+      case ytec::diskmodel::DiskHealthState::caution: health = L"Caution"; break;
+      case ytec::diskmodel::DiskHealthState::failing: health = L"Abnormal"; break;
+      default: health = L"Unavailable"; break;
+    }
+  }
+  std::wstring summary = (english ? L"Health: " : L"健康: ") + std::wstring(health);
   if (disk.health.temperature_celsius.has_value()) {
     summary += L" / " +
                std::to_wstring(disk.health.temperature_celsius.value()) +
                L"°C";
   } else {
-    summary += L" / 温度未取得";
+    summary += english ? L" / Temp n/a" : L" / 温度未取得";
   }
   if (disk.health.temperature_warning) {
-    summary += L"（温度警告）";
+    summary += english ? L" (temp warning)" : L"（温度警告）";
   }
   return summary;
 }
@@ -1844,9 +1982,32 @@ bool confirm_source_health_advice(
 }
 
 std::wstring format_error_message(
-    const ytec::clonecore::Error& error) {
+    const ytec::clonecore::Error& error,
+    const ytec::windowsapp::UiLanguage language = ytec::windowsapp::UiLanguage::japanese) {
   return ytec::uisupport::format_error_primary(
-      ytec::uisupport::make_error_presentation(error));
+      ytec::uisupport::make_error_presentation(error,
+          language==ytec::windowsapp::UiLanguage::english
+              ? ytec::uisupport::ErrorPresentationLanguage::english
+              : ytec::uisupport::ErrorPresentationLanguage::japanese));
+}
+
+std::wstring inventory_error_text(const AppState& state, const bool brief = false) {
+  if (!state.inventory_error.has_value()) { return {}; }
+#if defined(YTEC_UI_ACCEPTANCE_BUILD)
+  static_cast<void>(brief);
+  return state.language==ytec::windowsapp::UiLanguage::english
+      ? L"UI acceptance mode: physical disk enumeration and product I/O are disabled."
+      : L"UI受入モード: 物理ディスク列挙と製品I/Oを無効化しています。";
+#else
+  if (brief) {
+    const auto view=ytec::uisupport::make_error_presentation(*state.inventory_error,
+        state.language==ytec::windowsapp::UiLanguage::english
+            ? ytec::uisupport::ErrorPresentationLanguage::english
+            : ytec::uisupport::ErrorPresentationLanguage::japanese);
+    return view.summary + L"\n" + view.code;
+  }
+  return format_error_message(*state.inventory_error,state.language);
+#endif
 }
 
 bool copy_error_details_to_clipboard(
@@ -1894,15 +2055,17 @@ bool copy_error_details_to_clipboard(
 
 struct ErrorTaskDialogContext final {
   std::wstring copy_text;
+  bool english{};
 };
 
 std::wstring bounded_error_detail_preview(
-    const std::wstring_view details) {
+    const std::wstring_view details, const bool english = false) {
   if (details.size() <= kMaximumErrorDialogDetailCharacters) {
     return std::wstring(details);
   }
-  constexpr std::wstring_view marker =
-      L"\r\n＜続きは「サポート用の詳細をコピー」で確認できます＞";
+  const std::wstring_view marker = english
+      ? L"\r\n[Use Copy support details to read the remainder]"
+      : L"\r\n＜続きは「サポート用の詳細をコピー」で確認できます＞";
   const std::size_t prefix_length =
       kMaximumErrorDialogDetailCharacters > marker.size()
       ? kMaximumErrorDialogDetailCharacters - marker.size()
@@ -1926,14 +2089,15 @@ HRESULT CALLBACK error_task_dialog_callback(
       reference_data);
   const bool copied = context != nullptr &&
       copy_error_details_to_clipboard(dialog, context->copy_text);
+  const bool english=context!=nullptr && context->english;
   SendMessageW(
       dialog,
       TDM_SET_ELEMENT_TEXT,
       TDE_FOOTER,
       reinterpret_cast<LPARAM>(
           copied
-              ? L"マスク済みの詳細をクリップボードへコピーしました。"
-              : L"詳細をコピーできませんでした。もう一度お試しください。"));
+              ? (english?L"Masked details copied to the clipboard.":L"マスク済みの詳細をクリップボードへコピーしました。")
+              : (english?L"Could not copy details. Please try again.":L"詳細をコピーできませんでした。もう一度お試しください。")));
   return S_FALSE;
 }
 
@@ -1945,7 +2109,19 @@ void restore_error_dialog_focus(const HWND previous_focus) noexcept {
   }
 }
 
-std::wstring first_run_guidance_content() {
+std::wstring first_run_guidance_content(
+    const ytec::windowsapp::UiLanguage language) {
+  if (language == ytec::windowsapp::UiLanguage::english) {
+    return L"1. Verify the target\r\n"
+           L"Before starting, confirm the model, capacity, connection type, "
+           L"and serial-number suffix for both source and destination.\r\n\r\n"
+           L"2. Protect the source\r\n"
+           L"This application does not directly write to the source. Use rescue "
+           L"media when an OS-level read-only source is required.\r\n\r\n"
+           L"3. Understand verification\r\n"
+           L"Verified means written data was read back successfully. Confirm boot "
+           L"success separately on the actual machine.";
+  }
   std::wstring content;
   for (std::size_t index = 0U;
        index < ytec::windowsapp::kFirstRunGuidanceItems.size();
@@ -1965,7 +2141,7 @@ bool show_first_run_guidance_dialog(
     AppState& state,
     const bool first_run) {
   const HWND previous_focus = GetFocus();
-  const std::wstring content = first_run_guidance_content();
+  const std::wstring content = first_run_guidance_content(state.language);
   TASKDIALOGCONFIG config{};
   config.cbSize = sizeof(config);
   config.hwndParent = state.window;
@@ -1973,15 +2149,24 @@ bool show_first_run_guidance_dialog(
                    TDF_POSITION_RELATIVE_TO_WINDOW |
                    TDF_SIZE_TO_CONTENT;
   config.dwCommonButtons = TDCBF_OK_BUTTON | TDCBF_CLOSE_BUTTON;
-  config.pszWindowTitle = L"Y-TEC Tsumugi Drive 安全ガイド";
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
+  config.pszWindowTitle = english
+      ? L"Y-TEC Tsumugi Drive Safety Guide"
+      : L"Y-TEC Tsumugi Drive 安全ガイド";
   config.pszMainIcon = TD_INFORMATION_ICON;
-  config.pszMainInstruction = L"はじめに、3つだけ確認してください";
+  config.pszMainInstruction = english
+      ? L"Before starting, confirm these three items"
+      : L"はじめに、3つだけ確認してください";
   config.pszContent = content.c_str();
   config.nDefaultButton = IDOK;
   config.pszFooterIcon = TD_INFORMATION_ICON;
   config.pszFooter = first_run
-      ? L"［OK］で次回から省略します。［閉じる］でも主要画面をそのまま使用できます。"
-      : L"初回と同じ案内です。ここで設定は変更しません。";
+      ? english
+            ? L"[OK] hides this guide next time. [Close] keeps the main screen available."
+            : L"［OK］で次回から省略します。［閉じる］でも主要画面をそのまま使用できます。"
+      : english
+            ? L"This is the same first-run guidance. It changes no settings."
+            : L"初回と同じ案内です。ここで設定は変更しません。";
 
   using TaskDialogIndirectFunction = HRESULT(WINAPI*)(
       const TASKDIALOGCONFIG*, int*, int*, BOOL*);
@@ -2012,7 +2197,7 @@ bool show_first_run_guidance_dialog(
     MessageBoxW(
         state.window,
         content.c_str(),
-        L"はじめに確認する3項目",
+        english ? L"Three items to confirm first" : L"はじめに確認する3項目",
         MB_OK | MB_ICONINFORMATION);
     acknowledged = false;
   }
@@ -2027,10 +2212,9 @@ bool show_first_run_guidance_dialog(
 void show_first_run_guidance_if_needed(AppState& state) {
   const auto inspection =
       ytec::windowsapp::inspect_windows_first_run_guidance();
-  if (!inspection.diagnostic.empty()) {
-    state.first_run_guidance_status =
-        L"初回安全ガイド設定: " + inspection.diagnostic;
-  }
+  state.first_run_guidance_status = ytec::windowsapp::first_run_guidance_inspection_status(inspection.state);
+  state.first_run_guidance_native_code = inspection.native_code;
+  state.first_run_guidance_error.reset();
   if (!inspection.decision.show_guidance) {
     if (state.logger.has_value()) {
       state.logger->info(
@@ -2046,9 +2230,9 @@ void show_first_run_guidance_if_needed(AppState& state) {
     return;
   }
   if (!inspection.decision.acknowledgement_may_be_saved) {
-    if (state.first_run_guidance_status.empty()) {
+    if (state.first_run_guidance_status == ytec::windowsapp::FirstRunGuidanceUiStatus::none) {
       state.first_run_guidance_status =
-          L"初回安全ガイド設定を安全に更新できないため、次回も案内します。";
+          ytec::windowsapp::FirstRunGuidanceUiStatus::save_blocked;
     }
     if (state.logger.has_value()) {
       state.logger->warning(
@@ -2059,9 +2243,9 @@ void show_first_run_guidance_if_needed(AppState& state) {
   auto saved = ytec::windowsapp::
       save_windows_first_run_guidance_acknowledgement();
   if (!saved) {
-    state.first_run_guidance_status =
-        L"初回安全ガイド設定を保存できなかったため、次回も案内します。理由: " +
-        format_error_message(saved.error());
+    state.first_run_guidance_status = ytec::windowsapp::FirstRunGuidanceUiStatus::save_failed;
+    state.first_run_guidance_native_code = saved.error().native_code;
+    state.first_run_guidance_error = saved.error();
     if (state.logger.has_value()) {
       state.logger->warning(
           L"初回安全ガイド acknowledged=true persistence=failed code=" +
@@ -2072,65 +2256,95 @@ void show_first_run_guidance_if_needed(AppState& state) {
     }
     return;
   }
-  state.first_run_guidance_status =
-      saved.value().recovery_backup_retained
-      ? L"初回安全ガイド設定は保存しました。復旧用backupを保持しています。"
-      : L"初回安全ガイド設定をEXE隣dataへ保存しました。";
+  state.first_run_guidance_status = saved.value().recovery_backup_retained
+      ? ytec::windowsapp::FirstRunGuidanceUiStatus::saved_with_backup
+      : ytec::windowsapp::FirstRunGuidanceUiStatus::saved;
+  state.first_run_guidance_native_code = ERROR_SUCCESS;
   if (state.logger.has_value()) {
     state.logger->info(
         L"初回安全ガイド acknowledged=true persistence=saved schema=1");
   }
 }
 
+// Resolve only this process's actual main-window state. An owned dialog may
+// carry unrelated user data, so never cast its GWLP_USERDATA as AppState.
+ytec::windowsapp::UiLanguage product_error_ui_language(const HWND owner) {
+  const HWND root = owner == nullptr ? nullptr : GetAncestor(owner, GA_ROOTOWNER);
+  if (root != nullptr &&
+      GetWindowThreadProcessId(root, nullptr) == GetCurrentThreadId()) {
+    std::array<wchar_t, 64> class_name{};
+    if (GetClassNameW(root, class_name.data(),
+            static_cast<int>(class_name.size())) > 0 &&
+        std::wstring_view(class_name.data()) == kWindowClass) {
+      const auto* state = reinterpret_cast<const AppState*>(
+          GetWindowLongPtrW(root, GWLP_USERDATA));
+      if (state != nullptr && state->window == root) {
+        return state->language;
+      }
+    }
+  }
+  return ytec::windowsapp::determine_default_ui_language();
+}
+
 void show_product_error(
     const HWND owner,
     const std::wstring_view title,
     const ytec::clonecore::Error& error,
-    const std::wstring_view safety_guidance = {}) {
-  const auto presentation =
-      ytec::uisupport::make_error_presentation(error);
+    const std::wstring_view safety_guidance = {},
+    const ytec::windowsapp::WindowsRestoreResumeStopViewV1* stop_view = nullptr) {
+  const auto language = stop_view != nullptr ? stop_view->language
+                                           : product_error_ui_language(owner);
+  const bool english = language == ytec::windowsapp::UiLanguage::english;
+  auto presentation = ytec::uisupport::make_error_presentation(error,
+      english ? ytec::uisupport::ErrorPresentationLanguage::english
+              : ytec::uisupport::ErrorPresentationLanguage::japanese);
+  if(stop_view!=nullptr){presentation.summary=stop_view->summary;presentation.next_action=stop_view->next_action;}
   const HWND previous_focus = GetFocus();
   std::wstring primary =
-      L"コード: " + presentation.code +
-      L"\r\n次の操作: " + presentation.next_action;
+      std::wstring(english?L"Code: ":L"コード: ") + presentation.code +
+      (english?L"\r\nNext action: ":L"\r\n次の操作: ") + presentation.next_action;
   if (!safety_guidance.empty()) {
     primary += L"\r\n\r\n";
     primary.append(safety_guidance);
   }
   const std::wstring expanded_details =
-      bounded_error_detail_preview(presentation.details);
+      bounded_error_detail_preview(presentation.details, english);
   ErrorTaskDialogContext context{
       .copy_text =
           ytec::uisupport::format_error_details_for_copy(presentation),
+      .english=english,
   };
-  constexpr TASKDIALOG_BUTTON kCopyButton{
-      kErrorCopyDetailsId,
-      L"サポート用の詳細をコピー"};
+  const std::array<TASKDIALOG_BUTTON, 2> buttons{{
+      {IDCLOSE, english ? L"Close" : L"閉じる"},
+      {kErrorCopyDetailsId, english ? L"Copy support details" : L"サポート用の詳細をコピー"},
+  }};
   TASKDIALOGCONFIG config{};
   config.cbSize = sizeof(config);
   config.hwndParent = owner;
   config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION |
                    TDF_POSITION_RELATIVE_TO_WINDOW |
                    TDF_SIZE_TO_CONTENT;
-  config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-  const std::wstring window_title(title);
+  config.cButtons = 1U;
+  config.pButtons = buttons.data();
+  const std::wstring window_title = english
+      ? L"Y-TEC Tsumugi Drive — Operation Error" : std::wstring(title);
   config.pszWindowTitle = window_title.c_str();
   config.pszMainIcon = TD_ERROR_ICON;
   config.pszMainInstruction = presentation.summary.c_str();
   config.pszContent = primary.c_str();
   if (presentation.details_expandable && !expanded_details.empty()) {
     config.pszExpandedInformation = expanded_details.c_str();
-    config.pszExpandedControlText = L"詳細を表示";
-    config.pszCollapsedControlText = L"詳細を閉じる";
+    // Labels describe the action available in the current state.
+    config.pszExpandedControlText = english?L"Hide details":L"詳細を閉じる";
+    config.pszCollapsedControlText = english?L"Show details":L"詳細を表示";
   }
   if (presentation.details_copyable && !context.copy_text.empty()) {
-    config.cButtons = 1U;
-    config.pButtons = &kCopyButton;
+    config.cButtons = static_cast<UINT>(buttons.size());
   }
   config.nDefaultButton = IDCLOSE;
   config.pszFooterIcon = TD_INFORMATION_ICON;
   config.pszFooter =
-      L"詳細は安全な上限内に整形され、秘密値と長いパスは省略されます。";
+      english?L"Details are bounded; secret values and long paths are omitted.":L"詳細は安全な上限内に整形され、秘密値と長いパスは省略されます。";
   config.pfCallback = error_task_dialog_callback;
   config.lpCallbackData = reinterpret_cast<LONG_PTR>(&context);
 
@@ -2154,15 +2368,14 @@ void show_product_error(
     FreeLibrary(common_controls);
   }
   if (FAILED(shown)) {
-    std::wstring fallback =
-        ytec::uisupport::format_error_primary(presentation);
+    std::wstring fallback = ytec::uisupport::format_error_primary(presentation);
     if (!safety_guidance.empty()) {
       fallback += L"\r\n\r\n";
       fallback.append(safety_guidance);
     }
-    fallback +=
-        L"\r\n\r\n詳細表示を利用できません。"
-        L"マスク済みの詳細をクリップボードへコピーしますか？";
+    fallback += english?
+        L"\r\n\r\nDetails cannot be displayed. Copy masked details to the clipboard?":
+        L"\r\n\r\n詳細表示を利用できません。マスク済みの詳細をクリップボードへコピーしますか？";
     if (MessageBoxW(
             owner,
             fallback.c_str(),
@@ -2173,8 +2386,8 @@ void show_product_error(
       MessageBoxW(
           owner,
           copied
-              ? L"マスク済みの詳細をクリップボードへコピーしました。"
-              : L"クリップボードへコピーできませんでした。",
+              ? (english?L"Masked details copied to the clipboard.":L"マスク済みの詳細をクリップボードへコピーしました。")
+              : (english?L"Could not copy details to the clipboard.":L"クリップボードへコピーできませんでした。"),
           window_title.c_str(),
           MB_OK | (copied ? MB_ICONINFORMATION : MB_ICONWARNING));
     }
@@ -2550,7 +2763,9 @@ identify_local_path_backing_read_only(const std::wstring& path) {
 
 void isolate_product_log_to_ram(
     AppState& state,
-    const std::wstring& reason) {
+    const std::wstring& reason,
+    const ytec::windowsapp::StartupLogIsolationReason presentation_reason) {
+  state.startup_log_isolation_reason = presentation_reason;
   state.log_router.isolate_to_ram_permanently();
   state.log_path.clear();
   state.persistent_log_error_detected.reset();
@@ -2593,7 +2808,10 @@ bool prepare_source_safe_product_logging(
                       protected_disk
               ? L"EXE／dataが操作のコピー元またはコピー先と同じ物理ディスクです"
               : L"操作のコピー元／コピー先をすべて安定識別できないため永続ログを使用しません";
-    isolate_product_log_to_ram(state, reason);
+    isolate_product_log_to_ram(state, reason,
+        proof && proof.value().relationship==ytec::windowsapp::StartupDataBackingRelationship::protected_disk
+            ? ytec::windowsapp::StartupLogIsolationReason::protected_disk
+            : ytec::windowsapp::StartupLogIsolationReason::identity_unverified);
     return true;
   }
 
@@ -2629,7 +2847,8 @@ bool prepare_source_safe_product_logging(
           ytec::windowsapp::StartupDataBackingRelationship::disjoint) {
     isolate_product_log_to_ram(
         state,
-        L"data書込み確認後に保存ディスクの分離を再証明できません");
+        L"data書込み確認後に保存ディスクの分離を再証明できません",
+        ytec::windowsapp::StartupLogIsolationReason::changed_after_probe);
     return true;
   }
 
@@ -2661,7 +2880,8 @@ bool prepare_source_safe_product_logging(
           ytec::windowsapp::StartupDataBackingRelationship::disjoint) {
     isolate_product_log_to_ram(
         state,
-        L"ログファイル作成直後に保存ディスクの分離を再証明できません");
+        L"ログファイル作成直後に保存ディスクの分離を再証明できません",
+        ytec::windowsapp::StartupLogIsolationReason::changed_after_log_creation);
     return true;
   }
 
@@ -2669,7 +2889,8 @@ bool prepare_source_safe_product_logging(
   if (!state.log_router.attach_persistent_sink(
           std::move(product_session.logger))) {
     isolate_product_log_to_ram(
-        state, L"永続診断ログをRAMルーターへ安全に接続できません");
+        state, L"永続診断ログをRAMルーターへ安全に接続できません",
+        ytec::windowsapp::StartupLogIsolationReason::sink_attachment_failed);
     return true;
   }
   state.log_path = std::move(product_session.path);
@@ -2784,18 +3005,21 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
 }
 
 [[nodiscard]] std::wstring_view completion_power_action_label(
-    const ytec::clonecore::CompletionPowerAction action) noexcept {
+    const ytec::clonecore::CompletionPowerAction action,
+    const ytec::windowsapp::UiLanguage language =
+        ytec::windowsapp::UiLanguage::japanese) noexcept {
+  const bool english = language == ytec::windowsapp::UiLanguage::english;
   switch (action) {
     case ytec::clonecore::CompletionPowerAction::none:
-      return L"何もしない";
+      return english ? L"Do nothing" : L"何もしない";
     case ytec::clonecore::CompletionPowerAction::sleep:
-      return L"スリープ";
+      return english ? L"Sleep" : L"スリープ";
     case ytec::clonecore::CompletionPowerAction::restart:
-      return L"再起動";
+      return english ? L"Restart" : L"再起動";
     case ytec::clonecore::CompletionPowerAction::shutdown:
-      return L"シャットダウン";
+      return english ? L"Shut down" : L"シャットダウン";
   }
-  return L"何もしない";
+  return english ? L"Do nothing" : L"何もしない";
 }
 
 // Returns true only when an accepted restart/shutdown is expected to end this
@@ -2832,6 +3056,10 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
       L"再起動",
       L"シャットダウン",
   };
+  constexpr std::array<std::wstring_view, 4U> kEnglishLabels{
+      L"Do nothing (default)", L"Sleep", L"Restart", L"Shut down",
+  };
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
   std::vector<TASKDIALOG_BUTTON> radio_buttons;
   radio_buttons.reserve(actions.size());
   for (const auto action : actions) {
@@ -2841,7 +3069,7 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
     }
     radio_buttons.push_back(TASKDIALOG_BUTTON{
         completion_power_radio_id(action),
-        kLabels[index].data(),
+        (english ? kEnglishLabels[index] : kLabels[index]).data(),
     });
   }
   if (radio_buttons.empty() ||
@@ -2851,7 +3079,8 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
 
   const HWND previous_focus = GetFocus();
   const std::wstring instruction =
-      std::wstring(completed_operation) + L"が安全に完了しました";
+      english ? L"The operation completed safely."
+              : std::wstring(completed_operation) + L"が安全に完了しました";
   TASKDIALOGCONFIG config{};
   config.cbSize = sizeof(config);
   config.hwndParent = state.window;
@@ -2859,10 +3088,12 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
                    TDF_POSITION_RELATIVE_TO_WINDOW |
                    TDF_SIZE_TO_CONTENT;
   config.dwCommonButtons = TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON;
-  config.pszWindowTitle = L"完了後の動作";
+  config.pszWindowTitle = english ? L"Action after completion" : L"完了後の動作";
   config.pszMainIcon = TD_INFORMATION_ICON;
   config.pszMainInstruction = instruction.c_str();
-  config.pszContent =
+  config.pszContent = english
+      ? L"Required verification is complete and automatic sleep prevention has been released. Choose an action to request from Windows."
+      :
       L"必須検証と自動スリープ防止の解除を確認しました。"
       L"このあとWindowsへ要求する動作を選んでください。";
   config.cRadioButtons = static_cast<UINT>(radio_buttons.size());
@@ -2873,8 +3104,10 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
   config.pszFooter =
       availability.sleep ==
               ytec::clonecore::CompletionPowerAvailabilityState::available
-          ? L"既定は「何もしない」です。電源操作は次の画面でもう一度確認します。"
-          : L"既定は「何もしない」です。このPCではスリープを選べません。";
+          ? (english ? L"The default is Do nothing. A power action requires confirmation on the next screen."
+                     : L"既定は「何もしない」です。電源操作は次の画面でもう一度確認します。")
+          : (english ? L"The default is Do nothing. Sleep is unavailable on this PC."
+                     : L"既定は「何もしない」です。このPCではスリープを選べません。");
 
   using TaskDialogIndirectFunction = HRESULT(WINAPI*)(
       const TASKDIALOGCONFIG*, int*, int*, BOOL*);
@@ -2919,13 +3152,16 @@ completion_power_action_from_radio_id(const int radio_id) noexcept {
   }
 
   const std::wstring confirmation =
-      L"「" + std::wstring(completion_power_action_label(selected_action)) +
-      L"」を今すぐWindowsへ要求します。\r\n\r\n"
-      L"保存していない作業がある場合は［いいえ］を選んでください。";
+      english
+          ? L"Request " + std::wstring(completion_power_action_label(selected_action,state.language)) +
+                L" from Windows now?\r\n\r\nChoose No if you have unsaved work."
+          : L"「" + std::wstring(completion_power_action_label(selected_action)) +
+                L"」を今すぐWindowsへ要求します。\r\n\r\n"
+                L"保存していない作業がある場合は［いいえ］を選んでください。";
   const int confirmed = MessageBoxW(
       state.window,
       confirmation.c_str(),
-      L"完了後の電源操作を再確認",
+      english ? L"Confirm the power action" : L"完了後の電源操作を再確認",
       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
   if (confirmed != IDYES) {
     if (state.logger.has_value()) {
@@ -3043,8 +3279,14 @@ INT_PTR CALLBACK confirmation_dialog_proc(
           reinterpret_cast<LPARAM>(state->font));
     }
     SetDlgItemTextW(dialog, IDC_CONFIRM_DETAILS, state->details.c_str());
+    const bool english=state->language==ytec::windowsapp::UiLanguage::english;
+    SetWindowTextW(dialog,english?L"Final overwrite confirmation":L"消去対象の最終確認");
+    SetDlgItemTextW(dialog,IDC_CONFIRM_INSTRUCTION,english?
+      L"Step 2/2: Review the destination, then type the confirmation token.":
+      L"手順 2/2  消去対象を確認し、下の確認語を入力してください。");
+    SetDlgItemTextW(dialog,IDCANCEL,english?L"Cancel":L"キャンセル");
     const std::wstring token_text =
-        L"入力する確認語:\r\n" + state->token;
+        (english?L"Confirmation token:\r\n":L"入力する確認語:\r\n") + state->token;
     SetDlgItemTextW(dialog, IDC_CONFIRM_TOKEN, token_text.c_str());
     SetDlgItemTextW(
         dialog,
@@ -3116,7 +3358,7 @@ void show_startup_resume_slot_review(AppState& state) {
     }
     return;
   }
-  if (view.resume_action_available || !view.binding.has_value()) {
+  if (!view.binding.has_value() || (view.resume_action_available && !view.restore_review)) {
     const ytec::clonecore::Error contract_error{
         .code = ytec::clonecore::ErrorCode::invalid_data,
         .native_code = ERROR_INVALID_DATA,
@@ -3131,12 +3373,21 @@ void show_startup_resume_slot_review(AppState& state) {
     return;
   }
 
-  const std::wstring content =
-      view.details + L"\n\n" + view.owned_discard_summary;
+  const bool english=state.language==ytec::windowsapp::UiLanguage::english;
+  const std::wstring owned_summary=english
+    ? L"Only the interruption record and the exact application-owned temporary files it binds will be discarded. User files and other history are preserved."
+    : view.owned_discard_summary;
+  const std::wstring content=english
+    ? (view.resume_action_available
+      ? L"An interrupted restore is available. Select the same image and destination again, review the contents being overwritten, and type uppercase OK before resuming.\n\n"
+      : L"This interrupted operation cannot be resumed from the Windows screen. Keep its record or review the application-owned files to discard.\n\n")+owned_summary
+    : view.details+L"\n\n"+owned_summary;
   constexpr int kReviewDiscardButton = 4101;
+  constexpr int kReviewResumeButton = 4102;
   const TASKDIALOG_BUTTON buttons[]{
-      {kReviewDiscardButton, L"所有対象の破棄確認へ"},
-      {IDCANCEL, L"そのまま残す"},
+      {kReviewDiscardButton, english?L"Review owned files to discard":L"所有対象の破棄確認へ"},
+      {IDCANCEL, english?L"Keep the record":L"そのまま残す"},
+      {kReviewResumeButton, english?L"Select image and destination again":L"イメージと復元先を選び直す"},
   };
   TASKDIALOGCONFIG dialog{
       .cbSize = sizeof(TASKDIALOGCONFIG),
@@ -3147,15 +3398,20 @@ void show_startup_resume_slot_review(AppState& state) {
       .dwCommonButtons = 0U,
       .pszWindowTitle = kWindowTitle,
       .pszMainIcon = TD_WARNING_ICON,
-      .pszMainInstruction = view.title.c_str(),
+      .pszMainInstruction = english?L"Review the interrupted operation":view.title.c_str(),
       .pszContent = content.c_str(),
-      .cButtons = static_cast<UINT>(std::size(buttons)),
+      .cButtons = view.resume_action_available?3U:2U,
       .pButtons = buttons,
       .nDefaultButton = IDCANCEL,
   };
   int pressed = IDCANCEL;
   const HRESULT shown = TaskDialogIndirect(
       &dialog, &pressed, nullptr, nullptr);
+  if(SUCCEEDED(shown) && pressed==kReviewResumeButton && view.restore_review) {
+    state.restore_resume_review=view.restore_review;
+    SendMessageW(state.window,WM_COMMAND,MAKEWPARAM(kNavFirstId+static_cast<int>(Page::restore_image),BN_CLICKED),0);
+    return;
+  }
   if (FAILED(shown) || pressed != kReviewDiscardButton) {
     if (FAILED(shown)) {
       const ytec::clonecore::Error display_error{
@@ -3175,11 +3431,11 @@ void show_startup_resume_slot_review(AppState& state) {
   }
 
   ConfirmationDialogState confirmation{
-      .details = view.owned_discard_summary +
-          L"\r\n\r\n再開可能なWindows backendはないため、破棄後はこの中断処理を再開できません。",
-      .token = L"破棄",
-      .confirm_button_label = L"完全拘束した所有対象だけを破棄",
+      .details = owned_summary+(english?L"\r\n\r\nDiscarding the record prevents this operation from being resumed.":L"\r\n\r\n破棄後はこの中断処理を再開できません。"),
+      .token = english?L"DISCARD":L"破棄",
+      .confirm_button_label = english?L"Discard only the bound owned files":L"完全拘束した所有対象だけを破棄",
       .font = state.body_font,
+      .language = state.language,
   };
   if (DialogBoxParamW(
           GetModuleHandleW(nullptr),
@@ -3467,7 +3723,7 @@ void draw_text(
       text.data(),
       static_cast<int>(text.size()),
       &area,
-      format);
+      format | DT_NOPREFIX);
   SelectObject(dc, previous_font);
 }
 
@@ -3476,7 +3732,7 @@ void fill_rounded_rect(
     const RECT area,
     const COLORREF fill,
     const COLORREF border,
-    const int radius = 14) {
+    const int radius = 10) {
   const HBRUSH brush = CreateSolidBrush(fill);
   const HPEN pen = CreatePen(PS_SOLID, 1, border);
   const auto old_brush = SelectObject(dc, brush);
@@ -3528,44 +3784,60 @@ void draw_progress_metric(
       state.small_font);
 }
 
-void draw_strands(HDC dc, const int left, const int top, const int width) {
-  const HPEN blue = CreatePen(PS_SOLID, 3, kTsumugiBlue);
-  const HPEN purple = CreatePen(PS_SOLID, 3, kTsumugiPurple);
-  const HPEN green = CreatePen(PS_SOLID, 3, kSafeGreen);
-  const auto previous = SelectObject(dc, blue);
-  MoveToEx(dc, left, top + 8, nullptr);
-  for (int x = 0; x <= width; x += 8) {
-    const int y = top + 8 + ((x / 8) % 4 < 2 ? -3 : 3);
-    LineTo(dc, left + x, y);
+LRESULT CALLBACK work_area_proc(HWND, UINT, WPARAM, LPARAM);
+int required_work_height(const AppState&, const RECT&);
+LRESULT CALLBACK work_control_proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+
+ytec::windowsapp::WorkAreaViewport work_viewport(const AppState& state) {
+  RECT client{};
+  GetClientRect(state.window, &client);
+  return ytec::windowsapp::calculate_work_area_viewport(
+      client.bottom, state.work_required_height, state.work_scroll);
+}
+
+RECT work_client(const AppState& state) {
+  RECT client{};
+  GetClientRect(state.window, &client);
+  const auto viewport = work_viewport(state);
+  client.bottom = viewport.virtual_client_height;
+  if (viewport.maximum_scroll > 0) {
+    client.right -= GetSystemMetrics(SM_CXVSCROLL);
   }
-  SelectObject(dc, purple);
-  MoveToEx(dc, left, top + 14, nullptr);
-  for (int x = 0; x <= width; x += 8) {
-    const int y = top + 14 + ((x / 8) % 4 < 2 ? 3 : -3);
-    LineTo(dc, left + x, y);
-  }
-  SelectObject(dc, green);
-  MoveToEx(dc, left, top + 20, nullptr);
-  for (int x = 0; x <= width; x += 8) {
-    const int y = top + 20 + ((x / 8) % 4 < 2 ? -2 : 2);
-    LineTo(dc, left + x, y);
-  }
-  SelectObject(dc, previous);
-  DeleteObject(green);
-  DeleteObject(purple);
-  DeleteObject(blue);
+  return client;
+}
+
+void move_work_control(
+    const AppState& state, HWND control, int left, int top,
+    int width, int height, BOOL repaint) {
+  MoveWindow(control, left - 250, top - 118 - state.work_scroll,
+      width, height, repaint);
 }
 
 void layout_controls(AppState& state) {
   RECT client{};
   GetClientRect(state.window, &client);
+  RECT measured_client = client;
+  measured_client.right -= GetSystemMetrics(SM_CXVSCROLL);
+  state.work_required_height = required_work_height(state, measured_client);
+  const auto viewport = work_viewport(state);
+  state.work_scroll = viewport.scroll;
+  MoveWindow(state.work_area, 250, viewport.top, client.right - 250,
+      viewport.bottom - viewport.top, TRUE);
+  SCROLLINFO scroll{sizeof(SCROLLINFO)};
+  scroll.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+  scroll.nMax = viewport.virtual_client_height - 118 - 92 - 1;
+  scroll.nPage = static_cast<UINT>(viewport.bottom - viewport.top);
+  scroll.nPos = viewport.scroll;
+  SetScrollInfo(state.work_area, SB_VERT, &scroll, TRUE);
+  const RECT content = work_client(state);
   const bool compact_height = client.bottom < 680;
+  const bool very_short = client.bottom < 520;
   const int nav_width = 250;
   const int nav_left = 22;
   const int nav_button_width = nav_width - 44;
-  const int nav_button_height = compact_height ? 40 : 44;
-  const int nav_button_step = compact_height ? 46 : 52;
-  int nav_top = compact_height ? 150 : 156;
+  const int nav_button_height = very_short ? 34 : compact_height ? 40 : 44;
+  const int nav_button_step = very_short ? 38 : compact_height ? 46 : 52;
+  int nav_top = compact_height ? 126 : 134;
   for (const HWND button : state.navigation) {
     MoveWindow(
         button,
@@ -3578,44 +3850,53 @@ void layout_controls(AppState& state) {
   }
 
   const auto clone_layout =
-      ytec::windowsapp::calculate_clone_column_layout(client.right);
+      ytec::windowsapp::calculate_clone_column_layout(content.right);
+  const auto clone_rows =
+      ytec::windowsapp::calculate_clone_vertical_layout(content.bottom, state.clone_details_expanded);
+  move_work_control(state, state.clone_details_action,
+      clone_layout.source_card.left + 10, clone_rows.details_top + 3,
+      clone_layout.target_card.right - clone_layout.source_card.left - 20,
+      30, TRUE);
+  const auto header_layout =
+      ytec::windowsapp::calculate_main_header_layout(client.right);
   const auto bottom_action_layout =
       ytec::windowsapp::calculate_bottom_action_layout(client.right);
   const auto image_option_layout =
       ytec::windowsapp::calculate_image_create_option_layout(client.right);
-  MoveWindow(state.refresh, client.right - 152, 34, 116, 36, TRUE);
+  MoveWindow(state.language_combo, header_layout.language.left, 34, header_layout.language.width(), 160, TRUE);
+  MoveWindow(state.refresh, header_layout.refresh.left, 34, header_layout.refresh.width(), 36, TRUE);
   MoveWindow(
       state.transfer_mode_combo,
       image_option_layout.transfer_control.left,
-      76,
+      86,
       image_option_layout.transfer_control.width(),
       160,
       TRUE);
   MoveWindow(
       state.clone_partition_style_combo,
       image_option_layout.verification_control.left,
-      76,
+      86,
       image_option_layout.verification_control.width(),
       160,
       TRUE);
   MoveWindow(
       state.image_verification_mode_combo,
       image_option_layout.verification_control.left,
-      76,
+      86,
       image_option_layout.verification_control.width(),
       160,
       TRUE);
-  MoveWindow(
-      state.source_combo,
+  move_work_control(
+      state, state.source_combo,
       clone_layout.source_control.left,
-      236,
+      clone_rows.combo_top,
       clone_layout.source_control.width(),
       280,
       TRUE);
-  MoveWindow(
-      state.target_combo,
+  move_work_control(
+      state, state.target_combo,
       clone_layout.target_control.left,
-      236,
+      clone_rows.combo_top,
       clone_layout.target_control.width(),
       280,
       TRUE);
@@ -3678,7 +3959,13 @@ void layout_controls(AppState& state) {
 
 void update_navigation_state(AppState& state) {
   for (std::size_t index = 0; index < state.navigation.size(); ++index) {
-    InvalidateRect(state.navigation[index], nullptr, TRUE);
+    // Navigation is owner-drawn. Erasing a child with the default BUTTON
+    // brush before WM_DRAWITEM reaches it causes a visible white flash.
+    RedrawWindow(
+        state.navigation[index],
+        nullptr,
+        nullptr,
+        RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
   }
 }
 
@@ -3798,7 +4085,7 @@ bool populate_transfer_mode_combo_for_page(AppState& state) {
         state.transfer_mode_combo,
         CB_ADDSTRING,
         0,
-        reinterpret_cast<LPARAM>(option.label.data()));
+        reinterpret_cast<LPARAM>(localized_transfer_label(state, option.choice).data()));
     if (index == CB_ERR || index == CB_ERRSPACE ||
         SendMessageW(
             state.transfer_mode_combo,
@@ -3916,7 +4203,7 @@ bool populate_clone_partition_style_combo(AppState& state) {
         state.clone_partition_style_combo,
         CB_ADDSTRING,
         0,
-        reinterpret_cast<LPARAM>(option.label.data()));
+        reinterpret_cast<LPARAM>(localized_partition_style_label(state, option.choice).data()));
     if (index == CB_ERR || index == CB_ERRSPACE ||
         SendMessageW(
             state.clone_partition_style_combo,
@@ -4014,14 +4301,18 @@ selected_image_create_verification_mode(const AppState& state) {
 }
 
 std::wstring_view image_create_verification_mode_label(
-    const ytec::imageformat::TsumugiCreateVerificationMode mode) noexcept {
+    const ytec::imageformat::TsumugiCreateVerificationMode mode,
+    const ytec::windowsapp::UiLanguage language =
+        ytec::windowsapp::UiLanguage::japanese) noexcept {
+  const bool english = language == ytec::windowsapp::UiLanguage::english;
   switch (mode) {
     case ytec::imageformat::TsumugiCreateVerificationMode::complete:
-      return L"完全（推奨）";
+      return english ? L"Complete (recommended)" : L"完全（推奨）";
     case ytec::imageformat::TsumugiCreateVerificationMode::fast:
-      return L"高速（完成前の追加全走査のみ省略）";
+      return english ? L"Fast (skip only the extra full scan before publishing)"
+                     : L"高速（完成前の追加全走査のみ省略）";
     default:
-      return L"未対応";
+      return english ? L"Unsupported" : L"未対応";
   }
 }
 
@@ -4277,32 +4568,41 @@ bool current_windows_data_rescue_image_selection_ready(
 
 std::wstring current_windows_data_rescue_image_selection_message(
     const AppState& state) {
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
   if (state.inventory_loading.load()) {
-    return L"救出イメージ元を読み取り専用で再確認しています。";
+    return english ? L"Rechecking the rescue-image source in read-only mode."
+                   : L"救出イメージ元を読み取り専用で再確認しています。";
   }
   if (!state.inventory.has_value()) {
-    return L"救出イメージ元のディスク一覧を取得できません。";
+    return english ? L"The rescue-image source disk list is unavailable."
+                   : L"救出イメージ元のディスク一覧を取得できません。";
   }
   const auto source_index = combo_selection(state.source_combo);
   if (!source_index.has_value() ||
       source_index.value() >= state.inventory->disks.size()) {
-    return L"救出するデータディスクを選択してください。";
+    return english ? L"Select the data disk to rescue."
+                   : L"救出するデータディスクを選択してください。";
   }
   const auto& source = state.inventory->disks[source_index.value()];
   if (source.is_system_disk) {
-    return L"稼働中Windowsのシステムディスク救出はPE版を使用してください。";
+    return english ? L"Use the WinPE edition to rescue the running Windows system disk."
+                   : L"稼働中Windowsのシステムディスク救出はPE版を使用してください。";
   }
   if (!source.read_only.has_value() || !source.offline.has_value() ||
       (!source.read_only.value() && !source.offline.value())) {
-    return L"Windows版はSource属性を変更しません。既にread-onlyまたはofflineのデータディスクだけを救出できます。";
+    return english ? L"The Windows edition does not change source attributes. Only data disks that are already read-only or offline can be rescued."
+                   : L"Windows版はSource属性を変更しません。既にread-onlyまたはofflineのデータディスクだけを救出できます。";
   }
   if (source.logical_sector_size != 512U) {
-    return L"Windows救出イメージは実媒体検証が済むまで512バイト論理セクターだけに限定します。";
+    return english ? L"Windows rescue-image creation is limited to 512-byte logical sectors until physical-media validation is complete."
+                   : L"Windows救出イメージは実媒体検証が済むまで512バイト論理セクターだけに限定します。";
   }
   if (!current_windows_data_rescue_image_selection_ready(state)) {
-    return L"GPT/MBR、物理sector、接続方式、removable属性など、救出イメージの安全条件を満たしていません。";
+    return english ? L"Rescue-image safety requirements are not met, including GPT/MBR layout, physical sectors, connection type or removable state."
+                   : L"GPT/MBR、物理sector、接続方式、removable属性など、救出イメージの安全条件を満たしていません。";
   }
-  return L"救出イメージ: Sourceを一度だけ所有一時領域へ救出し、封印・完全検証・破棄後に.tsumugi完成名を確定します。";
+  return english ? L"Rescue image: read the source once into owned staging. Seal and completely verify staging, then discard it before publishing the final .tsumugi name."
+                 : L"救出イメージ: Sourceを一度だけ所有一時領域へ救出し、封印・完全検証・破棄後に.tsumugi完成名を確定します。";
 }
 
 void update_action_state(AppState& state);
@@ -4516,7 +4816,10 @@ void populate_restore_source_partition_candidates(AppState& state) {
       state.restore_source_partition_combo,
       CB_ADDSTRING,
       0,
-      reinterpret_cast<LPARAM>(L"ディスク全体を復元"));
+      reinterpret_cast<LPARAM>(
+          state.language == ytec::windowsapp::UiLanguage::english
+              ? L"Restore the whole disk"
+              : L"ディスク全体を復元"));
   const auto& image = state.restore_preflight.value();
   if (image.manifest.mode !=
       ytec::imageformat::TsumugiManifestMode::shrink) {
@@ -4524,10 +4827,12 @@ void populate_restore_source_partition_candidates(AppState& state) {
       if (!restore_manifest_partition_selected(partition)) {
         continue;
       }
+      const bool english = state.language == ytec::windowsapp::UiLanguage::english;
       const std::wstring label =
-          L"画像内の区画 " +
+          std::wstring(english ? L"Image partition " : L"イメージ内の区画 ") +
           std::to_wstring(partition.source_partition_number) + L" / " +
-          format_bytes(partition.source_size) + L" を個別復元";
+          format_bytes(partition.source_size) +
+          (english ? L" / Restore this partition" : L" を個別復元");
       SendMessageW(
           state.restore_source_partition_combo,
           CB_ADDSTRING,
@@ -5652,7 +5957,8 @@ void choose_media_iso_destination(AppState& state) {
 
 void start_rescue_media_creation(
     AppState& state,
-    const ytec::windowsapp::RescueMediaPlanView& plan) {
+    const ytec::windowsapp::RescueMediaPlanView& plan,
+    const ytec::windowsapp::RescueMediaDriverSelection& driver_selection) {
   if (state.media_creation_running.load()) {
     return;
   }
@@ -5720,6 +6026,11 @@ void start_rescue_media_creation(
       usb_mapping;
   std::wstring confirmation =
       L"手順 3/4  最終確認\n\n" + plan.summary;
+  confirmation += state.language==ytec::windowsapp::UiLanguage::english
+      ? L"\n\nSelected driver packages: "+std::to_wstring(driver_selection.selected_ids.size())+
+        L". Only these checked packages will be added; their contents are rechecked before creation."
+      : L"\n\n追加するドライバー: "+std::to_wstring(driver_selection.selected_ids.size())+
+        L"件。チェックした項目だけを追加し、内容は作成直前にも再検査します。";
   if (kind == ytec::windowsapp::RescueMediaKind::usb_drive) {
     if (!plan.usb_storage_plan.has_value()) {
       MessageBoxW(
@@ -5914,18 +6225,29 @@ void start_rescue_media_creation(
                             preserve_data_refresh
               ? L"media=usb-preserve-data-refresh"
               : L"media=usb-initialize-all";
-  const std::array<std::wstring, 4U> admission_owned_fields{
+  auto driver_arguments=ytec::windowsapp::build_rescue_media_driver_arguments(driver_selection);
+  if(!driver_arguments){
+    show_product_error(state.window,L"ドライバー選択を確認できません / Cannot verify driver selection",driver_arguments.error());
+    return;
+  }
+  std::wstring driver_binding=L"reviewed-driver-selection-v2";
+  for(const auto& argument:driver_arguments.value()){
+    driver_binding+=L"|"+std::to_wstring(argument.size())+L":"+argument;
+  }
+  const std::array<std::wstring, 5U> admission_owned_fields{
       L"windows-rescue-media-create-v1",
       media_destination,
       media_mode,
       ytec::windowsapp::rescue_media_boot_profile_label(
           selected_media_profile(state)),
+      std::move(driver_binding),
   };
-  const std::array<std::wstring_view, 4U> admission_fields{
+  const std::array<std::wstring_view, 5U> admission_fields{
       admission_owned_fields[0],
       admission_owned_fields[1],
       admission_owned_fields[2],
       admission_owned_fields[3],
+      admission_owned_fields[4],
   };
   auto resume_admission = ytec::windowsapp::
       make_windows_resume_slot_admission_plan({
@@ -5984,6 +6306,7 @@ void start_rescue_media_creation(
       .administrator = state.elevated,
       .usb_authorization = std::move(usb_authorization),
       .usb_mapping = std::move(usb_mapping),
+      .driver_selection = driver_selection,
       .callbacks =
           {
               .progress =
@@ -6077,6 +6400,13 @@ void review_rescue_media_plan(AppState& state) {
   if (!plan.ready_for_confirmation) {
     return;
   }
+  auto driver_review=ytec::windowsapp::show_rescue_media_driver_picker(
+      state.window,state.language,state.body_font);
+  if(!driver_review){
+    show_product_error(state.window,L"ドライバー選択 / Driver selection",driver_review.error());
+    return;
+  }
+  if(!driver_review.value()){return;}
   const auto kind = selected_media_kind(state);
   std::vector<ytec::clonecore::StableDiskIdentity> protected_log_disks;
   std::optional<ytec::clonecore::Error> output_identity_error;
@@ -6189,7 +6519,7 @@ void review_rescue_media_plan(AppState& state) {
           message.c_str(),
           L"レスキューメディアの作成内容",
           MB_OKCANCEL | MB_ICONINFORMATION) == IDOK) {
-    start_rescue_media_creation(state, plan);
+    start_rescue_media_creation(state, plan,*driver_review.value());
   }
 }
 
@@ -6202,15 +6532,20 @@ void create_restore_preflight_flow(AppState& state) {
   std::vector<wchar_t> path(32U * 1024U, L'\0');
   constexpr wchar_t kFilter[] =
       L"Tsumugi Drive イメージ (*.tsumugi)\0*.tsumugi\0\0";
+  constexpr wchar_t kEnglishFilter[] =
+      L"Tsumugi Drive image (*.tsumugi)\0*.tsumugi\0\0";
   OPENFILENAMEW dialog{};
   dialog.lStructSize = sizeof(OPENFILENAMEW);
   dialog.hwndOwner = state.window;
-  dialog.lpstrFilter = kFilter;
+  dialog.lpstrFilter = state.language == ytec::windowsapp::UiLanguage::english
+      ? kEnglishFilter : kFilter;
   dialog.nFilterIndex = 1;
   dialog.lpstrFile = path.data();
   dialog.nMaxFile = static_cast<DWORD>(path.size());
   dialog.lpstrTitle =
-      L"完全検証する.tsumugiイメージを選択";
+      state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Select a .tsumugi image for complete verification"
+          : L"完全検証する.tsumugiイメージを選択";
   dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST |
                  OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
                  OFN_DONTADDTORECENT;
@@ -6258,7 +6593,9 @@ void create_restore_preflight_flow(AppState& state) {
           state.window,
           L"復元イメージを開けません",
           header_probe.error(),
-          L"固定ヘッダーを確認できないため、完全検証も復元も開始していません。");
+          state.language == ytec::windowsapp::UiLanguage::english
+              ? L"The fixed header could not be validated. Complete verification and restore have not started."
+              : L"固定ヘッダーを確認できないため、完全検証も復元も開始していません。");
     }
     return;
   }
@@ -7700,6 +8037,12 @@ void start_online_image_restore_flow(AppState& state) {
   }
   const bool shrink_restore = image.manifest.mode ==
       ytec::imageformat::TsumugiManifestMode::shrink;
+  if(state.restore_resume_review && (shrink_restore || individual_partition)) {
+    const bool english=state.language==ytec::windowsapp::UiLanguage::english;
+    MessageBoxW(state.window,english?L"Resume requires the same whole-disk image and destination. Individual-partition and shrink restore cannot resume this record.":
+      L"この中断処理を再開するには、同じイメージとディスク全体を選択してください。個別区画や縮小復元には変更できません。",kWindowTitle,MB_OK|MB_ICONWARNING);
+    return;
+  }
   auto layout_hash =
       ytec::windowsapp::hash_online_image_restore_target_layout(target);
   if (!layout_hash) {
@@ -7861,7 +8204,7 @@ void start_online_image_restore_flow(AppState& state) {
     }
     individual_unallocated = unallocated != nullptr;
     individual_details =
-        L"\n復元範囲: 画像内の区画 " +
+        L"\n復元範囲: イメージ内の区画 " +
         std::to_wstring(source->source_partition_number) + L"（" +
         format_bytes(source->source_size) + L"）";
     if (existing != nullptr) {
@@ -7885,7 +8228,7 @@ void start_online_image_restore_flow(AppState& state) {
             : L"\n\n上書き対象: 選択した既存パーティションの内容だけ（自動バックアップなし）\n"
               L"他の区画とパーティション表は変更しません。\n"
       : L"\n\n削除対象: このディスクのパーティション表と全内容\n";
-  const std::wstring first_review =
+  std::wstring first_review =
       L"選択した .tsumugi は全チャンクと全体Hashの完全検証に合格しています。\n\n"
       L"復元先: ディスク " + std::to_wstring(target.disk_number) +
       L" / " + target.model +
@@ -7895,10 +8238,17 @@ void start_online_image_restore_flow(AppState& state) {
        deletion_details +
        L"復元後: 読戻し検証を完了し、ディスクはオフラインのまま保持\n\n"
       L"この復元先で間違いありませんか？";
+  std::optional<ytec::windowsapp::WindowsWholeRestoreConfirmationViewV1> whole_review;
+  if(!shrink_restore && !individual_partition) {
+    auto review=ytec::windowsapp::make_windows_whole_restore_confirmation_v1(target,state.restore_resume_review,state.language);
+    if(!review){show_product_error(state.window,L"復元先を確認できません",review.error());return;}
+    whole_review=review.take_value();
+    first_review=whole_review->first_details;
+  }
   if (MessageBoxW(
           state.window,
           first_review.c_str(),
-          L"復元先の最終確認 1/2",
+          whole_review?whole_review->first_title.c_str():L"復元先の最終確認 1/2",
           MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
     return;
   }
@@ -7930,9 +8280,11 @@ void start_online_image_restore_flow(AppState& state) {
                       : L"\r\n上書き対象: 選択した既存パーティションの内容だけ（自動バックアップなし）"
                 : L"\r\n削除対象: 復元先ディスク全体（既存の全内容）"),
       .token = L"OK",
-      .confirm_button_label = L"復元を開始",
+      .confirm_button_label = whole_review?whole_review->action_label:L"復元を開始",
       .font = state.body_font,
+      .language = state.language,
   };
+  if(whole_review){dialog_state.details=whole_review->second_details;}
   const INT_PTR dialog_result = DialogBoxParamW(
       GetModuleHandleW(nullptr),
       MAKEINTRESOURCEW(IDD_CLONE_CONFIRMATION),
@@ -8106,6 +8458,8 @@ void start_online_image_restore_flow(AppState& state) {
       [window,
        exact_request = std::move(exact_request),
        shrink_request = std::move(shrink_request),
+       resume_review = state.restore_resume_review,
+       persistent_start_supported = ytec::windowsapp::supports_windows_persistent_restore_v1(target),
        resume_protected = protected_log_disks,
        restore_password = std::move(restore_password),
        pause_controller,
@@ -8150,6 +8504,30 @@ void start_online_image_restore_flow(AppState& state) {
             }
           }
         } else if (exact_request.has_value()) {
+          if(!individual_restore && (resume_review || persistent_start_supported)) {
+            payload->persistent_restore=true;
+            ytec::windowsapp::OnlineImageRestoreResumeCommand command{
+              .action=ytec::restoreresume::DirectImageRestoreResumeAction::start_new,
+              .new_operation_id=exact_request->operation_id};
+            auto native_request=exact_request->restore;
+            bool ready=true;
+            if(resume_review) {
+              auto fresh=ytec::windowsapp::inspect_current_windows_resume_slot();
+              if(!fresh || !fresh.value().restore_record) {
+                payload->error=fresh?ytec::clonecore::Error{.code=ytec::clonecore::ErrorCode::identity_mismatch,
+                  .native_code=ERROR_FILE_NOT_FOUND,.operation=L"Windows restore resume review",.message=L"中断記録を再確認できません。"}:fresh.error();
+                ready=false;
+              } else {
+                auto bound=ytec::windowsapp::make_windows_restore_resume_execution_v1(*resume_review,*fresh.value().restore_record,native_request);
+                if(!bound){payload->error=bound.error();ready=false;}
+                else {native_request=std::move(bound.value().request);command=std::move(bound.value().command);}
+              }
+            }
+            if(ready) {
+              auto result=ytec::windowsapp::execute_online_image_restore_resume_with_windows_apis_v1(native_request,command);
+              if(result){payload->persistent_report=result.take_value();}else{payload->error=result.error();}
+            }
+          } else {
           auto resume_admission = ytec::windowsapp::
               make_online_image_restore_operation_plan(
                   exact_request.value());
@@ -8171,6 +8549,7 @@ void start_online_image_restore_flow(AppState& state) {
                 payload->error = result.error();
               }
             }
+          }
           }
         } else {
           payload->error = ytec::clonecore::Error{
@@ -8856,13 +9235,29 @@ void create_online_backup_flow(AppState& state) {
 }
 
 void update_action_state(AppState& state) {
+  using ytec::windowsapp::StringId;
+  const auto ui = [&](const StringId id) {
+    return ytec::windowsapp::localized_string(state.language, id).data();
+  };
+  RECT observed_client{};
+  GetClientRect(state.window, &observed_client);
+  observed_client.right -= GetSystemMetrics(SM_CXVSCROLL);
+  if (required_work_height(state, observed_client) != state.work_required_height) {
+    layout_controls(state);
+  }
+  SetWindowTextW(state.media_browse, ui(StringId::action_browse_destination));
+  SetWindowTextW(
+      state.restore_change_image,
+      state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Change Image" : L"別のイメージを選ぶ");
   const bool source_page =
       state.page == Page::clone || state.page == Page::create_image;
   const bool clone_page = state.page == Page::clone;
   const bool restore_target_page =
       state.page == Page::restore_image &&
       state.restore_preflight.has_value() &&
-      !state.restore_preflight_running.load();
+      !state.restore_preflight_running.load() &&
+      !state.restore_running.load();
   const bool rescue_page = state.page == Page::rescue_media;
   const bool rescue_options_visible =
       rescue_page && state.media_preflight.has_value() &&
@@ -8881,30 +9276,29 @@ void update_action_state(AppState& state) {
       rescue_options_visible &&
       selected_media_kind(state) ==
           ytec::windowsapp::RescueMediaKind::usb_drive;
-  RECT client{};
-  GetClientRect(state.window, &client);
+  const RECT client = work_client(state);
   const auto clone_layout =
       ytec::windowsapp::calculate_clone_column_layout(client.right);
   if (state.page == Page::create_image) {
-    MoveWindow(
-        state.source_combo,
+    move_work_control(
+      state, state.source_combo,
         312,
         288,
         (std::max)(client.right - 374, 560L),
         280,
         TRUE);
   } else {
-    MoveWindow(
-        state.source_combo,
+    move_work_control(
+      state, state.source_combo,
         clone_layout.source_control.left,
-        236,
+        ytec::windowsapp::calculate_clone_vertical_layout(client.bottom).combo_top,
         clone_layout.source_control.width(),
         280,
         TRUE);
   }
   if (restore_target_page) {
-    MoveWindow(
-        state.target_combo,
+    move_work_control(
+      state, state.target_combo,
         312,
         client.bottom - 218,
         (std::max)(client.right - 374, 560L),
@@ -8913,31 +9307,31 @@ void update_action_state(AppState& state) {
   } else if (media_usb_page) {
     const auto vertical = ytec::windowsapp::
         calculate_rescue_media_vertical_layout(client.bottom, true);
-    MoveWindow(
-        state.target_combo,
+    move_work_control(
+      state, state.target_combo,
         312,
         vertical.destination_control_top,
         (std::max)(client.right - 374, 560L),
         280,
         TRUE);
   } else {
-    MoveWindow(
-        state.target_combo,
+    move_work_control(
+      state, state.target_combo,
         clone_layout.target_control.left,
-        236,
+        ytec::windowsapp::calculate_clone_vertical_layout(client.bottom).combo_top,
         clone_layout.target_control.width(),
         280,
         TRUE);
   }
-  MoveWindow(
-      state.restore_source_partition_combo,
+  move_work_control(
+      state, state.restore_source_partition_combo,
       312,
       client.bottom - 282,
       (std::max)(client.right - 374, 560L),
       280,
       TRUE);
-  MoveWindow(
-      state.restore_target_partition_combo,
+  move_work_control(
+      state, state.restore_target_partition_combo,
       312,
       client.bottom - 154,
       (std::max)(client.right - 374, 560L),
@@ -9007,43 +9401,43 @@ void update_action_state(AppState& state) {
   const auto media_vertical = ytec::windowsapp::
       calculate_rescue_media_vertical_layout(
           client.bottom, media_usb_page);
-  MoveWindow(
-      state.media_kind_combo,
+  move_work_control(
+      state, state.media_kind_combo,
       media_layout.kind_control.left,
       media_vertical.kind_control_top,
       media_layout.kind_control.width(),
       180,
       TRUE);
-  MoveWindow(
-      state.media_profile_combo,
+  move_work_control(
+      state, state.media_profile_combo,
       media_layout.profile_control.left,
       media_vertical.kind_control_top,
       media_layout.profile_control.width(),
       180,
       TRUE);
-  MoveWindow(
-      state.media_usb_mode_combo,
+  move_work_control(
+      state, state.media_usb_mode_combo,
       media_layout.mode_control.left,
       media_vertical.option_control_top,
       media_layout.mode_control.width(),
       180,
       TRUE);
-  MoveWindow(
-      state.media_usb_file_system_combo,
+  move_work_control(
+      state, state.media_usb_file_system_combo,
       media_layout.file_system_control.left,
       media_vertical.option_control_top,
       media_layout.file_system_control.width(),
       180,
       TRUE);
-  MoveWindow(
-      state.media_output_edit,
+  move_work_control(
+      state, state.media_output_edit,
       media_layout.output_edit.left,
       media_vertical.destination_control_top,
       media_layout.output_edit.width(),
       34,
       TRUE);
-  MoveWindow(
-      state.media_browse,
+  move_work_control(
+      state, state.media_browse,
       media_layout.browse_button.left,
       media_vertical.destination_control_top,
       media_layout.browse_button.width(),
@@ -9119,15 +9513,19 @@ void update_action_state(AppState& state) {
       state.restore_target_partition_combo,
       individual_restore && !state.restore_running.load() ? TRUE : FALSE);
 
-  std::wstring action = L"安全確認へ";
+  std::wstring action = std::wstring(ytec::windowsapp::localized_string(
+      state.language,
+      ytec::windowsapp::StringId::action_continue_to_safety_review));
   bool enabled = false;
   if (state.page == Page::clone) {
     const auto transfer_mode = selected_windows_transfer_mode(state);
     action = state.clone_running.load()
         ? state.clone_cancel_requested.load()
-              ? L"安全な停止を待っています…"
-              : L"安全に取り消す"
-        : L"安全確認へ";
+              ? ui(StringId::action_cancelling_restore)
+              : ui(StringId::action_cancel_restore)
+        : std::wstring(ytec::windowsapp::localized_string(
+              state.language,
+              ytec::windowsapp::StringId::action_continue_to_safety_review));
     enabled = state.clone_running.load()
         ? !state.clone_cancel_requested.load() &&
               (!state.clone_progress.has_value() ||
@@ -9141,9 +9539,11 @@ void update_action_state(AppState& state) {
     const auto transfer_mode = selected_windows_transfer_mode(state);
     action = state.backup_running.load()
         ? state.backup_cancel_requested.load()
-              ? L"安全な停止を待っています…"
-              : L"安全に取り消す"
-        : L"保存先を選ぶ";
+              ? ui(StringId::action_cancelling_restore)
+              : ui(StringId::action_cancel_restore)
+        : std::wstring(ytec::windowsapp::localized_string(
+              state.language,
+              ytec::windowsapp::StringId::action_choose_save_location));
     const auto source_index = combo_selection(state.source_combo);
     enabled = state.backup_running.load()
         ? !state.backup_cancel_requested.load() &&
@@ -9166,14 +9566,20 @@ void update_action_state(AppState& state) {
                               ytec::diskmodel::PartitionStyle::mbr));
   } else if (state.page == Page::restore_image) {
     action = state.restore_running.load()
-                 ? state.restore_cancel_requested.load()
-                       ? L"安全な停止を待っています…"
-                       : L"安全に取り消す"
+                 ? std::wstring(ytec::windowsapp::localized_string(state.language,
+                       state.restore_cancel_requested.load()
+                           ? ytec::windowsapp::StringId::action_cancelling_restore
+                           : ytec::windowsapp::StringId::action_cancel_restore))
                  : state.restore_preflight_running.load()
-                       ? L"イメージを検証中…"
+                       ? ui(StringId::action_verifying_image)
                        : state.restore_preflight.has_value()
-                             ? L"直接復元の安全確認へ"
-                             : L"イメージを選ぶ";
+                             ? std::wstring(ytec::windowsapp::localized_string(
+                                   state.language,
+                                   ytec::windowsapp::StringId::
+                                       action_continue_to_safety_review))
+                             : std::wstring(ytec::windowsapp::localized_string(
+                                   state.language,
+                                   ytec::windowsapp::StringId::action_choose_image));
     enabled = state.restore_running.load()
         ? !state.restore_cancel_requested.load() &&
               (!state.restore_progress.has_value() ||
@@ -9191,12 +9597,14 @@ void update_action_state(AppState& state) {
             ? TRUE
             : FALSE);
   } else if (state.page == Page::boot_repair) {
-    action = L"レスキューメディアを作る";
+    action = std::wstring(ytec::windowsapp::localized_string(
+        state.language,
+        ytec::windowsapp::StringId::action_start_rescue_media_creation));
     enabled = !state.backup_running.load() &&
               !state.media_creation_running.load();
   } else if (state.page == Page::rescue_media) {
     if (state.adk_management_running.load()) {
-      action = L"ADK安全ゲートを確認中…";
+      action = ui(StringId::action_checking_adk_gate);
       enabled = false;
     } else if (state.media_creation_running.load()) {
       const bool can_cancel =
@@ -9204,30 +9612,30 @@ void update_action_state(AppState& state) {
           state.media_creation_progress->cancellation_allowed &&
           !state.media_creation_cancel_requested.load();
       action = state.media_creation_cancel_requested.load()
-                   ? L"安全な停止を待っています…"
+                   ? ui(StringId::action_cancelling_restore)
                    : can_cancel
-                         ? L"安全に取り消す"
+                         ? ui(StringId::action_cancel_restore)
                          : selected_media_kind(state) ==
                                    ytec::windowsapp::RescueMediaKind::usb_drive
-                               ? L"USBを作成中…"
-                               : L"ISOを作成中…";
+                               ? ui(StringId::action_creating_usb)
+                               : ui(StringId::action_creating_iso);
       enabled = can_cancel;
     } else if (state.media_creation_report.has_value()) {
       action =
           state.media_creation_report->complete_usb_verified
-              ? L"別のUSBを作成"
-              : L"別のISOを作成";
+              ? ui(StringId::action_create_another_usb)
+              : ui(StringId::action_create_another_iso);
       enabled = true;
     } else if (state.media_preflight_running.load()) {
-      action = L"ADK／WinPEを確認中…";
+      action = ui(StringId::action_checking_adk_winpe);
     } else if (!state.media_preflight.has_value() ||
                !state.media_preflight->media_creation_permitted) {
       action = state.media_preflight.has_value()
-                   ? L"ADK導入ガイド／再確認"
-                   : L"作成環境を確認";
+                   ? ui(StringId::action_adk_guide_recheck)
+                   : ui(StringId::action_check_media_environment);
       enabled = !state.backup_running.load();
     } else if (state.media_usb_inspection_running.load()) {
-      action = L"USBの所有情報を検査中…";
+      action = ui(StringId::action_inspecting_usb_ownership);
       enabled = false;
     } else {
       const auto plan = current_rescue_media_plan(state);
@@ -9237,30 +9645,29 @@ void update_action_state(AppState& state) {
           plan.issue ==
               ytec::windowsapp::RescueMediaPlanIssue::
                   iso_destination_invalid) {
-        action = L"ISOの保存先を選ぶ";
+        action = ui(StringId::action_choose_iso_destination);
         enabled = !state.backup_running.load();
       } else if (plan.ready_for_confirmation) {
         action =
             selected_media_kind(state) ==
                     ytec::windowsapp::RescueMediaKind::usb_drive
                 ? state.elevated
-                      ? L"USB作成内容を確認"
-                      : L"USB内容と管理者要件を確認"
+                      ? ui(StringId::action_review_usb_creation)
+                      : ui(StringId::action_review_usb_admin)
                 : state.elevated
-                      ? L"作成内容を確認"
-                      : L"作成内容と管理者要件を確認";
+                      ? ui(StringId::action_review_media_creation)
+                      : ui(StringId::action_review_media_admin);
         enabled = !state.backup_running.load();
       } else {
-        action = L"選択内容を確認してください";
+        action = ui(StringId::action_check_selection);
       }
     }
   } else {
     action = state.support_zip_planning.load()
-        ? L"含有一覧を準備中…"
+        ? ui(StringId::action_preparing_contents_list)
         : state.support_zip_creation_running.load()
-              ? L"サポートZIPを作成中…"
-              : std::wstring(
-                    ytec::windowsapp::support_zip_ui_contract().action_label);
+              ? ui(StringId::action_creating_support_zip)
+              : std::wstring(ui(StringId::action_save_support_zip));
     enabled = !state.support_zip_planning.load() &&
         !state.support_zip_creation_running.load() &&
         !state.clone_running.load() && !state.backup_running.load() &&
@@ -9287,11 +9694,11 @@ void update_action_state(AppState& state) {
        current_rescue_media_plan(state).ready_for_confirmation);
   if (write_entry_selected &&
       state.startup_data_policy.diagnostic_only()) {
-    action = L"診断専用（dataを書き込めません）";
+    action = ui(StringId::action_diagnostic_only);
     enabled = false;
   }
   if (state.adk_management_running.load()) {
-    action = L"ADK取得・管理を確認中…";
+    action = ui(StringId::action_checking_adk_management);
     enabled = false;
   }
   SetWindowTextW(state.primary_action, action.c_str());
@@ -9313,7 +9720,7 @@ void update_action_state(AppState& state) {
     pause_controller = state.restore_pause_controller;
   }
   update_manual_pause_button(
-      state.pause_action, pause_operation_running, pause_controller);
+      state.pause_action, pause_operation_running, pause_controller, state.language);
   const auto clone_transfer_mode = selected_windows_transfer_mode(state);
   const bool partition_capacity_visible =
       state.page == Page::clone && !state.clone_running.load() &&
@@ -9322,7 +9729,7 @@ void update_action_state(AppState& state) {
           ytec::windowsapp::WindowsTransferModeChoice::shrink;
   SetWindowTextW(
       state.clone_partition_capacity_action,
-      L"パーティション・容量設定…");
+      ui(StringId::action_partition_capacity));
   ShowWindow(
       state.clone_partition_capacity_action,
       partition_capacity_visible ? SW_SHOW : SW_HIDE);
@@ -9333,6 +9740,10 @@ void update_action_state(AppState& state) {
               state.startup_data_policy.write_operations_permitted()
           ? TRUE
           : FALSE);
+  const bool details_visible = state.page == Page::clone && !state.clone_running.load();
+  SetWindowTextW(state.clone_details_action, ui(state.clone_details_expanded
+      ? StringId::action_hide_drive_details : StringId::action_show_drive_details));
+  ShowWindow(state.clone_details_action, details_visible ? SW_SHOW : SW_HIDE);
   const bool diagnostics_page = state.page == Page::diagnostics;
   ShowWindow(
       state.manual_update_action,
@@ -9346,8 +9757,8 @@ void update_action_state(AppState& state) {
   SetWindowTextW(
       state.manual_update_action,
       state.manual_update_running.load()
-          ? L"更新を確認中…"
-          : L"更新を確認");
+          ? ui(StringId::action_checking_updates)
+          : ui(StringId::action_check_updates));
   EnableWindow(
       state.manual_update_action,
       diagnostics_page && !state.manual_update_running.load() &&
@@ -9360,8 +9771,8 @@ void update_action_state(AppState& state) {
   SetWindowTextW(
       state.post_migration_check_action,
       state.post_migration_check_running.load()
-          ? L"換装後チェック中…"
-          : L"換装後チェック");
+          ? ui(StringId::action_post_migration_running)
+          : ui(StringId::action_post_migration));
   EnableWindow(
       state.post_migration_check_action,
       diagnostics_page && !state.post_migration_check_running.load() &&
@@ -9377,7 +9788,7 @@ void update_action_state(AppState& state) {
           : FALSE);
   SetWindowTextW(
       state.first_run_guidance_action,
-      L"安全ガイド");
+      ui(StringId::action_safety_guide));
   EnableWindow(
       state.first_run_guidance_action,
       diagnostics_page && !state.support_zip_planning.load() &&
@@ -9477,8 +9888,10 @@ void start_inventory(AppState& state) {
   }
 #if defined(YTEC_UI_ACCEPTANCE_BUILD)
   state.inventory.reset();
-  state.inventory_error =
-      L"UI受入モード: 物理ディスク列挙と製品I/Oを無効化しています。";
+  state.inventory_error = ytec::clonecore::Error{
+      .code=ytec::clonecore::ErrorCode::unsupported_platform,
+      .native_code=ERROR_NOT_SUPPORTED,
+      .operation=L"UI acceptance inventory", .message=L"Product I/O disabled"};
   state.inventory_loading.store(false);
   EnableWindow(state.refresh, FALSE);
   populate_disk_combos(state);
@@ -9494,7 +9907,7 @@ void start_inventory(AppState& state) {
   if (state.inventory_thread.joinable()) {
     state.inventory_thread.join();
   }
-  state.inventory_error.clear();
+  state.inventory_error.reset();
   EnableWindow(state.refresh, FALSE);
   update_action_state(state);
   InvalidateRect(state.window, nullptr, FALSE);
@@ -9514,9 +9927,7 @@ void start_inventory(AppState& state) {
       payload->report = result.value();
       log_inventory_summary(logger, result.value());
     } else {
-      payload->error =
-          L"ディスク情報を取得できませんでした: " +
-          result.error().message;
+      payload->error = result.error();
       log_error_summary(
           logger, L"読み取り専用ディスク列挙失敗", result.error());
     }
@@ -9537,62 +9948,62 @@ void paint_sidebar(const AppState& state, HDC dc, const RECT& client) {
   FillRect(dc, &sidebar, brush);
   DeleteObject(brush);
 
-  RECT brand{24, 28, 226, 64};
-  draw_text(
-      dc,
-      L"Y-TEC",
-      brand,
-      RGB(202, 215, 226),
-      DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-      state.small_font);
-  RECT title{24, 57, 226, 105};
-  draw_text(
-      dc,
-      L"Tsumugi Drive",
-      title,
-      RGB(255, 255, 255),
-      DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-      state.brand_font);
-  draw_strands(dc, 25, 108, 172);
-  RECT concept_bounds{25, 133, 226, 153};
-  draw_text(
-      dc,
-      L"3つの工程を、ひとつに",
-      concept_bounds,
-      RGB(154, 177, 192),
-      DT_LEFT | DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS,
+  ytec::uisupport::brand::draw_mark(dc, RECT{24, 38, 66, 72});
+  draw_text(dc, L"Y-TEC", RECT{76, 24, 230, 47}, kMuted,
+      DT_LEFT | DT_SINGLELINE | DT_VCENTER, state.small_font);
+  draw_text(dc, L"Tsumugi Drive", RECT{76, 46, 232, 78}, kInk,
+      DT_LEFT | DT_SINGLELINE | DT_VCENTER, state.body_font);
+  draw_text(dc, ytec::windowsapp::localized_string(state.language,
+      ytec::windowsapp::StringId::brand_tagline), RECT{24, 88, 232, 114},
+      kMuted, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
       state.small_font);
 
-  RECT mode{24, client.bottom - 69, 226, client.bottom - 25};
+  const RECT mode_card{16, client.bottom - 100, 234, client.bottom - 16};
+  fill_rounded_rect(dc, mode_card, kCard, kBorder, 8);
+  RECT mode{28, client.bottom - 88, 222, client.bottom - 24};
   const wchar_t* mode_text = nullptr;
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
   if (state.startup_data_policy.diagnostic_only()) {
-    mode_text = state.elevated
-        ? L"管理者権限・診断専用\ndataへ書き込めません"
-        : L"標準権限・診断専用\n書き込み操作は行いません";
+    mode_text = english
+        ? state.elevated
+              ? L"Administrator · diagnostics only\nCannot write to data"
+              : L"Standard user · diagnostics only\nWrite operations are disabled"
+        : state.elevated
+              ? L"管理者権限・診断専用\ndataへ書き込めません"
+              : L"標準権限・診断専用\n書き込み操作は行いません";
   } else if (state.startup_data_policy.intentionally_ram_isolated()) {
-    mode_text = state.elevated
-        ? L"管理者権限・RAMログ\ndataへは書き込みません"
-        : L"標準権限・RAMログ\ndataへは書き込みません";
+    mode_text = english
+        ? state.elevated
+              ? L"Administrator · RAM log\nDoes not write to data"
+              : L"Standard user · RAM log\nDoes not write to data"
+        : state.elevated
+              ? L"管理者権限・RAMログ\ndataへは書き込みません"
+              : L"標準権限・RAMログ\ndataへは書き込みません";
   } else {
-    mode_text = state.elevated
-        ? L"管理者権限\n実行操作は安全確認後のみ"
-        : L"標準権限・診断モード\n書き込み操作は行いません";
+    mode_text = english
+        ? state.elevated
+              ? L"Administrator\nOperations follow safety review"
+              : L"Standard user · diagnostics\nWrite operations are disabled"
+        : state.elevated
+              ? L"管理者権限\n実行操作は安全確認後のみ"
+              : L"標準権限・診断モード\n書き込み操作は行いません";
   }
   draw_text(
       dc,
       mode_text,
       mode,
-      RGB(173, 191, 205),
+      kMuted,
       DT_LEFT | DT_WORDBREAK,
       state.small_font);
 }
 
 void paint_header(const AppState& state, HDC dc, const RECT& client) {
   const std::size_t index = static_cast<std::size_t>(state.page);
-  RECT heading{286, 24, client.right - 172, 64};
+  const auto header = ytec::windowsapp::calculate_main_header_layout(client.right);
+  RECT heading{header.heading.left, 24, header.heading.right, 64};
   draw_text(
       dc,
-      kNavigationLabels[index],
+      localized_heading(state, index),
       heading,
       kInk,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -9600,40 +10011,40 @@ void paint_header(const AppState& state, HDC dc, const RECT& client) {
 
   const bool shows_transfer_mode =
       state.page == Page::clone || state.page == Page::create_image;
-  const auto image_options =
-      ytec::windowsapp::calculate_image_create_option_layout(client.right);
-  const int lead_right = shows_transfer_mode
-      ? image_options.verification_control.left - 10
-      : client.right - 36;
   RECT lead{
       286,
-      68,
-      (std::max)(286, lead_right),
-      114};
+      shows_transfer_mode ? 62 : 68,
+      client.right - 36,
+      shows_transfer_mode ? 84 : 114};
   std::wstring text;
   switch (state.page) {
     case Page::clone:
-      text =
-          L"コピー元とコピー先を選びます。";
+      text = state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Select source and target."
+          : L"コピー元とコピー先を選択";
       break;
     case Page::create_image:
       text = L"";
       break;
     case Page::restore_image:
-      text =
-          L"イメージの整合性とコピー先を確認してから復元します。";
+      text = state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Verify the image and destination before restoring."
+          : L"イメージの整合性とコピー先を確認してから復元します。";
       break;
     case Page::boot_repair:
-      text =
-          L"クローンとは別に、Windowsの起動構成だけを診断・修復します。";
+      text = state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Diagnose and repair only the Windows boot configuration."
+          : L"クローンとは別に、Windowsの起動構成だけを診断・修復します。";
       break;
     case Page::rescue_media:
-      text =
-          L"このPCのADKを使い、BIOS／UEFI対応のUSBまたはISOを作成します。";
+      text = state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Use this PC's ADK to create BIOS/UEFI-compatible USB or ISO media."
+          : L"このPCのADKを使い、BIOS／UEFI対応のUSBまたはISOを作成します。";
       break;
     case Page::diagnostics:
-      text =
-          L"ディスク列挙結果、権限状態、ログを安全に確認します。";
+      text = state.language == ytec::windowsapp::UiLanguage::english
+          ? L"Safely inspect disk inventory, permissions, and logs."
+          : L"ディスク列挙結果、権限状態、ログを安全に確認します。";
       break;
   }
   draw_text(
@@ -9642,14 +10053,19 @@ void paint_header(const AppState& state, HDC dc, const RECT& client) {
       lead,
       kMuted,
       DT_LEFT | DT_WORDBREAK | DT_VCENTER,
-      state.body_font);
+      shows_transfer_mode ? state.small_font : state.body_font);
 }
 
 void paint_stepper(const AppState& state, HDC dc, const RECT& client) {
-  const RECT card{286, 118, client.right - 36, 188};
-  fill_rounded_rect(dc, card, kCard, kBorder);
-  std::array<std::wstring_view, 4> labels{
-      L"1  選択", L"2  安全確認", L"3  実行", L"4  完了"};
+  const int bottom = state.page == Page::clone
+      ? ytec::windowsapp::calculate_clone_vertical_layout(client.bottom).stepper_bottom : 188;
+  const RECT card{286, 126, client.right - 36, bottom};
+  std::array<std::wstring_view, 4> labels =
+      state.language == ytec::windowsapp::UiLanguage::english
+      ? std::array<std::wstring_view, 4>{
+            L"1  Select", L"2  Safety review", L"3  Run", L"4  Complete"}
+      : std::array<std::wstring_view, 4>{
+            L"1  選択", L"2  安全確認", L"3  実行", L"4  完了"};
   int active_step{};
   if (state.page == Page::clone && state.clone_running.load()) {
     active_step = 2;
@@ -9659,11 +10075,11 @@ void paint_stepper(const AppState& state, HDC dc, const RECT& client) {
     active_step = 2;
   }
   if (state.page == Page::rescue_media) {
-    labels = {
-        L"1  環境確認",
-        L"2  形式・出力先",
-        L"3  内容確認",
-        L"4  作成"};
+    labels = state.language == ytec::windowsapp::UiLanguage::english
+        ? std::array<std::wstring_view, 4>{
+              L"1  Environment", L"2  Type & output", L"3  Review", L"4  Create"}
+        : std::array<std::wstring_view, 4>{
+              L"1  環境確認", L"2  形式・出力先", L"3  内容確認", L"4  作成"};
     const auto plan = current_rescue_media_plan(state);
     active_step =
         (std::min)(
@@ -9672,11 +10088,14 @@ void paint_stepper(const AppState& state, HDC dc, const RECT& client) {
   }
   const int width = (card.right - card.left - 36) / 4;
   for (int index = 0; index < 4; ++index) {
+    const RECT segment{card.left + index * (card.right-card.left)/4,
+        card.top, card.left + (index+1)*(card.right-card.left)/4 - 6, card.bottom};
+    if(index==active_step)fill_rounded_rect(dc,segment,RGB(225,241,241),RGB(171,207,208),8);
     RECT label{
         card.left + 18 + index * width,
-        card.top + 17,
+        card.top + 4,
         card.left + 18 + (index + 1) * width,
-        card.bottom - 13};
+        card.bottom - 4};
     draw_text(
         dc,
         labels[static_cast<std::size_t>(index)],
@@ -9744,22 +10163,30 @@ void paint_disk_details(
     const RECT& client) {
   const auto layout =
       ytec::windowsapp::calculate_clone_column_layout(client.right);
+  const auto rows = ytec::windowsapp::calculate_clone_vertical_layout(client.bottom);
   const std::array<int, 2> selections{
       static_cast<int>(SendMessageW(
           state.source_combo, CB_GETCURSEL, 0, 0)),
       static_cast<int>(SendMessageW(
           state.target_combo, CB_GETCURSEL, 0, 0))};
-  const std::array<std::wstring_view, 2> roles{
-      L"コピー元（読み取りのみ）", L"コピー先（上書き対象）"};
+  const std::array<std::wstring_view, 2> roles =
+      state.language == ytec::windowsapp::UiLanguage::english
+      ? std::array<std::wstring_view, 2>{
+            L"Source (read-only)", L"Destination (will be overwritten)"}
+      : std::array<std::wstring_view, 2>{
+            L"コピー元（読み取りのみ）", L"コピー先（上書き対象）"};
   for (int column = 0; column < 2; ++column) {
     const auto bounds = column == 0
         ? layout.source_card
         : layout.target_card;
     const int left = bounds.left;
     const int width = bounds.width();
-    const RECT card{bounds.left, 206, bounds.right, 420};
+    const RECT card{bounds.left, rows.card_top, bounds.right, rows.card_bottom};
+    const auto role_color = column == 0 ? kTsumugiBlue : kWarning;
     fill_rounded_rect(dc, card, kCard, kBorder);
-    RECT role{left + 18, 213, left + width - 18, 236};
+    RECT rail{card.left+5,card.top,card.right-5,card.top+3};
+    const HBRUSH rail_brush=CreateSolidBrush(role_color);FillRect(dc,&rail,rail_brush);DeleteObject(rail_brush);
+    RECT role{left + 18, rows.card_top+7, left + width - 18, rows.combo_top};
     draw_text(
         dc,
         roles[static_cast<std::size_t>(column)],
@@ -9768,14 +10195,30 @@ void paint_disk_details(
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         state.small_font);
 
+    auto disk_icon = ytec::uisupport::brand::Asset::hdd;
+    const int display_index = selections[static_cast<std::size_t>(column)];
+    if (state.inventory && display_index >= 0 &&
+        static_cast<std::size_t>(display_index) < state.inventory->disks.size()) {
+      const auto& display_disk = state.inventory->disks[static_cast<std::size_t>(display_index)];
+      if (display_disk.bus_type == L"NVMe") {
+        disk_icon = ytec::uisupport::brand::Asset::nvme_ssd;
+      } else if (display_disk.model.find(L"SSD") != std::wstring::npos) {
+        disk_icon = ytec::uisupport::brand::Asset::sata_ssd;
+      }
+    }
+    static_cast<void>(ytec::uisupport::brand::draw_asset(dc,
+        RECT{left + 16, rows.summary_top, left + 48, rows.summary_top + 32},
+        disk_icon, kCard));
     if (state.inventory_loading.load()) {
-      RECT loading{left + 18, 277, left + width - 18, 350};
+      RECT loading{left + 58, rows.summary_top, left + width - 18, rows.card_bottom-18};
       draw_text(
           dc,
-          L"ディスクを読み取り専用で確認しています…",
+          state.language == ytec::windowsapp::UiLanguage::english
+              ? L"Inspecting disks read-only…"
+              : L"ディスクを読み取り専用で確認しています…",
           loading,
           kMuted,
-          DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+          DT_CENTER | DT_WORDBREAK,
           state.body_font);
       continue;
     }
@@ -9783,26 +10226,29 @@ void paint_disk_details(
     if (!state.inventory.has_value() || selected < 0 ||
         static_cast<std::size_t>(selected) >=
             state.inventory->disks.size()) {
-      RECT empty{left + 18, 277, left + width - 18, 350};
+      RECT empty{left + 58, rows.summary_top, left + width - 18, rows.card_bottom-18};
       draw_text(
           dc,
-          state.inventory_error.empty()
-              ? L"対象のディスクがありません"
-              : state.inventory_error,
+          !state.inventory_error.has_value()
+              ? state.language == ytec::windowsapp::UiLanguage::english
+                    ? L"No eligible disk is available"
+                    : L"対象のディスクがありません"
+              : inventory_error_text(state,true),
           empty,
-          state.inventory_error.empty() ? kMuted : RGB(176, 56, 56),
-          DT_CENTER | DT_WORDBREAK | DT_VCENTER,
+          !state.inventory_error.has_value() ? kMuted : RGB(176, 56, 56),
+          DT_LEFT | DT_WORDBREAK,
           state.body_font);
       continue;
     }
     const auto& disk =
         state.inventory->disks[static_cast<std::size_t>(selected)];
-    RECT summary{left + 18, 277, left + width - 18, 310};
+    RECT summary{left + 58, rows.summary_top, left + width - 18, rows.summary_top+23};
     const std::wstring summary_text =
-        partition_style_text(disk.partition_style) + L"  •  " +
-        (disk.bus_type.empty() ? L"Bus不明" : disk.bus_type) + L"  •  " +
-        std::to_wstring(disk.logical_sector_size) + L" / " +
-        std::to_wstring(disk.physical_sector_size) + L" bytes";
+        format_bytes(disk.size_bytes) + L"  /  " +
+        partition_style_text(disk.partition_style, state.language) + L"  /  " +
+        (disk.bus_type.empty()
+             ? (state.language == ytec::windowsapp::UiLanguage::english ? L"Unknown bus" : L"Bus不明")
+             : disk.bus_type);
     draw_text(
         dc,
         summary_text,
@@ -9810,14 +10256,15 @@ void paint_disk_details(
         kMuted,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         state.small_font);
-    RECT bar{left + 18, 321, left + width - 18, 345};
+    RECT bar{left + 18, rows.bar_top, left + width - 18, rows.bar_top+18};
     paint_partition_bar(dc, disk, bar);
-    RECT parts{left + 18, 352, left + width - 18, 382};
+    RECT parts{left + 18, rows.parts_top, left + width - 18, rows.parts_top+22};
     const std::wstring partition_text =
-        std::to_wstring(disk.partitions.size()) + L" パーティション  •  " +
+        std::to_wstring(disk.partitions.size()) +
+        (state.language == ytec::windowsapp::UiLanguage::english ? L" partitions  •  " : L" パーティション  •  ") +
         (disk.serial_suffix.empty()
-             ? L"シリアル末尾なし"
-             : L"シリアル末尾 " +
+             ? (state.language == ytec::windowsapp::UiLanguage::english ? L"Serial suffix unavailable" : L"シリアル末尾なし")
+             : std::wstring(state.language == ytec::windowsapp::UiLanguage::english ? L"Serial suffix " : L"シリアル末尾 ") +
                    std::wstring(
                        disk.serial_suffix.begin(),
                        disk.serial_suffix.end()));
@@ -9828,10 +10275,12 @@ void paint_disk_details(
         kInk,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         state.small_font);
-    RECT badge{left + 18, 383, left + width - 18, 406};
+    RECT badge{left + 18, rows.badge_top, left + width - 18, rows.badge_top+22};
     const std::wstring badge_text =
-        (disk.is_system_disk ? L"● 現在のWindows  •  " : L"● ") +
-        disk_health_summary(disk);
+        (disk.is_system_disk
+             ? (state.language == ytec::windowsapp::UiLanguage::english ? L"● Current Windows  •  " : L"● 現在のWindows  •  ")
+             : L"● ") +
+        disk_health_summary(disk, state.language);
     const COLORREF health_color =
         disk.health.state == ytec::diskmodel::DiskHealthState::failing
             ? RGB(176, 56, 56)
@@ -9853,14 +10302,76 @@ void paint_disk_details(
   }
 }
 
+void paint_clone_selection_guide(
+    const AppState& state, HDC dc, const RECT& client) {
+  const auto rows = ytec::windowsapp::calculate_clone_vertical_layout(client.bottom);
+  const RECT guide{286, rows.guidance_top, client.right - 36, rows.guidance_bottom};
+  fill_rounded_rect(dc, guide, RGB(233, 243, 245), RGB(233, 243, 245), 4);
+  const RECT edge{guide.left, guide.top, guide.left + 3, guide.bottom};
+  const HBRUSH brush = CreateSolidBrush(kTsumugiBlue);
+  FillRect(dc, &edge, brush);
+  DeleteObject(brush);
+  draw_text(dc, ytec::windowsapp::localized_string(state.language,
+      ytec::windowsapp::StringId::clone_selection_guidance),
+      RECT{guide.left + 16, guide.top + 7, guide.right - 16, guide.bottom - 5},
+      kInk, DT_LEFT | DT_WORDBREAK, state.small_font);
+}
+
+void paint_clone_details(
+    const AppState& state, HDC dc, const RECT& client) {
+  const auto rows = ytec::windowsapp::calculate_clone_vertical_layout(
+      client.bottom, state.clone_details_expanded);
+  const RECT panel{286, rows.details_top, client.right - 36, rows.details_bottom};
+  fill_rounded_rect(dc, panel, kCard, kBorder, 6);
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
+  if (state.clone_details_expanded) {
+    const int width = (panel.right - panel.left - 48) / 2;
+    const std::array<HWND, 2> controls{state.source_combo, state.target_combo};
+    for (std::size_t column = 0; column < controls.size(); ++column) {
+      const auto selection = combo_selection(controls[column]);
+      std::wstring body = column == 0
+          ? (english ? L"Source (read-only)\n" : L"読み取り元\n")
+          : (english ? L"Destination (overwrite entire disk)\n" : L"上書き対象（ディスク全体）\n");
+      if (state.inventory && selection && *selection < state.inventory->disks.size()) {
+        const auto& disk = state.inventory->disks[*selection];
+        body += partition_style_text(disk.partition_style, state.language) + L" / " +
+            std::to_wstring(disk.partitions.size()) + (english ? L" partitions\n" : L" 区画\n");
+        body += english ? L"Logical / physical sector: " : L"論理／物理セクター: ";
+        body += std::to_wstring(disk.logical_sector_size) + L" / " +
+            std::to_wstring(disk.physical_sector_size) + L" B\n";
+        body += english ? L"Identity suffix: " : L"識別末尾: ";
+        body += disk.serial_suffix.empty()
+            ? (english ? L"unavailable" : L"取得できません")
+            : widen_ascii(disk.serial_suffix);
+      } else {
+        body += english ? L"Select a disk to inspect its details." : L"ディスクを選ぶと詳細を表示します。";
+      }
+      const LONG left = panel.left + 16 + static_cast<LONG>(column) * (width + 16);
+      draw_text(dc, body, RECT{left, panel.top + 46, left + width, panel.bottom - 8},
+          column == 0 ? kMuted : kWarning, DT_LEFT | DT_WORDBREAK, state.small_font);
+    }
+  }
+  draw_text(dc, ytec::windowsapp::localized_string(state.language,
+      ytec::windowsapp::StringId::clone_review_notice),
+      RECT{panel.left, panel.bottom + 12, panel.right, panel.bottom + 68},
+      kMuted, DT_LEFT | DT_WORDBREAK, state.small_font);
+}
+
 void paint_progress_preview(
     const AppState& state,
     HDC dc,
     const RECT& client) {
-  const RECT card{286, 438, client.right - 36, client.bottom - 92};
+  const bool show_separate_safety = client.bottom >= 850;
+  const RECT card{
+      286,
+      ytec::windowsapp::calculate_clone_vertical_layout(client.bottom).progress_top,
+      client.right - 36,
+      client.bottom - (show_separate_safety ? 194 : 92)};
   fill_rounded_rect(dc, card, kCard, kBorder);
-  if (card.bottom - card.top < 112) {
-    std::wstring compact_status = L"進行状況  •  ";
+  if (card.bottom - card.top < 180) {
+    const bool english = state.language == ytec::windowsapp::UiLanguage::english;
+    double compact_fraction{};
+    std::wstring compact_status;
     if (state.clone_running.load()) {
       const auto observed = state.clone_progress.value_or(
           ytec::clonecore::DiskOperationProgress{
@@ -9869,30 +10380,94 @@ void paint_progress_preview(
           });
       const auto compact_progress =
           ytec::windowsapp::build_online_image_progress_view(
-              observed, state.clone_elapsed);
-      compact_status += compact_progress.stage_label + L"  " +
-                        compact_progress.percentage_label;
+              observed, state.clone_elapsed,ytec::windowsapp::TransferProgressOperation::drive_clone,state.language);
+      compact_status = compact_progress.stage_label + L"  " +
+                       compact_progress.percentage_label;
+      compact_fraction = compact_progress.fraction;
     } else {
-      compact_status += L"開始前 — 実行開始前";
+      compact_status = state.language == ytec::windowsapp::UiLanguage::english ? L"Ready for selection" : L"対象の選択待ち";
     }
-    RECT compact_text{
+    if(card.bottom-card.top<116){
+      RECT status{card.left+16,card.top+3,card.right-16,card.top+25};
+      draw_text(dc,(english?L"Progress: ":L"進行状況: ")+compact_status,status,kInk,
+          DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS,state.small_font);
+      if(card.bottom-card.top>=50){
+        RECT track{card.left+16,card.top+32,card.right-16,card.top+40};
+        fill_rounded_rect(dc,track,RGB(224,232,238),RGB(224,232,238),6);
+        RECT fill = track;
+        fill.right = fill.left + static_cast<LONG>(
+            static_cast<double>(fill.right - fill.left) * compact_fraction);
+        if (fill.right > fill.left) {
+          fill_rounded_rect(dc, fill, kTsumugiBlue, kTsumugiBlue, 6);
+        }
+      }
+      if(card.bottom-card.top>=80){
+        RECT safety{card.left+16,card.top+49,card.right-16,card.bottom-6};
+        draw_text(dc,english?L"The source stays read-only. Review the destination before starting.":L"コピー元は読み取り専用です。実行前に上書き対象を確認します。",
+            safety,kMuted,DT_LEFT|DT_WORDBREAK,state.small_font);
+      }
+      return;
+    }
+    RECT compact_title{
         card.left + 20,
-        card.top + 2,
+        card.top + 10,
         card.right - 20,
-        card.bottom - 2};
+        card.top + 34};
+    draw_text(
+        dc,
+        english ? L"Progress" : L"進行状況",
+        compact_title,
+        kInk,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        state.body_font);
+    RECT stage{
+        card.left + 20,
+        card.top + 39,
+        card.right - 20,
+        card.top + 62};
     draw_text(
         dc,
         compact_status,
-        compact_text,
+        stage,
         kMuted,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        state.small_font);
+    RECT track{
+        card.left + 20,
+        card.top + 68,
+        card.right - 20,
+        card.top + 80};
+    fill_rounded_rect(
+        dc, track, RGB(231, 236, 240), RGB(231, 236, 240), 7);
+    RECT fill = track;
+    fill.right = fill.left + static_cast<LONG>(
+        static_cast<double>(fill.right - fill.left) * compact_fraction);
+    if (fill.right > fill.left) {
+      fill_rounded_rect(dc, fill, kTsumugiBlue, kTsumugiBlue, 7);
+    }
+    const std::wstring safety = state.clone_running.load()
+        ? english ? L"The source stays read-only. On stop, the destination stays offline."
+                  : L"コピー元は読み取り専用です。停止時もコピー先はオフラインに保護します。"
+        : english ? L"The source stays read-only. Review both disks before the safety check."
+                  : L"コピー元は読み取り専用です。対象を確認してから安全確認へ進みます。";
+    RECT safety_area{
+        card.left + 20,
+        card.top + 89,
+        card.right - 20,
+        card.bottom - 8};
+    draw_text(
+        dc,
+        safety,
+        safety_area,
+        state.clone_running.load() ? kSafeGreen : kMuted,
+        DT_LEFT | DT_WORDBREAK,
         state.small_font);
     return;
   }
   RECT title{card.left + 20, card.top + 12, card.right - 20, card.top + 40};
   draw_text(
       dc,
-      L"進行状況",
+      state.language == ytec::windowsapp::UiLanguage::english ? L"Progress" : L"進行状況",
       title,
       kInk,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -9906,7 +10481,7 @@ void paint_progress_preview(
         });
     const auto progress =
         ytec::windowsapp::build_online_image_progress_view(
-            observed, state.clone_elapsed);
+            observed, state.clone_elapsed,ytec::windowsapp::TransferProgressOperation::drive_clone,state.language);
     RECT stage{
         card.left + 20, card.top + 45, card.right - 120, card.top + 72};
     draw_text(
@@ -10009,7 +10584,7 @@ void paint_online_backup_progress(
           });
   const auto progress =
       ytec::windowsapp::build_online_image_progress_view(
-          observed, state.backup_elapsed);
+          observed, state.backup_elapsed,ytec::windowsapp::TransferProgressOperation::image_create,state.language);
 
   RECT stage{
       card.left + 26,
@@ -10118,7 +10693,7 @@ void paint_online_backup_progress(
       selected_image_create_verification_mode(state).value_or(
           ytec::imageformat::TsumugiCreateVerificationMode::complete);
   std::wstring safety_text = selected_image_rescue_mode(state)
-      ? L"救出状態: 既保護Sourceを一度だけ読取り  •  所有一時領域を全書込み読戻し後にread-only封印  •  選択済み画像検証と一時領域破棄後だけ完成名へ確定"
+      ? L"救出状態: 既保護Sourceを一度だけ読取り  •  所有一時領域を全書込み読戻し後にread-only封印  •  選択済みイメージ検証と一時領域破棄後だけ完成名へ確定"
       : L"VSS状態: 同一Snapshot Setを使用中  •  アプリはコピー元へ直接書込みなし  •  各書込み読戻し、認証・Hash、最終メタデータ検証後だけ完成名へ確定";
   safety_text += verification_mode ==
           ytec::imageformat::TsumugiCreateVerificationMode::complete
@@ -10136,7 +10711,12 @@ void paint_online_backup_progress(
 void paint_clone_safety(
     const AppState& state,
     HDC dc,
-  const RECT& client) {
+    const RECT& client) {
+  // The 1280 x 720 baseline does not have a free band below the progress
+  // card. Its safety message is rendered inside the compact progress card.
+  if (client.bottom < 850) {
+    return;
+  }
   const auto selection = current_clone_selection(state);
   const auto mode = state.clone_running.load()
       ? state.active_clone_mode
@@ -10166,9 +10746,9 @@ void paint_clone_safety(
       mbr_preserve && progress_source->is_system_disk;
   RECT area{
       306,
-      client.bottom - 78,
+      client.bottom - 150,
       client.right - 270,
-      client.bottom - 28};
+      client.bottom - 102};
   const std::wstring text = state.clone_running.load()
       ? state.clone_cancel_requested.load()
             ? L"● 安全なチャンク境界で停止し、コピー先をオフラインに保護します。"
@@ -10207,9 +10787,9 @@ void paint_clone_safety(
         : L"パーティション・容量: 未設定（開始前に確認します）";
     RECT capacity_area{
         306,
-        client.bottom - 104,
+        client.bottom - 182,
         client.right - 270,
-        client.bottom - 80};
+        client.bottom - 158};
     draw_text(
         dc,
         capacity_summary,
@@ -10391,6 +10971,7 @@ void paint_rescue_media_page(
     const AppState& state,
     HDC dc,
     const RECT& client) {
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
   const bool usb_selected = selected_media_kind(state) ==
       ytec::windowsapp::RescueMediaKind::usb_drive;
   const auto vertical = ytec::windowsapp::
@@ -10408,7 +10989,7 @@ void paint_rescue_media_page(
   if (!compact_height || !state.media_preflight.has_value()) {
     draw_text(
         dc,
-        L"レスキューUSB／ISO作成ウィザード",
+        english ? L"Rescue USB / ISO Wizard" : L"レスキューUSB／ISO作成ウィザード",
         title_area,
         kInk,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10445,7 +11026,9 @@ void paint_rescue_media_page(
         card.bottom - 24};
     draw_text(
         dc,
-        L"Microsoft ADK、WinPE Add-on、署名、バージョン、"
+        english
+            ? L"Inspecting Microsoft ADK, WinPE Add-on, signatures, versions and required updates in read-only mode.\n\nThis check creates no WIM, ISO or USB and requests no UAC elevation."
+            : L"Microsoft ADK、WinPE Add-on、署名、バージョン、"
         L"必須更新を読み取り専用で確認しています。\n\n"
         L"この確認ではWIM、ISO、USBを作成せず、UACも要求しません。",
         loading,
@@ -10468,9 +11051,12 @@ void paint_rescue_media_page(
           ? L"● " + state.adk_management_status
           : state.media_preflight.has_value()
           ? environment_ready
-                ? L"● 作成環境を確認済み — ADK／WinPE／署名／必須更新: 合格"
-                : L"● 作成環境は未完了 — 診断内容を確認して再検査してください"
-          : L"● 手順1 — このPCのADK／WinPE作成環境を確認してください";
+                ? (english ? L"● Environment verified — ADK / WinPE / signatures / updates: passed"
+                           : L"● 作成環境を確認済み — ADK／WinPE／署名／必須更新: 合格")
+                : (english ? L"● Environment not ready — review the diagnostics, then recheck"
+                           : L"● 作成環境は未完了 — 診断内容を確認して再検査してください")
+          : (english ? L"● Step 1 — Check this PC's ADK / WinPE environment"
+                     : L"● 手順1 — このPCのADK／WinPE作成環境を確認してください");
   if (compact_height && state.media_preflight.has_value()) {
     const auto usb_ui = current_rescue_media_usb_ui_view(state);
     const std::wstring compact_status =
@@ -10504,7 +11090,11 @@ void paint_rescue_media_page(
         card.bottom - (compact_height ? 8 : 24)};
     draw_text(
         dc,
-        compact_height
+        english
+            ? L"Use the official Microsoft ADK and WinPE Add-on installed on this PC.\n\n"
+              L"Microsoft EXE, DLL, WIM and ISO files are not bundled with this product.\n\n"
+              L"If components are missing, you can open the official setup and required-update pages after diagnosis. The initial check is read-only."
+            : compact_height
             ? L"Microsoft公式のADKとWinPE Add-onを、このPCにインストールして利用します。\n"
               L"製品へMicrosoft製EXE、DLL、WIM、ISOは同梱しません。\n"
               L"不足時は診断後に公式導入・必須更新ページを開けます。最初の確認は読み取り専用です。"
@@ -10527,7 +11117,7 @@ void paint_rescue_media_page(
       vertical.kind_control_top};
   draw_text(
       dc,
-      L"作成する種類",
+      english ? L"Media type" : L"作成する種類",
       kind_label,
       kTsumugiBlue,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10539,7 +11129,7 @@ void paint_rescue_media_page(
       vertical.kind_control_top};
   draw_text(
       dc,
-      L"起動互換性",
+      english ? L"Boot compatibility" : L"起動互換性",
       profile_label,
       kTsumugiPurple,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10553,7 +11143,7 @@ void paint_rescue_media_page(
         vertical.option_control_top};
     draw_text(
         dc,
-        L"USBの更新方法",
+        english ? L"USB update method" : L"USBの更新方法",
         mode_label,
         kWarning,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10565,7 +11155,7 @@ void paint_rescue_media_page(
         vertical.option_control_top};
     draw_text(
         dc,
-        L"データ領域の形式",
+        english ? L"Data file system" : L"データ領域の形式",
         file_system_label,
         kTsumugiPurple,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10580,12 +11170,15 @@ void paint_rescue_media_page(
   draw_text(
       dc,
       !usb_selected
-          ? L"ISOの保存先（既存ファイルは上書きしません）"
+          ? (english ? L"ISO destination (existing files are not overwritten)"
+                     : L"ISOの保存先（既存ファイルは上書きしません）")
           : selected_media_usb_mode(state) ==
                     ytec::windowsapp::
                         RescueUsbProvisioningMode::preserve_data_refresh
-              ? L"作成先USB（起動／アプリ領域だけを非上書き更新）"
-              : L"作成先USB（全消去→4GiB FAT32＋残容量データ領域）",
+              ? (english ? L"USB destination (non-overwriting boot / app refresh only)"
+                         : L"作成先USB（起動／アプリ領域だけを非上書き更新）")
+              : (english ? L"USB destination (erase all → 4 GiB FAT32 + remaining data area)"
+                         : L"作成先USB（全消去→4GiB FAT32＋残容量データ領域）"),
       destination_label,
       !usb_selected ? kTsumugiBlue : kWarning,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -10617,10 +11210,12 @@ void paint_rescue_media_page(
   std::wstring message = L"● " + plan.message;
   if (plan.ready_for_confirmation) {
     message +=
-        L"\n次は作成内容を確認します。まだISO／USBへの書き込みは行いません。";
+        english ? L"\nReview the creation details next. No ISO / USB writes have started."
+                : L"\n次は作成内容を確認します。まだISO／USBへの書き込みは行いません。";
   } else if (!environment_ready) {
     message +=
-        L"\n詳細は診断結果に表示しています。下のボタンから公式導入ガイドを開けます。";
+        english ? L"\nSee the diagnostic results for details. Open the official setup guide using the button below."
+                : L"\n詳細は診断結果に表示しています。下のボタンから公式導入ガイドを開けます。";
   }
   draw_text(
       dc,
@@ -10631,20 +11226,17 @@ void paint_rescue_media_page(
       state.small_font);
 }
 
-void paint_non_clone_page(
-    const AppState& state,
-    HDC dc,
-    const RECT& client) {
-  const bool full_height_card =
-      state.page == Page::boot_repair ||
-      state.page == Page::diagnostics;
-  const RECT card{
-      286,
-      full_height_card ? 118 : 206,
-      client.right - 36,
-      client.bottom - 92};
-  fill_rounded_rect(dc, card, kCard, kBorder);
+struct NonClonePageCopy final {
+  std::wstring title;
+  std::wstring body;
+};
 
+NonClonePageCopy build_non_clone_page_copy(
+    const AppState& state, const RECT& client) {
+  const bool english = state.language == ytec::windowsapp::UiLanguage::english;
+  const auto copy_text = [english](const wchar_t* japanese, const wchar_t* translated) {
+    return english ? translated : japanese;
+  };
   std::wstring title;
   std::wstring body;
   const auto selected_create_verification =
@@ -10658,34 +11250,44 @@ void paint_non_clone_page(
           ytec::windowsapp::WindowsTransferModeChoice::shrink;
   switch (state.page) {
     case Page::create_image:
-      title = L"オンライン・イメージバックアップ";
+      title = copy_text(L"オンライン・イメージバックアップ", L"Online Image Backup");
       if (state.backup_running.load()) {
         body = selected_image_rescue_mode(state)
-            ? L"既に保護されたデータディスクを所有一時領域へ救出しています。封印済み一時領域だけから単一 .tsumugi を作成し、選択済み検証・一時領域破棄・保存先再識別後だけ完成名を確定します。"
-            : L"同一VSS Snapshot Setから単一 .tsumugi を作成しています。各書込み読戻し、認証・Hash、最終メタデータ検証、BackupCompleteとSnapshot削除後だけ最終ファイル名へ確定します。";
+            ? copy_text(L"既に保護されたデータディスクを所有一時領域へ救出しています。封印済み一時領域だけから単一 .tsumugi を作成し、選択済み検証・一時領域破棄・保存先再識別後だけ完成名を確定します。",
+                L"Rescuing an already protected data disk into an owned staging area. The single .tsumugi file is built only from sealed staging data. Its final name is published only after the selected verification, staging disposal and destination re-identification.")
+            : copy_text(L"同一VSS Snapshot Setから単一 .tsumugi を作成しています。各書込み読戻し、認証・Hash、最終メタデータ検証、BackupCompleteとSnapshot削除後だけ最終ファイル名へ確定します。",
+                L"Creating a single .tsumugi image from one VSS Snapshot Set. The final name is published only after write/read-back checks, authentication and hashes, final metadata verification, BackupComplete and snapshot deletion.");
         body += selected_create_verification ==
                 ytec::imageformat::TsumugiCreateVerificationMode::complete
-            ? L"\n\n完全検証: 完成前の追加全走査も実行します。"
-            : L"\n\n高速検証: 完成前の追加全走査だけを省略します。";
-        body += L"\n\n完了結果が表示されるまで、このアプリを終了しないでください。";
+            ? copy_text(L"\n\n完全検証: 完成前の追加全走査も実行します。",
+                L"\n\nComplete verification: also perform an extra full scan before publishing.")
+            : copy_text(L"\n\n高速検証: 完成前の追加全走査だけを省略します。",
+                L"\n\nFast verification: skip only the extra full scan before publishing.");
+        body += copy_text(L"\n\n完了結果が表示されるまで、このアプリを終了しないでください。",
+            L"\n\nKeep the application open until the final result is displayed.");
       } else {
         body = !selected_image_transfer_mode.has_value()
-            ? L"動作モードを安全に識別できません。画面を切り替えてから選び直してください。"
+            ? copy_text(L"動作モードを安全に識別できません。画面を切り替えてから選び直してください。",
+                L"The operating mode could not be identified safely. Switch pages, then select the mode again.")
             : selected_image_rescue_mode(state)
             ? current_windows_data_rescue_image_selection_message(state) +
-                  L"\n\n稼働中Windowsのシステムディスクは対象外です。欠損ゼロでも結果分類は救出のままです。"
+                  copy_text(L"\n\n稼働中Windowsのシステムディスクは対象外です。欠損ゼロでも結果分類は救出のままです。",
+                      L"\n\nThe running Windows system disk is excluded. The result remains classified as a rescue even when no data is missing.")
             : selected_image_shrink
-            ? L"NTFS領域を同一VSS Snapshot SetからWIMへ取り込み、静的システム領域をexact RAWで保持する単一 .tsumugi を作成します。\n\n現在のWindows直接縮小作成は、BitLocker・exFAT・FAT32の内容領域を開始前に拒否します。縮小復元は安全なオフライン配置Adapterの完成まで停止します。"
-            : L"VSSで整合したSnapshotを作成し、保存先の空き容量と同一ディスク誤指定を確認してから単一 .tsumugi を作成します。\n\nWindowsディスクとNTFSデータ専用ディスクに対応し、アプリはコピー元へ直接書き込まず、既存ファイルも上書きしません。";
-        body += L"\n\n現在の作成後検証: " +
+            ? copy_text(L"NTFS領域を同一VSS Snapshot SetからWIMへ取り込み、静的システム領域をexact RAWで保持する単一 .tsumugi を作成します。\n\n現在のWindows直接縮小作成は、BitLocker・exFAT・FAT32の内容領域を開始前に拒否します。縮小復元はイメージの完全検証後、保存先・復元先とは別の第三ローカルディスク上の作業領域・checkpoint・logと、対象配置を安全に確認できた場合だけ開始します。",
+                L"Create one .tsumugi image by capturing NTFS content into WIM from the same VSS Snapshot Set and preserving static system areas as exact RAW data.\n\nWindows shrink-image creation currently rejects BitLocker, exFAT and FAT32 content areas before starting. Shrink restore starts only after complete image verification and safe checks of the target layout, staging, checkpoint and log on a third local disk, separate from both the image and destination disks.")
+            : copy_text(L"VSSで整合したSnapshotを作成し、保存先の空き容量と同一ディスク誤指定を確認してから単一 .tsumugi を作成します。\n\nWindowsディスクとNTFSデータ専用ディスクに対応し、アプリはコピー元へ直接書き込まず、既存ファイルも上書きしません。",
+                L"Create a single .tsumugi image from a consistent VSS snapshot after checking destination free space and preventing a same-disk destination.\n\nSupports Windows disks and NTFS data-only disks. The application does not write directly to the source or overwrite existing files.");
+        body += copy_text(L"\n\n現在の作成後検証: ", L"\n\nCurrent post-creation verification: ") +
             std::wstring(image_create_verification_mode_label(
-                selected_create_verification));
+                selected_create_verification, state.language));
         body +=
-            L"\n\nEXE隣dataとその配下は.tsumugi／隣接.partialの保存先に使用できません。";
+            copy_text(L"\n\nEXE隣dataとその配下は.tsumugi／隣接.partialの保存先に使用できません。",
+                L"\n\nThe data folder beside the EXE and its descendants cannot be used for .tsumugi files or their adjacent .partial files.");
       }
       break;
-    case Page::restore_image:
-      title = L"イメージから復元";
+    case Page::restore_image: {
+      title = english ? L"Restore Image" : L"イメージから復元";
       if (state.restore_running.load()) {
         const auto observed = state.restore_progress.value_or(
             ytec::clonecore::DiskOperationProgress{
@@ -10694,31 +11296,39 @@ void paint_non_clone_page(
             });
         const auto progress =
             ytec::windowsapp::build_online_image_progress_view(
-                observed, state.restore_elapsed);
+                observed, state.restore_elapsed,ytec::windowsapp::TransferProgressOperation::image_restore,state.language);
+        const bool restore_english=state.language==ytec::windowsapp::UiLanguage::english;
+        title=restore_english?L"Restore Image":L"イメージから復元";
         body =
-            L"完全検証済み .tsumugi から直接復元しています。\n\n"
-            L"段階: " + progress.stage_label +
+            std::wstring(restore_english?L"Restoring from a completely verified .tsumugi image.\n\nStage: ":
+              L"完全検証済み .tsumugi から直接復元しています。\n\n段階: ") + progress.stage_label +
             L" / " + progress.percentage_label +
-            L"\n読込: " + progress.read_label +
-            L" / 書込: " + progress.write_label +
-            L" / 読戻し検証: " + progress.verified_label +
-            L"\n経過: " + progress.elapsed_label +
-            L" / 残り: " + progress.remaining_label +
+            (restore_english?L"\nRead: ":L"\n読込: ") + progress.read_label +
+            (restore_english?L" / Written: ":L" / 書込: ") + progress.write_label +
+            (restore_english?L" / Verified: ":L" / 読戻し検証: ") + progress.verified_label +
+            (restore_english?L"\nElapsed: ":L"\n経過: ") + progress.elapsed_label +
+            (restore_english?L" / Remaining: ":L" / 残り: ") + progress.remaining_label +
             (state.restore_cancel_requested.load()
-                 ? L"\n\n安全な境界での停止を待っています。"
+                 ? (restore_english?L"\n\nWaiting for a safe stop boundary.":L"\n\n安全な境界での停止を待っています。")
                  : progress.cancellation_allowed
-                       ? L"\n\n安全な境界では取消できます。"
-                       : L"\n\n最終レイアウト確定中は取消できません。") +
-            L"\n復元先は処理後もオフラインのまま保持します。";
+                       ? (restore_english?L"\n\nYou can cancel at a safe boundary.":L"\n\n安全な境界では取消できます。")
+                       : (restore_english?L"\n\nCancellation is unavailable while finalizing the layout.":L"\n\n最終レイアウト確定中は取消できません。")) +
+            (restore_english?L"\nThe destination remains offline after the operation.":L"\n復元先は処理後もオフラインのまま保持します。");
       } else if (state.restore_preflight_running.load()) {
-        body =
+        body = english
+            ? L"Completely verifying the selected .tsumugi image in read-only mode.\n\n"
+              L"Checking every chunk, the entire container, the authenticated manifest and restore layout. This step does not write to the destination disk."
+            :
             L"選択した .tsumugi イメージを読み取り専用で完全検証しています。\n\n"
-            L"全チャンク、コンテナ全体、認証済みマニフェストと復元構成を照合します。この処理では復元先ディスクを開きません。";
+            L"全チャンク、コンテナ全体、認証済みマニフェストと復元構成を照合します。この処理では復元先ディスクへ書き込みません。";
       } else if (state.restore_preflight.has_value()) {
         const auto& report = state.restore_preflight.value();
         const bool shrink =
             report.manifest.mode ==
             ytec::imageformat::TsumugiManifestMode::shrink;
+        const bool rescue =
+            report.manifest.mode ==
+            ytec::imageformat::TsumugiManifestMode::rescue;
         const bool gpt =
             report.manifest.partition_style ==
             ytec::imageformat::TsumugiManifestPartitionStyle::gpt;
@@ -10729,40 +11339,54 @@ void paint_non_clone_page(
                      source_contains_windows)) != 0U;
         const std::wstring boot_text = contains_windows
             ? (gpt ? L"UEFI" : L"Legacy BIOS")
-            : L"起動領域なし（データ専用）";
+            : (english ? L"No boot partitions (data only)" : L"起動領域なし（データ専用）");
         const std::size_t payload_count =
             static_cast<std::size_t>(report.header.chunk_count);
         body =
-            std::wstring(
-                L"イメージの完全検証に合格しました。\n"
-                L"モード: ") +
-            (shrink ? L"縮小移行モード" : L"通常モード") +
-            L"\n"
-            L"コピー元容量: " +
+            std::wstring(english
+                ? L"Complete image verification passed.\nMode: "
+                : L"イメージの完全検証に合格しました。\nモード: ") +
+            (rescue ? (english ? L"Rescue" : L"救出モード")
+                    : shrink ? (english ? L"Shrink migration" : L"縮小移行モード")
+                             : (english ? L"Exact restore" : L"通常モード")) +
+            (english ? L"\nSource disk capacity: " : L"\nコピー元容量: ") +
             format_bytes(report.header.source_disk_size) +
-            L"\n形式: " + (gpt ? L"GPT" : L"MBR") +
+            (english ? L"\nLayout: " : L"\n形式: ") + (gpt ? L"GPT" : L"MBR") +
             L" / " + boot_text +
-            L"\n構成: パーティション " +
+            (english ? L"\nPartitions: " : L"\n構成: パーティション ") +
             std::to_wstring(report.manifest.partitions.size()) +
-            L" / チャンク " + std::to_wstring(payload_count) +
-            (report.encrypted ? L" / 暗号化あり" : L" / 暗号化なし") +
-            (report.partial_loss ? L" / 一部欠損" : L"");
+            (english ? L" / Chunks: " : L" / チャンク ") + std::to_wstring(payload_count) +
+            (report.encrypted ? (english ? L" / Encrypted" : L" / 暗号化あり")
+                              : (english ? L" / Unencrypted" : L" / 暗号化なし")) +
+            (report.partial_loss ? (english ? L" / Partial loss" : L" / 一部欠損") : L"");
       } else {
-        body =
+        body = english
+            ? L"Verify the entire .tsumugi image in read-only mode before restoring.\n\n"
+              L"Identify exact, shrink and rescue images in the same single-file format, for Windows or data disks.\n\n"
+              L"After verification, select the destination and review the restore safety checks. No destination writes are authorized until the final uppercase OK confirmation.\n\n"
+              L"Verification includes SHA-256 for the entire container and chunk data, internal structure and capacity bounds. Special links, network files and direct device paths are rejected."
+            :
             L".tsumugiイメージが壊れていないか、"
             L"最初から最後まで読み取り専用で確認します。\n\n"
             L"通常・縮小・救出を同じ単一ファイル形式として識別し、"
             L"Windowsディスクとデータ専用ディスクを復元できます。\n\n"
             L"合格後は復元先を選び、直接復元の安全条件を確認します。"
-            L"最終確認で大文字OKが一致するまで復元先ディスクを開きません。\n\n"
+            L"最終確認で大文字OKが一致するまで復元先への書き込みを許可しません。\n\n"
             L"全体と分割データのSHA-256、内部構成、容量境界も検査し、"
             L"特殊なリンク、ネットワーク上のファイル、"
             L"デバイス直指定は安全側に拒否します。";
       }
       break;
+    }
     case Page::boot_repair:
-      title = L"Windowsの起動だけを直す";
-      body =
+      title = copy_text(L"Windowsの起動だけを直す", L"Repair Windows Boot Only");
+      body = english
+          ? L"Diagnose and rebuild damaged Windows boot information (BCD) without cloning or restoring.\n\n"
+            L"1. Create a rescue ISO or USB on this PC.\n"
+            L"2. Boot the affected PC from that media.\n"
+            L"3. Select Repair Boot, review the target, then proceed.\n\n"
+            L"UEFI/GPT and legacy BIOS/MBR are detected automatically. Only Microsoft-signed BCDBoot is used. Partitions are not automatically created, moved or formatted."
+          :
           L"クローンや復元をせず、壊れたWindowsの起動情報（BCD）だけを"
           L"診断・再構築できます。\n\n"
           L"1. このPCでレスキューISOまたはUSBを作る\n"
@@ -10773,9 +11397,11 @@ void paint_non_clone_page(
           L"パーティションの作成・移動・フォーマットは自動実行しません。";
       break;
     case Page::rescue_media:
-      title = L"レスキューUSB／ISO作成";
+      title = copy_text(L"レスキューUSB／ISO作成", L"Create Rescue USB / ISO");
       if (state.media_preflight_running.load()) {
-        body =
+        body = english
+            ? L"Inspecting Microsoft ADK, WinPE Add-on, Microsoft signatures, versions and required updates in read-only mode.\n\nNo WIM, ISO or USB is created, and no UAC elevation is requested by this check."
+            :
             L"Microsoft ADK、WinPE Add-on、Microsoft署名、"
             L"バージョン、必須更新を読み取り専用で確認しています。\n\n"
             L"この操作ではWIM、ISO、USBを作成せず、"
@@ -10784,7 +11410,9 @@ void paint_non_clone_page(
         body = state.media_preflight->status + L"\n\n" +
                state.media_preflight->screen_details;
       } else {
-        body =
+        body = english
+            ? L"Inspect Microsoft ADK and WinPE Add-on on this PC in read-only mode.\n\nMicrosoft EXE, DLL, WIM and ISO files are not bundled in the repository or distribution. This check changes no files and requests no UAC elevation.\n\nActual ISO / USB creation is performed later, together with the checks that require elevation."
+            :
             L"Microsoft ADKとWinPE Add-onをこのPC上で"
             L"読み取り専用診断します。\n\n"
             L"Microsoft製EXE、DLL、WIM、ISOはリポジトリや"
@@ -10795,39 +11423,47 @@ void paint_non_clone_page(
       }
       break;
     case Page::diagnostics:
-      title = L"PCとディスクの安全診断";
+      title = copy_text(L"PCとディスクの安全診断", L"PC and Disk Safety Diagnostics");
       body =
           (state.elevated
-               ? L"現在は管理者権限で起動しています。"
-               : L"現在は標準権限で起動しています。") +
+               ? copy_text(L"現在は管理者権限で起動しています。", L"Running with administrator privileges.")
+               : copy_text(L"現在は標準権限で起動しています。", L"Running with standard-user privileges.")) +
           std::wstring(
-              L" この画面と「診断情報を更新」はディスクへ書き込みません。");
+              copy_text(L" この画面と「診断情報を更新」はディスクへ書き込みません。",
+                  L" This page and Reload do not write to disks."));
       if (state.startup_data_policy.diagnostic_only()) {
         body +=
-            L"\n\n【診断専用モード】EXE隣のdataを安全に書込み確認できないため、クローン、イメージ作成・復元、USB／ISO作成を停止しています。AppDataへは退避しません。";
+            copy_text(L"\n\n【診断専用モード】EXE隣のdataを安全に書込み確認できないため、クローン、イメージ作成・復元、USB／ISO作成を停止しています。AppDataへは退避しません。",
+                L"\n\n[Diagnostics only] The data folder beside the EXE could not be verified as safely writable. Cloning, image creation / restore and USB / ISO creation are blocked. AppData is not used as a fallback.");
         if (!state.startup_data_policy.diagnostic.empty()) {
-          body += L"\n理由: " +
-                  state.startup_data_policy.diagnostic;
+          body += std::wstring(copy_text(L"\n理由: ", L"\nReason: ")) +
+              ytec::windowsapp::format_startup_data_reason(state.startup_data_policy,
+                  state.startup_log_isolation_reason,state.language);
         }
       } else if (
           state.startup_data_policy.intentionally_ram_isolated()) {
         body +=
-            L"\n\n保存基盤: 診断ログはbounded RAM内だけに保持（EXE隣dataへ書き込まず、AppDataへも退避しません）";
+            copy_text(L"\n\n保存基盤: 診断ログはbounded RAM内だけに保持（EXE隣dataへ書き込まず、AppDataへも退避しません）",
+                L"\n\nStorage: diagnostic logs are kept only in bounded RAM. Neither the data folder beside the EXE nor AppData is written.");
         if (!state.startup_data_policy.diagnostic.empty()) {
-          body += L"\n理由: " + state.startup_data_policy.diagnostic;
+          body += std::wstring(copy_text(L"\n理由: ", L"\nReason: ")) +
+              ytec::windowsapp::format_startup_data_reason(state.startup_data_policy,
+                  state.startup_log_isolation_reason,state.language);
         }
       } else {
         body +=
-            L"\n\n保存基盤: EXE隣dataの書込み・flush・読戻し・削除確認に合格";
+            copy_text(L"\n\n保存基盤: EXE隣dataの書込み・flush・読戻し・削除確認に合格",
+                L"\n\nStorage: write, flush, read-back and deletion checks passed for the data folder beside the EXE.");
       }
       if (state.inventory_loading.load()) {
-        body += L"\n\nディスクを読み取り専用で確認しています…";
+        body += copy_text(L"\n\nディスクを読み取り専用で確認しています…",
+            L"\n\nInspecting disks in read-only mode…");
       } else if (state.inventory.has_value()) {
         body +=
-            L"\n\n検出: " +
+            std::wstring(copy_text(L"\n\n検出: ", L"\n\nDisks detected: ")) +
             std::to_wstring(state.inventory->disks.size()) +
-            L" 台　注意: " +
-            std::to_wstring(state.inventory->issues.size()) + L" 件";
+            copy_text(L" 台　注意: ", L" / Issues: ") +
+            std::to_wstring(state.inventory->issues.size()) + (english ? L"" : L" 件");
         constexpr std::size_t kMaximumVisibleDisks = 5U;
         const std::size_t count =
             (std::min)(
@@ -10835,30 +11471,31 @@ void paint_non_clone_page(
         for (std::size_t index = 0; index < count; ++index) {
           const auto& disk = state.inventory->disks[index];
           body +=
-              L"\n• ディスク " +
+              std::wstring(copy_text(L"\n• ディスク ", L"\n• Disk ")) +
               std::to_wstring(disk.disk_number) + L"　" +
-              (disk.model.empty() ? L"モデル不明" : disk.model) +
+              (disk.model.empty() ? copy_text(L"モデル不明", L"Unknown model") : disk.model) +
               L"　" + format_bytes(disk.size_bytes) + L"　" +
-              partition_style_text(disk.partition_style) + L" / " +
-              (disk.bus_type.empty() ? L"Bus不明" : disk.bus_type) +
-              L"　パーティション " +
+              partition_style_text(disk.partition_style, state.language) + L" / " +
+              (disk.bus_type.empty() ? copy_text(L"Bus不明", L"Unknown bus") : disk.bus_type) +
+              copy_text(L"　パーティション ", L" / Partitions: ") +
               std::to_wstring(disk.partitions.size()) +
               (disk.is_system_disk ? L"　[Windows]" : L"") +
-              L"　" + disk_health_summary(disk);
+              L"　" + disk_health_summary(disk, state.language);
         }
         if (state.inventory->disks.size() > count) {
           body +=
-              L"\n• ほか " +
+              std::wstring(copy_text(L"\n• ほか ", L"\n• Other disks: ")) +
               std::to_wstring(
                   state.inventory->disks.size() - count) +
-              L" 台";
+              (english ? L"" : L" 台");
         }
       } else {
-        body += L"\n\nディスク情報はまだ取得できていません。";
+        body += copy_text(L"\n\nディスク情報はまだ取得できていません。",
+            L"\n\nDisk information is not available yet.");
       }
-      if (!state.inventory_error.empty()) {
+      if (state.inventory_error.has_value()) {
         body +=
-            L"\n\n最新の列挙エラー:\n" + state.inventory_error;
+            std::wstring(copy_text(L"\n\n最新の列挙エラー:\n", L"\n\nLatest inventory error:\n")) + inventory_error_text(state);
       }
       if (!state.log_path.empty()) {
         const std::size_t log_name_separator =
@@ -10868,74 +11505,87 @@ void paint_non_clone_page(
                 ? state.log_path
                 : state.log_path.substr(log_name_separator + 1U);
         body +=
-            L"\n\n診断ログ（UTF-8／アプリ実行中も閲覧可能）\n"
-            L"保存先: アプリと同じフォルダーの「data\\logs」\n"
-            L"ログ名: " +
+            std::wstring(copy_text(L"\n\n診断ログ（UTF-8／アプリ実行中も閲覧可能）\n"
+                L"保存先: アプリと同じフォルダーの「data\\logs」\nログ名: ",
+                L"\n\nDiagnostic log (UTF-8, readable while the app is running)\n"
+                L"Location: data\\logs beside the application\nLog name: ")) +
             log_name;
       } else if (!state.log_error.empty()) {
         body +=
-            L"\n\n診断ログを作成できませんでした:\n" +
-            state.log_error;
+            std::wstring(copy_text(L"\n\n診断ログを作成できませんでした:\n",
+                L"\n\nThe diagnostic log could not be created:\n")) +
+            ytec::windowsapp::format_startup_data_reason(state.startup_data_policy,
+                state.startup_log_isolation_reason,state.language);
       }
       body +=
-          L"\n\n安全ガイドは下の「安全ガイド」から、いつでも再表示できます。";
-      if (!state.first_run_guidance_status.empty()) {
-        body += L"\n" + state.first_run_guidance_status;
+          copy_text(L"\n\n安全ガイドは下の「安全ガイド」から、いつでも再表示できます。",
+              L"\n\nOpen Safety Guide below to review the safety guidance at any time.");
+      if (state.first_run_guidance_status != ytec::windowsapp::FirstRunGuidanceUiStatus::none) {
+        body += L"\n" + ytec::windowsapp::format_first_run_guidance_status(
+            state.first_run_guidance_status,state.first_run_guidance_native_code,state.language);
+        if (state.first_run_guidance_error.has_value()) {
+          body += L"\n" + format_error_message(*state.first_run_guidance_error,state.language);
+        }
       }
       body +=
-          L"\n\n「サポートZIP保存」は製品ログを追加マスクし、"
+          copy_text(L"\n\n「サポートZIP保存」は製品ログを追加マスクし、"
           L"含有ファイル名・マスク後サイズ・選外件数を事前表示します。"
-          L"明示確認後に選択したローカル先へ保存するだけで、自動送信しません。";
+          L"明示確認後に選択したローカル先へ保存するだけで、自動送信しません。",
+              L"\n\nSave Support ZIP applies additional masking to product logs and previews included file names, masked sizes and excluded counts. After explicit confirmation, it saves only to your chosen local destination. Nothing is sent automatically.");
       if (!state.support_zip_status.empty()) {
-        body += L"\nサポートZIP: " + state.support_zip_status;
+        body += copy_text(L"\nサポートZIP: ", L"\nSupport ZIP: ") + state.support_zip_status;
       }
       if (!state.support_zip_error.empty()) {
-        body += L"\nサポートZIP状態: 作成失敗（詳細は再試行時の画面に表示）";
+        body += copy_text(L"\nサポートZIP状態: 作成失敗（詳細は再試行時の画面に表示）",
+            L"\nSupport ZIP: creation failed (details are shown when you retry).");
       }
       if (state.support_zip_report.has_value()) {
         body +=
-            L"\nサポートZIP状態: ローカル保存・完全検証済み（" +
+            std::wstring(copy_text(L"\nサポートZIP状態: ローカル保存・完全検証済み（",
+                L"\nSupport ZIP: saved locally and completely verified (")) +
             std::to_wstring(state.support_zip_report->entries.size()) +
-            L"件／" +
+            copy_text(L"件／", L" entries / ") +
             format_bytes(state.support_zip_report->archive_size_bytes) +
-            L"）";
+            copy_text(L"）", L")");
       }
       body +=
-          L"\n\n「換装後チェック」は、換装後にこのWindowsで起動した状態を"
+          copy_text(L"\n\n「換装後チェック」は、換装後にこのWindowsで起動した状態を"
           L"読取り専用で確認します。起動ディスク構成、BCD、WinRE、"
           L"BitLocker、ファイルシステム、SMART／NVMe状態を確認しますが、"
-          L"換装前の起動成功を遡って保証するものではありません。";
+          L"換装前の起動成功を遡って保証するものではありません。",
+              L"\n\nMigration Check inspects this running Windows after drive replacement in read-only mode: boot-disk layout, BCD, WinRE, BitLocker, file systems and SMART / NVMe health. It does not retroactively guarantee boot success before replacement.");
       if (state.post_migration_check_running.load()) {
-        body += L"\n換装後チェック状態: 読取り専用で確認中…";
+        body += copy_text(L"\n換装後チェック状態: 読取り専用で確認中…", L"\nMigration check: inspecting in read-only mode…");
       } else if (state.post_migration_check_report.has_value()) {
-        body += L"\n換装後チェック状態: 完了（詳細は完了時の結果画面を参照）";
+        body += copy_text(L"\n換装後チェック状態: 完了（詳細は完了時の結果画面を参照）", L"\nMigration check: complete (see the result dialog for details).");
       } else if (!state.post_migration_check_error.empty()) {
-        body += L"\n換装後チェック状態: 確認失敗（詳細は再試行時の画面に表示）";
+        body += copy_text(L"\n換装後チェック状態: 確認失敗（詳細は再試行時の画面に表示）", L"\nMigration check: failed (details are shown when you retry).");
       }
       body +=
-          L"\n\n更新確認は自動実行しません。「更新を確認」を押した場合だけ、"
+          copy_text(L"\n\n更新確認は自動実行しません。「更新を確認」を押した場合だけ、"
           L"固定Y-TEC HTTPSへ16KiB以下の更新情報を問い合わせます。"
-          L"更新ファイルの自動ダウンロードや自動実行は行いません。";
+          L"更新ファイルの自動ダウンロードや自動実行は行いません。",
+              L"\n\nUpdates are never checked automatically. Only Check for Updates contacts the fixed Y-TEC HTTPS endpoint for at most 16 KiB of update information. Update files are not automatically downloaded or executed.");
       if (state.manual_update_running.load()) {
-        body += L"\n更新状態: 利用者操作による確認中…";
+        body += copy_text(L"\n更新状態: 利用者操作による確認中…", L"\nUpdate status: checking at your request…");
       } else if (state.manual_update_report.has_value()) {
         const auto& update = state.manual_update_report.value();
-        body += L"\n更新状態: ";
+        body += copy_text(L"\n更新状態: ", L"\nUpdate status: ");
         switch (update.disposition) {
           case ytec::windowsapp::ManualUpdateDisposition::update_available:
-            body += L"新しい版 " +
+            body += std::wstring(copy_text(L"新しい版 ", L"New version ")) +
                     widen_ascii(update.manifest.latest_version) +
-                    L" を確認";
+                    copy_text(L" を確認", L" is available.");
             break;
           case ytec::windowsapp::ManualUpdateDisposition::up_to_date:
-            body += L"現在の版が最新";
+            body += copy_text(L"現在の版が最新", L"This version is up to date.");
             break;
           case ytec::windowsapp::ManualUpdateDisposition::local_version_newer:
-            body += L"この公開前検証候補は公開情報より新しい版";
+            body += copy_text(L"この公開前検証候補は公開情報より新しい版", L"This pre-release candidate is newer than the published version.");
             break;
         }
       } else if (!state.manual_update_error.empty()) {
-        body += L"\n更新状態: 確認失敗（詳細は再試行時の画面に表示）";
+        body += copy_text(L"\n更新状態: 確認失敗（詳細は再試行時の画面に表示）", L"\nUpdate status: check failed (details are shown when you retry).");
       }
       break;
     case Page::clone:
@@ -10943,50 +11593,98 @@ void paint_non_clone_page(
   }
 
   const bool compact_height = client.bottom < 600;
-  if (compact_height && state.page == Page::diagnostics) {
-    body = state.elevated
-        ? L"管理者権限／診断情報の更新は読み取り専用"
-        : L"標準権限／診断情報の更新は読み取り専用";
-    body += state.startup_data_policy.diagnostic_only()
-        ? L"\n保存基盤: 診断専用（AppDataへ退避しません）"
-        : state.startup_data_policy.intentionally_ram_isolated()
-              ? L"\n保存基盤: bounded RAM（AppDataへ退避しません）"
-              : L"\n保存基盤: EXE隣dataの読戻し確認済み";
-    if (state.inventory_loading.load()) {
-      body += L"\nディスク: 読み取り専用で確認中…";
-    } else if (state.inventory.has_value()) {
-      body += L"\nディスク: " +
-          std::to_wstring(state.inventory->disks.size()) + L"台／注意 " +
-          std::to_wstring(state.inventory->issues.size()) + L"件";
-    } else {
-      body += L"\nディスク: 未取得";
-    }
-    body +=
-        L"\nサポートZIP: 含有名・追加マスク後サイズ・選外件数を事前表示し、ローカル保存だけ（自動送信なし）";
-    if (!state.support_zip_status.empty()) {
-      body += L"\n状態: " + state.support_zip_status;
-    } else if (state.support_zip_report.has_value()) {
-      body += L"\n状態: 完全検証済み";
-    }
-    body +=
-        L"\n更新確認: 利用者が押した時だけ固定Y-TEC HTTPSへ接続";
-    body += state.post_migration_check_running.load()
-        ? L"\n換装後チェック: 読取り専用で確認中…"
-        : state.post_migration_check_report.has_value()
-              ? L"\n換装後チェック: 完了（換装前の起動成功は保証しません）"
-              : !state.post_migration_check_error.empty()
-                    ? L"\n換装後チェック: 確認失敗"
-                    : L"\n換装後チェック: 未実施（換装前の起動成功は保証しません）";
-  } else if (compact_height && state.page == Page::boot_repair) {
+  if (compact_height && state.page == Page::restore_image &&
+      !state.restore_preflight.has_value() &&
+      !state.restore_preflight_running.load() && !state.restore_running.load()) {
+    body = state.language == ytec::windowsapp::UiLanguage::english
+        ? L"Verify the entire .tsumugi image read-only before restoring.\n"
+          L"Exact, shrink and rescue images support Windows or data disks.\n\n"
+          L"Check container/chunk SHA-256, structure and capacity bounds.\n"
+          L"Reject special links, network files and direct device paths.\n\n"
+          L"Review the destination after verification. No writes are allowed\n"
+          L"until the final uppercase OK confirmation matches."
+        : L"選択した .tsumugi を全量・読み取り専用で検証します。\n"
+          L"通常・縮小・救出、Windows／データ専用ディスクに対応。\n\n"
+          L"全体と分割データのSHA-256、内部構成、容量境界を検査。\n"
+          L"特殊なリンク、ネットワーク、デバイス直指定は拒否します。\n\n"
+          L"検証後に復元先と安全条件を確認します。\n"
+          L"最終確認で大文字「OK」が一致するまで書き込みません。";
+  }
+  if (compact_height && state.page == Page::boot_repair) {
     for (std::size_t separator = body.find(L"\n\n");
          separator != std::wstring::npos;
          separator = body.find(L"\n\n")) {
       body.replace(separator, 2, L"\n");
     }
   }
+  return {std::move(title), std::move(body)};
+}
 
+int required_work_height(const AppState& state, const RECT& client) {
+  if (state.page == Page::clone) {
+    return !state.clone_running.load() && state.clone_details_expanded ? 800 : 720;
+  }
+  if (state.page == Page::rescue_media ||
+      (state.page == Page::create_image && state.backup_running.load())) {
+    return 720;
+  }
+  RECT measured{0, 0, (std::max)(1L, client.right - 374), 0};
+  RECT copy_client = client;
+  copy_client.bottom = (std::max)(720L, client.bottom);
+  const auto copy = build_non_clone_page_copy(state, copy_client);
+  const HDC dc = GetDC(state.window);
+  if (dc == nullptr) {
+    return (std::max)(720, state.work_required_height);
+  }
+  const bool restore_selection = state.page == Page::restore_image &&
+      state.restore_preflight.has_value() && !state.restore_running.load();
+  const HFONT font = state.page == Page::diagnostics || restore_selection
+      ? state.small_font : state.body_font;
+  const auto previous = SelectObject(dc, font);
+  DrawTextW(dc, copy.body.c_str(), static_cast<int>(copy.body.size()),
+      &measured, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+  SelectObject(dc, previous);
+  ReleaseDC(state.window, dc);
+  const int card_top = state.page == Page::diagnostics || state.page == Page::boot_repair
+      ? 118 : 206;
+  const int body_top = card_top + (state.page == Page::create_image ? 116 : 75);
+  const int reserved_bottom = restore_selection ? 82 + 230 : 82 + 24;
+  return (std::max)(720, body_top + static_cast<int>(measured.bottom) + reserved_bottom);
+}
+
+void paint_non_clone_page(
+    const AppState& state,
+    HDC dc,
+    const RECT& client) {
+  const bool full_height_card =
+      state.page == Page::boot_repair ||
+      state.page == Page::diagnostics;
+  const RECT card{
+      286,
+      full_height_card ? 118 : 206,
+      client.right - 36,
+      client.bottom - 82};
+  fill_rounded_rect(dc, card, kCard, kBorder);
+
+  const COLORREF role = state.page == Page::restore_image || state.page == Page::boot_repair
+      ? kWarning : kTsumugiBlue;
+  const RECT rail{card.left + 5, card.top, card.right - 5, card.top + 3};
+  const HBRUSH rail_brush = CreateSolidBrush(role);
+  FillRect(dc, &rail, rail_brush);
+  DeleteObject(rail_brush);
+  const auto copy = build_non_clone_page_copy(state, client);
+  const auto& title = copy.title;
+  const auto& body = copy.body;
+  const bool compact_height = client.bottom < 600;
+  const auto page_icon = state.page == Page::create_image
+      ? ytec::uisupport::brand::Asset::create_image
+      : state.page == Page::restore_image ? ytec::uisupport::brand::Asset::restore_image
+      : state.page == Page::boot_repair ? ytec::uisupport::brand::Asset::boot_repair
+      : ytec::uisupport::brand::Asset::diagnostics;
+  static_cast<void>(ytec::uisupport::brand::draw_asset(dc,
+      RECT{card.left + 22, card.top + 20, card.left + 56, card.top + 54}, page_icon, kCard));
   RECT title_area{
-      card.left + 26, card.top + 20, card.right - 26, card.top + 58};
+      card.left + 68, card.top + 20, card.right - 26, card.top + 58};
   draw_text(
       dc,
       title,
@@ -11002,7 +11700,9 @@ void paint_non_clone_page(
         card.top + 80};
     draw_text(
         dc,
-        L"バックアップ元（Windows／データ専用ディスク・読み取り専用）",
+        state.language == ytec::windowsapp::UiLanguage::english
+            ? L"Source (Windows / data-only disk, read-only)"
+            : L"バックアップ元（Windows／データ専用ディスク・読み取り専用）",
         selector_label,
         kTsumugiBlue,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -11021,7 +11721,8 @@ void paint_non_clone_page(
                : compact_height ? 68 : 75),
       card.right - 26,
       state.page == Page::restore_image &&
-              state.restore_preflight.has_value()
+              state.restore_preflight.has_value() &&
+              !state.restore_running.load()
           ? card.bottom - 230
           : card.bottom - (compact_height ? 8 : 24)};
   draw_text(
@@ -11030,14 +11731,15 @@ void paint_non_clone_page(
       body_area,
       kMuted,
       DT_LEFT | DT_WORDBREAK,
-      client.bottom < 640 ||
+      client.bottom < 720 ||
               (state.page == Page::restore_image &&
                state.restore_preflight.has_value()) ||
               state.page == Page::diagnostics
           ? state.small_font
           : state.body_font);
   if (state.page == Page::restore_image &&
-      state.restore_preflight.has_value()) {
+      state.restore_preflight.has_value() &&
+      !state.restore_running.load()) {
     RECT source_selector_label{
         card.left + 26,
         card.bottom - 219,
@@ -11045,7 +11747,9 @@ void paint_non_clone_page(
         card.bottom - 196};
     draw_text(
         dc,
-        L"復元範囲（ディスク全体／画像内の個別パーティション）",
+        state.language == ytec::windowsapp::UiLanguage::english
+            ? L"Restore scope (whole disk / image partition)"
+            : L"復元範囲（ディスク全体／イメージ内の個別パーティション）",
         source_selector_label,
         kTsumugiBlue,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -11057,7 +11761,9 @@ void paint_non_clone_page(
         card.bottom - 132};
     draw_text(
         dc,
-        L"復元先ディスク（読み取り専用の基礎確認）",
+        state.language == ytec::windowsapp::UiLanguage::english
+            ? L"Destination disk (initial read-only checks)"
+            : L"復元先ディスク（読み取り専用の基礎確認）",
         disk_selector_label,
         kTsumugiBlue,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -11070,7 +11776,9 @@ void paint_non_clone_page(
           card.bottom - 68};
       draw_text(
           dc,
-          L"復元先（既存区画を上書き／未割当へ新規区画）",
+          state.language == ytec::windowsapp::UiLanguage::english
+              ? L"Destination (overwrite partition / create in unallocated space)"
+              : L"復元先（既存区画を上書き／未割当へ新規区画）",
           partition_selector_label,
           kWarning,
           DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -11083,12 +11791,16 @@ void paint_non_clone_page(
         card.bottom - 27,
         card.right - 26,
         card.bottom - 5};
+    const bool english = state.language == ytec::windowsapp::UiLanguage::english;
     const std::wstring status = state.restore_running.load()
         ? state.restore_cancel_requested.load()
-              ? L"● 安全な境界で停止し、復元先を未完成・オフラインに保護します。"
-              : L"● 完全検証後に書込み中。全書込みを読戻し、最後にパーティション表を確定します。"
+              ? (english ? L"● Stopping safely; the incomplete destination remains offline."
+                         : L"● 安全な境界で停止し、復元先を未完成・オフラインに保護します。")
+              : (english ? L"● Verifying and restoring; the partition table is finalized only after read-back checks."
+                         : L"● 検証と復元を実行中。読戻し検証後にパーティション表を確定します。")
         : target.ready_for_confirmation
-              ? L"● 読み取り専用確認済み。直接復元の安全確認へ進めます。"
+              ? (english ? L"● Read-only checks passed. Continue to the restore safety review."
+                         : L"● 読み取り専用確認済み。直接復元の安全確認へ進めます。")
               : L"● " + target.message;
     draw_text(
         dc,
@@ -11102,6 +11814,28 @@ void paint_non_clone_page(
   }
 }
 
+void paint_work_area(const AppState& state, HDC dc, const RECT& client) {
+  if (state.page == Page::clone ||
+      state.page == Page::restore_image ||
+      state.page == Page::rescue_media) {
+    paint_stepper(state, dc, client);
+  }
+  if (state.page == Page::clone) {
+    paint_disk_details(state, dc, client);
+    paint_clone_selection_guide(state, dc, client);
+    if (state.clone_running.load()) {
+      paint_progress_preview(state, dc, client);
+      paint_clone_safety(state, dc, client);
+    } else {
+      paint_clone_details(state, dc, client);
+    }
+  } else if (state.page == Page::rescue_media) {
+    paint_rescue_media_page(state, dc, client);
+  } else {
+    paint_non_clone_page(state, dc, client);
+  }
+}
+
 void paint_window(const AppState& state, HDC dc) {
   RECT client{};
   GetClientRect(state.window, &client);
@@ -11110,20 +11844,121 @@ void paint_window(const AppState& state, HDC dc) {
   DeleteObject(canvas);
   paint_sidebar(state, dc, client);
   paint_header(state, dc, client);
-  if (state.page == Page::clone ||
-      state.page == Page::restore_image ||
-      state.page == Page::rescue_media) {
-    paint_stepper(state, dc, client);
+  InvalidateRect(state.work_area, nullptr, FALSE);
+}
+
+void scroll_work_area(AppState& state, const int requested) {
+  const auto viewport = ytec::windowsapp::calculate_work_area_viewport(
+      [&state] { RECT client{}; GetClientRect(state.window, &client); return client.bottom; }(),
+      state.work_required_height, requested);
+  if (viewport.scroll == state.work_scroll) {
+    return;
   }
-  if (state.page == Page::clone) {
-    paint_disk_details(state, dc, client);
-    paint_progress_preview(state, dc, client);
-    paint_clone_safety(state, dc, client);
-  } else if (state.page == Page::rescue_media) {
-    paint_rescue_media_page(state, dc, client);
-  } else {
-    paint_non_clone_page(state, dc, client);
+  state.work_scroll = viewport.scroll;
+  layout_controls(state);
+  update_action_state(state);
+  InvalidateRect(state.work_area, nullptr, FALSE);
+}
+
+LRESULT CALLBACK work_control_proc(
+    HWND control, UINT message, WPARAM wparam, LPARAM lparam,
+    UINT_PTR subclass, DWORD_PTR data) {
+  auto& state = *reinterpret_cast<AppState*>(data);
+  if (message == WM_SETFOCUS) {
+    RECT bounds{};
+    GetWindowRect(control, &bounds);
+    MapWindowPoints(nullptr, state.work_area, reinterpret_cast<POINT*>(&bounds), 2U);
+    // Include the role/field label so focus never reveals an anonymous input.
+    const int top = bounds.top + 118 + state.work_scroll - 32;
+    const int bottom = bounds.bottom + 118 + state.work_scroll + 8;
+    scroll_work_area(state, ytec::windowsapp::reveal_work_area_control(
+        work_viewport(state), top, bottom));
+  } else if (message == WM_NCDESTROY) {
+    RemoveWindowSubclass(control, work_control_proc, subclass);
   }
+  return DefSubclassProc(control, message, wparam, lparam);
+}
+
+LRESULT CALLBACK work_area_proc(
+    HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (message == WM_NCCREATE) {
+    const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+    state = static_cast<AppState*>(create->lpCreateParams);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+  }
+  if (state == nullptr) {
+    return DefWindowProcW(window, message, wparam, lparam);
+  }
+  switch (message) {
+    case WM_COMMAND:
+    case WM_NOTIFY:
+    case WM_DRAWITEM:
+      return SendMessageW(state->window, message, wparam, lparam);
+    case WM_ERASEBKGND:
+      return TRUE;
+    case WM_VSCROLL: {
+      const auto viewport = work_viewport(*state);
+      int requested = viewport.scroll;
+      switch (LOWORD(wparam)) {
+        case SB_LINEUP: requested -= 32; break;
+        case SB_LINEDOWN: requested += 32; break;
+        case SB_PAGEUP: requested -= viewport.bottom - viewport.top; break;
+        case SB_PAGEDOWN: requested += viewport.bottom - viewport.top; break;
+        case SB_TOP: requested = 0; break;
+        case SB_BOTTOM: requested = viewport.maximum_scroll; break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: {
+          SCROLLINFO info{sizeof(SCROLLINFO)};
+          info.fMask = SIF_TRACKPOS;
+          if (GetScrollInfo(window, SB_VERT, &info)) {
+            requested = info.nTrackPos;
+          }
+          break;
+        }
+        default: return 0;
+      }
+      scroll_work_area(*state, requested);
+      return 0;
+    }
+    case WM_MOUSEWHEEL: {
+      state->wheel_remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+      const int steps = state->wheel_remainder / WHEEL_DELTA;
+      state->wheel_remainder %= WHEEL_DELTA;
+      UINT lines = 3U;
+      SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+      const auto viewport = work_viewport(*state);
+      const int amount = lines == WHEEL_PAGESCROLL
+          ? viewport.bottom - viewport.top
+          : static_cast<int>((std::min)(lines, 100U)) * 24;
+      scroll_work_area(*state, state->work_scroll - steps * amount);
+      return 0;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT paint{};
+      const HDC dc = BeginPaint(window, &paint);
+      RECT visible{};
+      GetClientRect(window, &visible);
+      const HDC buffer = CreateCompatibleDC(dc);
+      const HBITMAP bitmap = CreateCompatibleBitmap(
+          dc, (std::max)(1L, visible.right), (std::max)(1L, visible.bottom));
+      const auto previous = SelectObject(buffer, bitmap);
+      const HBRUSH canvas = CreateSolidBrush(kCanvas);
+      FillRect(buffer, &visible, canvas);
+      DeleteObject(canvas);
+      SetViewportOrgEx(buffer, -250, -118 - state->work_scroll, nullptr);
+      paint_work_area(*state, buffer, work_client(*state));
+      SetViewportOrgEx(buffer, 0, 0, nullptr);
+      BitBlt(dc, 0, 0, visible.right, visible.bottom, buffer, 0, 0, SRCCOPY);
+      SelectObject(buffer, previous);
+      DeleteObject(bitmap);
+      DeleteDC(buffer);
+      EndPaint(window, &paint);
+      return 0;
+    }
+    default: break;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
 }
 
 void draw_navigation_button(
@@ -11139,7 +11974,7 @@ void draw_navigation_button(
       static_cast<std::size_t>(state.page);
   const bool pressed = (item.itemState & ODS_SELECTED) != 0;
   const COLORREF fill =
-      pressed ? RGB(62, 77, 96)
+      pressed ? RGB(209, 223, 234)
               : selected ? kSidebarSelected : kSidebar;
   const HBRUSH brush = CreateSolidBrush(fill);
   FillRect(item.hDC, &item.rcItem, brush);
@@ -11151,20 +11986,83 @@ void draw_navigation_button(
     FillRect(item.hDC, &accent, accent_brush);
     DeleteObject(accent_brush);
   }
+  constexpr std::array<ytec::uisupport::brand::Asset, 6> icons{
+      ytec::uisupport::brand::Asset::clone,
+      ytec::uisupport::brand::Asset::create_image,
+      ytec::uisupport::brand::Asset::restore_image,
+      ytec::uisupport::brand::Asset::boot_repair,
+      ytec::uisupport::brand::Asset::rescue_media,
+      ytec::uisupport::brand::Asset::diagnostics};
+  const LONG center = (item.rcItem.top + item.rcItem.bottom) / 2;
+  static_cast<void>(ytec::uisupport::brand::draw_asset(item.hDC,
+      RECT{item.rcItem.left + 10, center - 14, item.rcItem.left + 38, center + 14},
+      icons[static_cast<std::size_t>(index)], fill));
   RECT text = item.rcItem;
-  text.left += 16;
+  text.left += 46;
   draw_text(
       item.hDC,
-      kNavigationLabels[static_cast<std::size_t>(index)],
+      localized_navigation_label(state, static_cast<std::size_t>(index)),
       text,
-      selected ? RGB(255, 255, 255) : RGB(190, 205, 216),
+      selected ? kTsumugiBlue : kInk,
       DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-      state.body_font);
+      state.small_font);
   if ((item.itemState & ODS_FOCUS) != 0) {
     RECT focus = item.rcItem;
     InflateRect(&focus, -6, -5);
     DrawFocusRect(item.hDC, &focus);
   }
+}
+
+LRESULT paint_action_button(
+    const AppState& state,
+    const NMCUSTOMDRAW& draw) {
+  HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+  if (SystemParametersInfoW(
+          SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0U) &&
+      (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0U) {
+    return CDRF_DODEFAULT;
+  }
+  if (draw.dwDrawStage != CDDS_PREPAINT) {
+    return CDRF_DODEFAULT;
+  }
+  const HWND button = draw.hdr.hwndFrom;
+  const bool enabled = IsWindowEnabled(button) != FALSE;
+  const bool primary = button == state.primary_action;
+  const bool pressed = (draw.uItemState & CDIS_SELECTED) != 0U;
+  const bool hot = (draw.uItemState & CDIS_HOT) != 0U;
+  const COLORREF fill = !enabled ? RGB(229, 235, 241)
+      : primary ? (pressed ? RGB(7, 83, 90) : kTsumugiBlue)
+                : (hot ? RGB(231, 241, 245) : kCard);
+  fill_rounded_rect(
+      draw.hdc, draw.rc, fill,
+      enabled ? (primary ? kTsumugiBlue : RGB(115, 136, 154)) : kBorder, 8);
+  wchar_t text[512]{};
+  GetWindowTextW(button, text, 512);
+  RECT content = draw.rc;
+  InflateRect(&content, -8, -3);
+  HFONT font = primary ? state.body_font : state.small_font;
+  const auto previous = SelectObject(draw.hdc, font);
+  RECT measured = content;
+  constexpr UINT measure_flags = DT_CENTER | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX;
+  int height = DrawTextW(draw.hdc, text, -1, &measured, measure_flags);
+  if (height > content.bottom - content.top) {
+    font = state.small_font;
+    SelectObject(draw.hdc, font);
+    measured = content;
+    height = DrawTextW(draw.hdc, text, -1, &measured, measure_flags);
+  }
+  SelectObject(draw.hdc, previous);
+  content.top += (std::max)(0L, (content.bottom - content.top - height) / 2);
+  draw_text(
+      draw.hdc, text, content,
+      enabled ? (primary ? RGB(255, 255, 255) : kInk) : RGB(104, 119, 132),
+      DT_CENTER | DT_WORDBREAK, font);
+  if ((draw.uItemState & CDIS_FOCUS) != 0U) {
+    RECT focus = draw.rc;
+    InflateRect(&focus, -5, -5);
+    DrawFocusRect(draw.hdc, &focus);
+  }
+  return CDRF_SKIPDEFAULT;
 }
 
 LRESULT CALLBACK window_proc(
@@ -11263,7 +12161,7 @@ LRESULT CALLBACK window_proc(
         state->navigation[index] = CreateWindowExW(
             0,
             L"BUTTON",
-            kNavigationLabels[index].data(),
+            localized_navigation_label(*state, index).data(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             0,
             0,
@@ -11276,6 +12174,34 @@ LRESULT CALLBACK window_proc(
             nullptr,
             nullptr);
       }
+      state->language_combo = CreateWindowExW(
+          WS_EX_CLIENTEDGE,
+          WC_COMBOBOXW,
+          L"",
+          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+          0,
+          0,
+          0,
+          0,
+          window,
+          reinterpret_cast<HMENU>(static_cast<INT_PTR>(kLanguageComboId)),
+          nullptr,
+          nullptr);
+      SendMessageW(
+          state->language_combo,
+          CB_ADDSTRING,
+          0,
+          reinterpret_cast<LPARAM>(L"日本語"));
+      SendMessageW(
+          state->language_combo,
+          CB_ADDSTRING,
+          0,
+          reinterpret_cast<LPARAM>(L"English"));
+      SendMessageW(
+          state->language_combo,
+          CB_SETCURSEL,
+          state->language == ytec::windowsapp::UiLanguage::english ? 1 : 0,
+          0);
       state->refresh = CreateWindowExW(
           0,
           L"BUTTON",
@@ -11289,6 +12215,14 @@ LRESULT CALLBACK window_proc(
           reinterpret_cast<HMENU>(static_cast<INT_PTR>(kRefreshId)),
           nullptr,
           nullptr);
+      state->work_area = CreateWindowExW(
+          WS_EX_CONTROLPARENT, kWorkAreaClass, L"",
+          WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL,
+          0, 0, 0, 0, window, nullptr,
+          GetModuleHandleW(nullptr), state);
+      if (state->work_area == nullptr) {
+        return -1;
+      }
       state->source_combo = CreateWindowExW(
           WS_EX_CLIENTEDGE,
           WC_COMBOBOXW,
@@ -11299,7 +12233,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kSourceComboId)),
           nullptr,
@@ -11356,7 +12290,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kTargetComboId)),
           nullptr,
@@ -11370,7 +12304,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kRestoreSourcePartitionComboId)),
           nullptr,
@@ -11384,7 +12318,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kRestoreTargetPartitionComboId)),
           nullptr,
@@ -11412,7 +12346,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaKindComboId)),
           nullptr,
@@ -11426,7 +12360,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaProfileComboId)),
           nullptr,
@@ -11440,7 +12374,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaUsbModeComboId)),
           nullptr,
@@ -11454,7 +12388,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaUsbFileSystemComboId)),
           nullptr,
@@ -11468,7 +12402,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaOutputEditId)),
           nullptr,
@@ -11482,7 +12416,7 @@ LRESULT CALLBACK window_proc(
           0,
           0,
           0,
-          window,
+          state->work_area,
           reinterpret_cast<HMENU>(
               static_cast<INT_PTR>(kMediaBrowseId)),
           nullptr,
@@ -11515,6 +12449,10 @@ LRESULT CALLBACK window_proc(
               static_cast<INT_PTR>(kPauseActionId)),
           nullptr,
           nullptr);
+      state->clone_details_action = CreateWindowExW(
+          0, L"BUTTON", L"", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+          0, 0, 0, 0, state->work_area,
+          reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCloneDetailsId)), nullptr, nullptr);
       state->clone_partition_capacity_action = CreateWindowExW(
           0,
           L"BUTTON",
@@ -11571,7 +12509,8 @@ LRESULT CALLBACK window_proc(
               static_cast<INT_PTR>(kFirstRunGuidanceActionId)),
           nullptr,
           nullptr);
-      if (state->transfer_mode_combo == nullptr ||
+      if (state->language_combo == nullptr ||
+          state->transfer_mode_combo == nullptr ||
           state->clone_partition_style_combo == nullptr ||
           state->image_verification_mode_combo == nullptr ||
           state->restore_source_partition_combo == nullptr ||
@@ -11584,6 +12523,7 @@ LRESULT CALLBACK window_proc(
           state->media_browse == nullptr ||
           state->pause_action == nullptr ||
           state->clone_partition_capacity_action == nullptr ||
+          state->clone_details_action == nullptr ||
           state->manual_update_action == nullptr ||
           state->post_migration_check_action == nullptr ||
           state->first_run_guidance_action == nullptr) {
@@ -11678,6 +12618,7 @@ LRESULT CALLBACK window_proc(
       for (const HWND button : state->navigation) {
         set_control_font(button, state->body_font);
       }
+      set_control_font(state->language_combo, state->small_font);
       set_control_font(state->refresh, state->small_font);
       set_control_font(state->source_combo, state->small_font);
       set_control_font(state->target_combo, state->small_font);
@@ -11698,6 +12639,7 @@ LRESULT CALLBACK window_proc(
           state->media_usb_file_system_combo, state->small_font);
       set_control_font(state->media_output_edit, state->small_font);
       set_control_font(state->media_browse, state->small_font);
+      set_control_font(state->clone_details_action, state->small_font);
       set_control_font(state->primary_action, state->body_font);
       set_control_font(state->pause_action, state->body_font);
       set_control_font(
@@ -11707,6 +12649,15 @@ LRESULT CALLBACK window_proc(
           state->post_migration_check_action, state->body_font);
       set_control_font(
           state->first_run_guidance_action, state->body_font);
+      // Keep the standard control contracts; reveal focused controls in the
+      // clipped pane before keyboard users interact with them.
+      for (const HWND control : {state->clone_details_action, state->source_combo, state->target_combo, state->restore_source_partition_combo, state->restore_target_partition_combo, state->media_kind_combo, state->media_profile_combo, state->media_usb_mode_combo, state->media_usb_file_system_combo, state->media_output_edit, state->media_browse}) {
+        if (!SetWindowSubclass(control, work_control_proc, 1U,
+                reinterpret_cast<DWORD_PTR>(state))) {
+          return -1;
+        }
+      }
+      apply_display_language(*state);
       layout_controls(*state);
       update_action_state(*state);
       start_inventory(*state);
@@ -11732,8 +12683,27 @@ LRESULT CALLBACK window_proc(
       if (state == nullptr) {
         return 0;
       }
+      if (LOWORD(wparam) == kLanguageComboId &&
+          HIWORD(wparam) == CBN_SELCHANGE) {
+        const auto selected = SendMessageW(
+            state->language_combo, CB_GETCURSEL, 0, 0);
+        state->language = selected == 1
+            ? ytec::windowsapp::UiLanguage::english
+            : ytec::windowsapp::UiLanguage::japanese;
+        apply_display_language(*state);
+        update_action_state(*state);
+        return 0;
+      }
       if (HIWORD(wparam) == BN_CLICKED) {
         const int identifier = LOWORD(wparam);
+        if (identifier == kCloneDetailsId && state->page == Page::clone &&
+            !state->clone_running.load()) {
+          state->clone_details_expanded = !state->clone_details_expanded;
+          layout_controls(*state);
+          update_action_state(*state);
+          InvalidateRect(state->work_area, nullptr, FALSE);
+          return 0;
+        }
         if (identifier >= kNavFirstId &&
             identifier <
                 kNavFirstId +
@@ -11808,6 +12778,8 @@ LRESULT CALLBACK window_proc(
           }
           state->page =
               static_cast<Page>(identifier - kNavFirstId);
+          state->work_scroll = 0;
+          state->work_required_height = 720;
           if (transfer_mode_context(state->page).has_value() &&
               !populate_transfer_mode_combo_for_page(*state)) {
             MessageBoxW(
@@ -11836,7 +12808,9 @@ LRESULT CALLBACK window_proc(
           update_navigation_state(*state);
           layout_controls(*state);
           update_action_state(*state);
-          InvalidateRect(window, nullptr, TRUE);
+          // Keep the parent canvas intact while the owner-drawn navigation
+          // buttons are refreshed, avoiding an erase-to-white frame.
+          InvalidateRect(window, nullptr, FALSE);
           SetFocus(state->navigation[
               static_cast<std::size_t>(identifier - kNavFirstId)]);
           return 0;
@@ -12167,6 +13141,17 @@ LRESULT CALLBACK window_proc(
         InvalidateRect(window, nullptr, FALSE);
       }
       return 0;
+    case WM_NOTIFY:
+      if(state!=nullptr&&lparam!=0){
+        const auto* notification=reinterpret_cast<const NMHDR*>(lparam);
+        if(notification->code==NM_CUSTOMDRAW){
+          wchar_t name[16]{};GetClassNameW(notification->hwndFrom,name,16);
+          const auto type=GetWindowLongPtrW(notification->hwndFrom,GWL_STYLE)&BS_TYPEMASK;
+          if(_wcsicmp(name,L"Button")==0&&(type==BS_PUSHBUTTON||type==BS_DEFPUSHBUTTON))
+            return paint_action_button(*state,*reinterpret_cast<const NMCUSTOMDRAW*>(lparam));
+        }
+      }
+      break;
     case WM_DRAWITEM:
       if (state != nullptr) {
         const auto* item =
@@ -13062,7 +14047,21 @@ LRESULT CALLBACK window_proc(
             payload->shrink_report->lifecycle.outcome ==
                 ytec::operationcore::OperationOutcome::completed &&
             payload->shrink_report->restore.has_value();
-        if (exact_completed) {
+        if(payload->persistent_report) {
+          auto view=ytec::windowsapp::make_windows_restore_resume_result_view_v1(*payload->persistent_report,state->language);
+          if(view) {
+            state->restore_resume_review.reset();
+            MessageBoxW(window,view.value().details.c_str(),view.value().title.c_str(),MB_OK|(view.value().partial_loss?MB_ICONWARNING:MB_ICONINFORMATION));
+            const ytec::windowsapp::WindowsCompletionPowerProof proof{
+              .operation=ytec::windowsapp::WindowsCompletionPowerOperation::image_restore,
+              .outcome=view.value().partial_loss?ytec::clonecore::CompletionOperationOutcome::partial:ytec::clonecore::CompletionOperationOutcome::succeeded,
+              .mandatory_verification=ytec::clonecore::MandatoryVerificationState::completed,
+              .sleep_prevention_release=payload->sleep_prevention_release,.operation_binding=payload->completion_power_operation_binding};
+            completion_power_requested=offer_completion_power_action(*state,proof,L"イメージの復元");
+          } else {
+            show_product_error(window,L"復元結果を確認できません",view.error());
+          }
+        } else if (exact_completed) {
           const auto& report = payload->report->restore.value();
           if (state->logger.has_value()) {
             state->logger->info(
@@ -13162,6 +14161,13 @@ LRESULT CALLBACK window_proc(
             error = payload->shrink_report->lifecycle.error;
           }
           if (error.has_value()) {
+            std::optional<ytec::windowsapp::WindowsRestoreResumeStopViewV1> stop_view;
+            if(payload->persistent_restore) {
+              state->restore_resume_review.reset();
+              auto fresh=ytec::windowsapp::inspect_current_windows_resume_slot();
+              if(fresh && fresh.value().restore_review){state->restore_resume_review=fresh.value().restore_review;}
+              stop_view=ytec::windowsapp::make_windows_restore_resume_stop_view_v1(error->code,state->restore_resume_review,state->language);
+            }
             log_error_summary(
                 state->logger,
                 L"Windows直接.tsumugi復元停止",
@@ -13170,11 +14176,12 @@ LRESULT CALLBACK window_proc(
                 error->code == ytec::clonecore::ErrorCode::cancelled;
             show_product_error(
                 window,
-                cancelled
+                stop_view?std::wstring_view(stop_view->title):cancelled
                     ? L"復元を安全に取り消しました"
                     : L"イメージを復元できませんでした",
                 error.value(),
-                L"書込み開始後に停止した場合、復元先は未完成・オフラインのまま保護しています。");
+                stop_view?std::wstring_view(stop_view->safety_guidance):L"書込み開始後に停止した場合、復元先は未完成・オフラインのまま保護しています。",
+                stop_view?&*stop_view:nullptr);
           } else {
             MessageBoxW(
                 window,
@@ -13560,6 +14567,9 @@ LRESULT CALLBACK window_proc(
           const bool shrink =
               report.manifest.mode ==
               ytec::imageformat::TsumugiManifestMode::shrink;
+          const bool rescue =
+              report.manifest.mode ==
+              ytec::imageformat::TsumugiManifestMode::rescue;
           const std::size_t payload_count =
               static_cast<std::size_t>(report.header.chunk_count);
           if (state->logger.has_value()) {
@@ -13573,7 +14583,9 @@ LRESULT CALLBACK window_proc(
           }
           const std::wstring completion_text =
               std::wstring(
-                  shrink
+                  rescue
+                      ? L"救出 .tsumugi の読み取り専用完全検証に合格しました。\n\n"
+                      : shrink
                       ? L"縮小移行 .tsumugi の全チャンク・マニフェスト検証に合格しました。\n\n"
                       : L"通常 .tsumugi の読み取り専用完全検証に合格しました。\n\n") +
               report.canonical_path +
@@ -13588,12 +14600,28 @@ LRESULT CALLBACK window_proc(
               (report.partial_loss
                    ? L"\n状態: 一部欠損（救出イメージ）"
                    : L"\n状態: 完全") +
-              L"\n\n復元先ディスクは開いていません。"
+              L"\n\nこの検証では復元先ディスクへ書き込んでいません。"
               L"\n次に復元先を選び、消去内容と大文字OKを確認します。";
+          const std::wstring english_completion_text =
+              std::wstring(rescue
+                  ? L"Complete read-only verification of the rescue .tsumugi image passed.\n\n"
+                  : shrink
+                        ? L"Complete verification of the shrink .tsumugi image, chunks and manifest passed.\n\n"
+                        : L"Complete read-only verification of the exact .tsumugi image passed.\n\n") +
+              report.canonical_path +
+              L"\n\nImage size: " + format_bytes(report.image_length) +
+              L"\nSource disk capacity: " + format_bytes(report.header.source_disk_size) +
+              L"\nPartitions: " + std::to_wstring(report.manifest.partitions.size()) +
+              L"\nChunks: " + std::to_wstring(payload_count) +
+              (report.encrypted ? L"\nEncryption: yes" : L"\nEncryption: no") +
+              (report.partial_loss ? L"\nState: partial loss (rescue image)" : L"\nState: complete") +
+              L"\n\nThis verification step has not written to the destination disk."
+              L"\nNext, select the destination, review the data that will be erased and confirm uppercase OK.";
+          const bool english = state->language == ytec::windowsapp::UiLanguage::english;
           MessageBoxW(
               window,
-              completion_text.c_str(),
-              L"イメージ復元前の完全検証",
+              (english ? english_completion_text : completion_text).c_str(),
+              english ? L"Complete verification before restore" : L"イメージ復元前の完全検証",
               MB_OK | MB_ICONINFORMATION);
         } else if (payload->error.has_value() &&
                    payload->error->native_code != ERROR_CANCELLED) {
@@ -13879,18 +14907,29 @@ int WINAPI wWinMain(
       .style = CS_HREDRAW | CS_VREDRAW,
       .lpfnWndProc = window_proc,
       .hInstance = instance,
-      .hIcon = LoadIconW(nullptr, IDI_APPLICATION),
+      .hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_TSUMUGI_DRIVE)),
       .hCursor = LoadCursorW(nullptr, IDC_ARROW),
       .hbrBackground =
           static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)),
       .lpszClassName = kWindowClass,
-      .hIconSm = LoadIconW(nullptr, IDI_APPLICATION)};
+      .hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(IDI_TSUMUGI_DRIVE))};
   if (RegisterClassExW(&window_class) == 0) {
     MessageBoxW(
         nullptr,
         L"アプリケーション画面を初期化できませんでした。",
         kWindowTitle,
         MB_OK | MB_ICONERROR);
+    return 1;
+  }
+
+  WNDCLASSEXW work_class{
+      .cbSize = sizeof(WNDCLASSEXW),
+      .style = CS_HREDRAW | CS_VREDRAW,
+      .lpfnWndProc = work_area_proc,
+      .hInstance = instance,
+      .hCursor = LoadCursorW(nullptr, IDC_ARROW),
+      .lpszClassName = kWorkAreaClass};
+  if (RegisterClassExW(&work_class) == 0) {
     return 1;
   }
 
@@ -13924,7 +14963,7 @@ int WINAPI wWinMain(
     return 1;
   }
 
-  constexpr BOOL enable_dark_title = TRUE;
+  constexpr BOOL enable_dark_title = FALSE;
   static_cast<void>(DwmSetWindowAttribute(
       window,
       20,
@@ -13951,6 +14990,13 @@ int WINAPI wWinMain(
             kNavFirstId + static_cast<int>(state.navigation.size());
     const bool combo_box_dropped = focus != nullptr &&
         SendMessageW(focus, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    if (message.message == WM_KEYDOWN && !combo_box_dropped &&
+        (message.wParam == VK_PRIOR || message.wParam == VK_NEXT) &&
+        (GetKeyState(VK_CONTROL) < 0 || navigation_focused || focus == window)) {
+      SendMessageW(state.work_area, WM_VSCROLL,
+          message.wParam == VK_PRIOR ? SB_PAGEUP : SB_PAGEDOWN, 0);
+      continue;
+    }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
         navigation_focused) {
       SendMessageW(focus, BM_CLICK, 0, 0);

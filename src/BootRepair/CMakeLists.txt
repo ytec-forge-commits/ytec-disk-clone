@@ -4,7 +4,15 @@ add_library(
     src/automatic_repair_plan.cpp
     src/automatic_repair_windows.cpp
     src/bcdboot.cpp
+    src/bcd_store_set.cpp
+    src/esp_bcd_xml_record.cpp
+    src/esp_bcd_xml_transaction.cpp
+    src/bcd_device.cpp
     src/clone_boot_finalization.cpp
+    src/clone_source_winre.cpp
+    src/clone_source_winre_snapshot.cpp
+    src/clone_source_ntfs_bcd_snapshot.cpp
+    src/clone_winre_target.cpp
     src/efi_boot_ownership.cpp
     src/efi_delete_transaction.cpp
     src/efi_delete_transaction_windows.cpp
@@ -18,8 +26,13 @@ add_library(
     src/system_partition_creation.cpp
     src/system_partition_creation_windows.cpp
     src/system_volume_mount.cpp
+    src/reagentc_status.cpp
     src/winre_diagnostic.cpp
+    src/winre_metadata_transaction.cpp
+    src/winre_metadata_record.cpp
+    src/winre_metadata_windows.cpp
     src/winre_registration.cpp
+    src/winre_xml.cpp
 )
 
 add_library(ytec::boot_repair ALIAS BootRepair)
@@ -42,6 +55,7 @@ target_link_libraries(
     ole32
     vds_uuid
     wintrust
+    xmllite
 )
 
 ytec_configure_target(BootRepair)

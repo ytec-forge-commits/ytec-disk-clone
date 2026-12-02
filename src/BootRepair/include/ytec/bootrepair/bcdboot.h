@@ -182,6 +182,13 @@ make_windows_authenticode_verifier();
 [[nodiscard]] std::unique_ptr<IProcessRunner> make_windows_process_runner(
     std::uint32_t timeout_milliseconds = 10U * 60U * 1000U);
 
+// For synchronous servicing writers. The interval is observation only, never
+// permission to terminate/abandon the original child. Live/unknown waits keep
+// the caller's transaction holds until that handle is signaled. Output limits
+// are reported only after draining the original streams and terminal wait.
+[[nodiscard]] std::unique_ptr<IProcessRunner> make_windows_servicing_process_runner(
+    std::uint32_t observation_milliseconds = 1000U);
+
 // Production implementation of the exact-identity BCD file seam. It opens
 // every target without following reparse points, performs no-replace rename
 // through the verified source handle, and marks only an identity-matched

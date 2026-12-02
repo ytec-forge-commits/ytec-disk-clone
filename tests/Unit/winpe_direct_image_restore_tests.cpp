@@ -568,10 +568,60 @@ void usb_epoch_mbr_signatures_and_failure_offline_are_enforced() {
         "failed PE restore must reassert offline state");
 }
 
+void publication_applies_to_whole_and_individual_restore_after_verification() {
+  for(const bool individual:{false,true}){
+    Fixture fixture;auto request=fixture.request();
+    if(individual){
+      fixture.initial.partition_style=ytec::diskmodel::PartitionStyle::gpt;
+      fixture.initial.partitions.push_back({.number=1U,.offset_bytes=kPartitionOffset,.size_bytes=kPartitionSize,
+          .style=ytec::diskmodel::PartitionStyle::gpt,.type=L"Basic Data"});
+      fixture.opened=fixture.initial;request=fixture.request();
+      request.individual_partition=ytec::imageformat::TsumugiPhysicalIndividualPartitionRestoreSelection{
+          .source_table_index=1U,
+          .target=ytec::imageformat::TsumugiPhysicalExistingPartitionRestoreSelection{
+              .target_table_index=1U,.target_partition_number=1U,.target_offset=kPartitionOffset,.target_size=kPartitionSize}};
+    }
+    auto dependencies=fixture.dependencies();bool published{};
+    dependencies.publish_verified_final_layout=[&](const auto& selected){
+      check((fixture.engine_called||fixture.individual_engine_called) && fixture.offline_requests==std::vector<bool>{true,true} &&
+          selected.expected_target.serial_suffix=="PT06","publish reviewed PE target only after verified/offline restore");
+      published=true;return ytec::clonecore::success_status();
+    };
+    const auto completed=ytec::winpeapp::execute_direct_image_restore(request,dependencies);
+    check(completed && published,"whole and individual PE completion must publish target properties");
+  }
+}
+
+void publication_failure_and_exception_cannot_report_pe_success() {
+  Fixture failed;auto dependencies=failed.dependencies();
+  dependencies.publish_verified_final_layout=[](const auto&){return ytec::clonecore::Status::failure(injected_error(L"synthetic publication"));};
+  check(!ytec::winpeapp::execute_direct_image_restore(failed.request(),dependencies),"publication failure must block PE success");
+  dependencies.publish_verified_final_layout=[](const auto&)->ytec::clonecore::Status{throw std::runtime_error("publication exception");};
+  auto threw=ytec::winpeapp::execute_direct_image_restore(failed.request(),dependencies);
+  check(!threw && threw.error().code==ytec::clonecore::ErrorCode::internal_error,
+      "publication exception must be a bounded PE failure");
+  Fixture early;early.engine_fails=true;auto early_dependencies=early.dependencies();bool premature{};
+  early_dependencies.publish_verified_final_layout=[&](const auto&){premature=true;return ytec::clonecore::success_status();};
+  check(!ytec::winpeapp::execute_direct_image_restore(early.request(),early_dependencies) && !premature,
+      "failed PE engine must not publish layout properties");
+}
+
+void native_pe_publication_is_bound_and_confirmation_guarded() {
+  const auto dependencies=ytec::winpeapp::make_direct_image_restore_windows_dependencies({});
+  check(static_cast<bool>(dependencies.publish_verified_final_layout),"native PE and persistent PE adapter must bind publication");
+  Fixture fixture;auto request=fixture.request();request.confirmation.typed_token=L"ok";
+  const auto blocked=dependencies.publish_verified_final_layout(request);
+  check(!blocked && blocked.error().code==ytec::clonecore::ErrorCode::confirmation_required,
+      "native PE publication must reject missing confirmation before physical access");
+}
+
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"publication_applies_to_whole_and_individual_restore_after_verification",publication_applies_to_whole_and_individual_restore_after_verification},
+      {"publication_failure_and_exception_cannot_report_pe_success",publication_failure_and_exception_cannot_report_pe_success},
+      {"native_pe_publication_is_bound_and_confirmation_guarded",native_pe_publication_is_bound_and_confirmation_guarded},
       {"exact_restore_is_direct_and_keeps_target_offline",
        exact_restore_is_direct_and_keeps_target_offline},
       {"individual_restore_dispatches_only_the_reviewed_partition_engine",

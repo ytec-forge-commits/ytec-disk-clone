@@ -1,4 +1,5 @@
 #include "ytec/bootrepair/winre_registration.h"
+#include "windows_metadata_primitives.h"
 
 #include "ytec/clonecore/unique_handle.h"
 
@@ -188,7 +189,9 @@ bool valid_identity_shape(
 Status validate_prior_diagnostic(
     const WinReRegistrationRequest& request) {
   const WinReDiagnosticReport& prior = request.prior_diagnostic;
-  if (!prior.microsoft_signature_verified || !prior.read_only_command ||
+  if ((prior.enablement != WinReEnablement::enabled &&
+       prior.enablement != WinReEnablement::disabled) ||
+      !prior.microsoft_signature_verified || !prior.read_only_command ||
       prior.exit_code != 0U ||
       prior.source_state == WinReSourceState::unknown) {
     return Status::failure(registration_error(
@@ -228,7 +231,8 @@ Status validate_prior_diagnostic(
         L"未対応の変更前状態由来です"));
   }
   if (prior.source_state == WinReSourceState::registered_partition) {
-    if (!prior.registered_location_reported ||
+    if (prior.enablement != WinReEnablement::enabled ||
+        !prior.registered_location_reported ||
         !prior.registered_path_kind_reported ||
         !prior.registered_location_matches_expected_disk ||
         !prior.registered_image_present ||
@@ -244,7 +248,8 @@ Status validate_prior_diagnostic(
     }
   } else if (prior.source_state ==
                  WinReSourceState::image_available_in_windows) {
-    if (!prior.fallback_image_present ||
+    if (prior.enablement != WinReEnablement::disabled ||
+        !prior.fallback_image_present ||
         prior.winre_image_size_bytes == 0U ||
         prior.registered_location_reported) {
       return Status::failure(registration_error(
@@ -254,7 +259,8 @@ Status validate_prior_diagnostic(
           L"Windows内のWinre.wimと未登録状態が一致しません"));
     }
   } else if (prior.source_state == WinReSourceState::missing) {
-    if (prior.registered_location_reported ||
+    if (prior.enablement != WinReEnablement::disabled ||
+        prior.registered_location_reported ||
         prior.registered_image_present || prior.fallback_image_present ||
         prior.winre_image_size_bytes != 0U) {
       return Status::failure(registration_error(
@@ -367,7 +373,8 @@ Error process_exit_error(
 Status verify_completed_diagnostic(
     const WinReRegistrationRequest& request,
     const WinReDiagnosticReport& diagnostic) {
-  if (!diagnostic.microsoft_signature_verified ||
+  if (diagnostic.enablement != WinReEnablement::enabled ||
+      !diagnostic.microsoft_signature_verified ||
       !diagnostic.read_only_command || diagnostic.exit_code != 0U ||
       diagnostic.source_state !=
           WinReSourceState::registered_partition ||
@@ -395,7 +402,10 @@ Status verify_rollback_diagnostic(
     const WinReRegistrationRequest& request,
     const WinReDiagnosticReport& diagnostic) {
   const WinReDiagnosticReport& prior = request.prior_diagnostic;
-  if (!diagnostic.microsoft_signature_verified ||
+  if ((request.prior_state_origin == WinReRegistrationPriorStateOrigin::cloned_source_stale
+           ? diagnostic.enablement != WinReEnablement::disabled
+           : diagnostic.enablement != prior.enablement) ||
+      !diagnostic.microsoft_signature_verified ||
       !diagnostic.read_only_command || diagnostic.exit_code != 0U ||
       (request.prior_state_origin ==
                WinReRegistrationPriorStateOrigin::existing_target &&
@@ -1380,5 +1390,11 @@ std::unique_ptr<IWinReRegistrationImageLocker>
 make_windows_winre_registration_image_locker() {
   return std::make_unique<WindowsWinReRegistrationImageLocker>();
 }
+
+namespace detail {
+clonecore::Result<WinReImageSha256> metadata_file_sha256(HANDLE file,std::uint64_t length) {
+  return hash_file_handle(file,length);
+}
+}  // namespace detail
 
 }  // namespace ytec::bootrepair

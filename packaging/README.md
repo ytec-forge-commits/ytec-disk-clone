@@ -3,6 +3,7 @@
 ポータブル配布物は、静的MSVC x64でビルドしたY-TEC製EXE、媒体作成
 スクリプト、説明、製品`LICENSE`／`NOTICE`、第三者ライセンス表示、SBOM、
 SHA-256一覧だけを含みます。
+同梱7本の利用者向けtxtは、同じファイル内に日本語とEnglish節を持ちます。
 Microsoft製EXE、DLL、CAB、WIM、ISO、ADK/WinPE本体は同梱しません。
 初回からEXE隣の正規保存先を一意にできるよう、製品所有の
 `data\README.txt`も同梱します。更新時は`data`全体を保持します。
@@ -23,6 +24,9 @@ CAB、WIM、ISO、ADKツールを配布ZIPまたはリポジトリへ含めま�
 全製品経路、正式OS VM、代表実機、文書・Hash監査の合格後に候補を封印します。
 
 リポジトリ外の新規パスへ配布候補を作る例:
+
+`-BuildPackage`は既存のbuild出力を梱包する指定であり、C++を再buildしません。
+先に対象のstatic CRT buildを完了し、`-BuildRoot`へその実際の構成先を指定します。
 
 ```powershell
 ./scripts/New-PortablePackage.ps1 `

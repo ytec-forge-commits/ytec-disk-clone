@@ -308,7 +308,30 @@ clonecore::Result<WorkflowReport> execute_backup_workflow(
     return fail_after_snapshot_set(
         mapping_status.error(), snapshot_set_id, backend);
   }
-  const auto copied = backend.copy_snapshot_data(mapping_result.value());
+  // Provider enumeration order is not a source-volume binding. Preserve the
+  // entire verified snapshot generation while ordering it by the request so
+  // positional consumers cannot copy one volume's data into another extent.
+  std::vector<SnapshotMapping> ordered_mappings;
+  ordered_mappings.reserve(request.volumes.size());
+  for (const auto& volume : request.volumes) {
+    const auto match = std::find_if(
+        mapping_result.value().begin(), mapping_result.value().end(),
+        [&](const auto& mapping) {
+          return equals_case_insensitive(
+              volume.volume_guid_path, mapping.original_volume_guid_path);
+        });
+    if (match == mapping_result.value().end()) {
+      return fail_after_snapshot_set(
+          workflow_error(
+              clonecore::ErrorCode::identity_mismatch,
+              VSS_E_OBJECT_NOT_FOUND,
+              L"VSS Snapshotコピー順の対応確認",
+              L"確認済みコピー元に対応するSnapshotがありません。 / No snapshot matches the verified source volume."),
+          snapshot_set_id, backend);
+    }
+    ordered_mappings.push_back(*match);
+  }
+  const auto copied = backend.copy_snapshot_data(ordered_mappings);
   if (!copied) {
     return fail_after_snapshot_set(
         copied.error(), snapshot_set_id, backend);

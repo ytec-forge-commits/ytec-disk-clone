@@ -96,6 +96,12 @@ class IAdkEnvironment {
   [[nodiscard]] virtual clonecore::Result<FileVersion> query_file_version(
       const std::filesystem::path& path) = 0;
 
+  // Hash a held, read-only regular file of exactly the pinned length. The
+  // implementation must bound memory use and reject reparse points and drift.
+  [[nodiscard]] virtual clonecore::Result<std::string> query_file_sha256(
+      const std::filesystem::path& path,
+      std::uint64_t expected_bytes) = 0;
+
   [[nodiscard]] virtual clonecore::Result<std::wstring>
   query_msi_product_version(std::wstring_view product_code) = 0;
 

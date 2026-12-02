@@ -1,10 +1,14 @@
 #pragma once
 
 #include "ytec/clonecore/result.h"
+#include "ytec/vssrequester/asr_bcd.h"
+#include "ytec/vssrequester/callback_esp_reader.h"
 
 #include <Windows.h>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,11 +41,29 @@ struct SnapshotMapping final {
   // same-ID Snapshot generation cannot be substituted between polls.
   std::wstring provider_id;
   std::int64_t creation_timestamp{};
+  bool operator==(const SnapshotMapping&) const = default;
 };
 
 struct SnapshotCopyContext final {
   std::wstring snapshot_set_id;
   std::vector<SnapshotMapping> mappings;
+  // Borrowed, same-thread capability valid only during the owning copy
+  // callback. Re-reads exact snapshot properties without replacing the latch.
+  // Must fail after the callback ends; never grants persistent restart access.
+  std::function<clonecore::Status()> revalidate_snapshot_generation;
+  std::optional<AsrBcdSnapshotEvidence> asr_bcd;
+  // Same-thread, callback-scoped comparison with the owning requester's
+  // immutable set, mappings and ASR observations, then live VSS revalidation.
+  // Separate from the no-argument generation check: self-consistency alone
+  // cannot detect a coordinated replacement of these public value records.
+  std::function<clonecore::Status(const SnapshotCopyContext&)> revalidate_asr_evidence;
+  // Empty in the shipping backend. The isolated synthetic VM route may supply
+  // a one-use, callback-scoped retained ESP/BCD pair after its own ASR and
+  // physical-source capture checks. This field alone grants no write authority.
+  CallbackEspDeliveryFactory acquire_owned_esp;
+  // Empty in the shipping backend. These values require the owning delivery
+  // and independent held NTFS files to establish any GPT/WinRE coherence.
+  std::optional<EspNtfsEvidence> owned_esp_ntfs_evidence;
 };
 
 struct WorkflowRequest final {
@@ -78,6 +100,8 @@ class IWorkflowBackend {
   query_snapshot_devices(
       const std::wstring& snapshot_set_id,
       const std::vector<VolumeRequest>& volumes) = 0;
+  // execute_backup_workflow supplies these in WorkflowRequest::volumes order,
+  // after one-to-one validation. Provider enumeration may be unordered.
   [[nodiscard]] virtual clonecore::Status copy_snapshot_data(
       const std::vector<SnapshotMapping>& mappings) = 0;
   [[nodiscard]] virtual clonecore::Status backup_complete() = 0;

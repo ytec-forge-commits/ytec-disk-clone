@@ -51,11 +51,21 @@ foreach ($requiredMarker in @(
         'function Initialize-VerifiedUsbTarget',
         'repositoryContainsMicrosoftPayload = $false',
         'Test-IsAdministrator',
-        "'/Commit'",
-        "'/CheckIntegrity'")) {
+        '$bridge.Build(')) {
     if (-not $builder.Contains($requiredMarker)) {
         throw "製品WinPE生成の安全条件がありません: $requiredMarker"
     }
+}
+
+# WIM servicing moved from dism.exe to the resident bridge. A successful
+# commit still requires the owned mount and an integrity table.
+$nativeRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\MediaBuilder\src'
+$bridge = Get-Content -LiteralPath (Join-Path $nativeRoot 'rescue_wim_bridge.cpp') -Raw
+$inspector = Get-Content -LiteralPath (Join-Path $nativeRoot 'windows_wim_mount_inspector.cpp') -Raw
+if ($bridge -notmatch 'require\(inspector_->commit_owned_rescue_wim\(\)\)' -or
+    $inspector -notmatch 'commit_owned_rescue_wim\(\)\s+override\s*\{\s*return finish_owned_wim\(true\)' -or
+    $inspector -notmatch 'state->unmount\(state->owner->mount_path\(\)\.c_str\(\),\s*commit\s*\?\s*\(DISM_COMMIT_IMAGE\s*\|\s*DISM_COMMIT_GENERATE_INTEGRITY\)\s*:\s*DISM_DISCARD_IMAGE') {
+    throw '所有WIMの保存と整合性テーブル生成の契約がありません。'
 }
 
 foreach ($source in @($matrix, $builder)) {

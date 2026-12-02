@@ -197,6 +197,8 @@ void print_text(const ytec::mediabuilder::AdkDiscoveryReport& report) {
 
   for (std::size_t index = 0; index < report.candidates.size(); ++index) {
     const auto& candidate = report.candidates[index];
+    const bool current_release =
+        candidate.deployment_tools_version == L"10.1.26100.9457";
     std::cout << to_utf8(L"候補 ") << (index + 1U) << ": "
               << path_to_utf8(candidate.root) << '\n'
               << "  " << to_utf8(L"Deployment Toolsバージョン: ")
@@ -206,12 +208,12 @@ void print_text(const ytec::mediabuilder::AdkDiscoveryReport& report) {
                      candidate.dism_file_version))
               << '\n'
               << "  " << to_utf8(L"KB5101684 Oscdimg更新: ")
-              << (candidate.oscdimg_servicing_patch_applied ? "PASS"
-                                                            : "NOT READY")
+              << (current_release ? "N/A (26100.2454 servicing only)"
+                      : candidate.oscdimg_servicing_patch_applied ? "PASS" : "NOT READY")
               << '\n'
               << "  " << to_utf8(L"KB5101684 DISM更新: ")
-              << (candidate.dism_servicing_patch_applied ? "PASS"
-                                                         : "NOT READY")
+              << (current_release ? "N/A (26100.2454 servicing only)"
+                      : candidate.dism_servicing_patch_applied ? "PASS" : "NOT READY")
               << '\n';
     for (const auto& diagnostic : candidate.diagnostics) {
       std::cout << "  ["

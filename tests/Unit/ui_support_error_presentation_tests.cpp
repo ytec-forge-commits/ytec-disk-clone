@@ -303,6 +303,100 @@ void test_formatters_are_idempotent_and_do_not_mutate_input() {
       "formatter mutated the public presentation model");
 }
 
+bool contains_japanese_ui_text(const std::wstring_view text) {
+  for (const wchar_t character : text) {
+    if ((character >= 0x3040 && character <= 0x30FF) ||
+        (character >= 0x3400 && character <= 0x9FFF)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void test_english_primary_and_copy_use_selected_language_without_changing_codes() {
+  using ytec::uisupport::ErrorPresentationLanguage;
+  for (const auto code : {
+      ytec::clonecore::ErrorCode::invalid_argument,
+      ytec::clonecore::ErrorCode::invalid_data,
+      ytec::clonecore::ErrorCode::access_denied,
+      ytec::clonecore::ErrorCode::enumeration_failed,
+      ytec::clonecore::ErrorCode::query_failed,
+      ytec::clonecore::ErrorCode::io_failed,
+      ytec::clonecore::ErrorCode::identity_mismatch,
+      ytec::clonecore::ErrorCode::confirmation_required,
+      ytec::clonecore::ErrorCode::unsupported_layout,
+      ytec::clonecore::ErrorCode::verification_failed,
+      ytec::clonecore::ErrorCode::unsupported_platform,
+      ytec::clonecore::ErrorCode::internal_error,
+      ytec::clonecore::ErrorCode::cancelled}) {
+    const ytec::clonecore::Error error{.code=code, .native_code=0x80070017U,
+        .operation=L"Synthetic read-back", .message=L"Safe diagnostic detail"};
+    const auto japanese = ytec::uisupport::make_error_presentation(error);
+    const auto english = ytec::uisupport::make_error_presentation(
+        error, ErrorPresentationLanguage::english);
+    const auto primary = ytec::uisupport::format_error_primary(english);
+    const auto copy = ytec::uisupport::format_error_details_for_copy(english);
+    check(!contains_japanese_ui_text(primary) && !contains_japanese_ui_text(copy),
+        "English errors must localize summary, next action, labels and copy headings");
+    check(!english.summary.empty() && !english.next_action.empty() &&
+        english.summary.size() <= ytec::uisupport::kMaximumErrorSummaryCharacters &&
+        english.next_action.size() <= ytec::uisupport::kMaximumErrorNextActionCharacters &&
+        primary.size() <= ytec::uisupport::kMaximumErrorPrimaryCharacters,
+        "English primary fields must remain populated and bounded for every error code");
+    check(english.code == japanese.code && primary.find(L"0x80070017") != std::wstring::npos,
+        "language selection must not change machine-readable error identity");
+    check(primary.find(error.message) == std::wstring::npos &&
+        copy.find(error.message) != std::wstring::npos,
+        "raw engine detail must stay outside primary text in either language");
+    const auto fallback = ytec::uisupport::make_error_presentation(
+        error, static_cast<ErrorPresentationLanguage>(255));
+    check(ytec::uisupport::format_error_primary(fallback) ==
+        ytec::uisupport::format_error_primary(japanese),
+        "unknown language must fall back to the complete Japanese presentation");
+  }
+}
+
+void test_english_masking_bounds_and_tampered_model_fallback() {
+  using ytec::uisupport::ErrorPresentationLanguage;
+  const auto presentation = ytec::uisupport::make_error_presentation({
+      .code=ytec::clonecore::ErrorCode::io_failed, .native_code=ERROR_WRITE_FAULT,
+      .operation=L"D:\\SyntheticPrivate\\hidden-file.txt",
+      .message=L"password=synthetic-secret-value\nC:\\SyntheticPrivate\\hidden-file.txt\n"
+          L"at Engine.SyntheticStack()\nRetain safe detail\n" + std::wstring(20000, L'X')},
+      ErrorPresentationLanguage::english);
+  const auto copy = ytec::uisupport::format_error_details_for_copy(presentation);
+  check_not_contains(copy, L"synthetic-secret-value", "English copy leaked a secret value");
+  check_not_contains(copy, L"hidden-file.txt", "English copy leaked a path");
+  check_not_contains(copy, L"SyntheticStack", "English copy leaked a stack frame");
+  check(copy.find(L"Retain safe detail") != std::wstring::npos,
+      "English sanitization must retain non-sensitive context");
+  check(!contains_japanese_ui_text(copy), "English omission markers must be localized");
+  check(presentation.details.size() <= ytec::uisupport::kMaximumErrorDetailCharacters &&
+      copy.size() <= ytec::uisupport::kMaximumErrorCopyCharacters,
+      "English presentation must keep the same bounds");
+  const ytec::uisupport::ErrorPresentation tampered{
+      .summary=L"C:\\SyntheticPrivate\\hidden-file.txt",
+      .code=L"password=synthetic-primary-value",
+      .next_action=L"at Engine.SyntheticStack()",
+      .details=L"Authorization: Bearer synthetic-copy-value\nSafe supplementary context",
+      .details_expandable=true, .details_copyable=true,
+      .language=ErrorPresentationLanguage::english};
+  const auto primary = ytec::uisupport::format_error_primary(tampered);
+  const auto copied = ytec::uisupport::format_error_details_for_copy(tampered);
+  check(!contains_japanese_ui_text(primary) && !contains_japanese_ui_text(copied) &&
+      primary.find(L"internal_error") != std::wstring::npos,
+      "tampered English model must use a safe localized fallback and stable code");
+  check_not_contains(copied, L"synthetic-primary-value", "tampered primary leaked into copy");
+  check_not_contains(copied, L"synthetic-copy-value", "tampered details leaked into copy");
+  const auto technical = ytec::uisupport::make_error_presentation({
+      .code=ytec::clonecore::ErrorCode::verification_failed,
+      .operation=L"合成入力の読戻し", .message=L"安全な技術詳細を保持"},
+      ErrorPresentationLanguage::english);
+  check(technical.details.find(L"安全な技術詳細を保持") != std::wstring::npos &&
+      !contains_japanese_ui_text(ytec::uisupport::format_error_primary(technical)),
+      "English primary text must not translate or discard safe original-language technical detail");
+}
+
 }  // namespace
 
 int main() {
@@ -313,6 +407,8 @@ int main() {
   test_formatter_rebounds_untrusted_model_fields();
   test_formatter_rejects_tampered_sensitive_model_fields();
   test_formatters_are_idempotent_and_do_not_mutate_input();
+  test_english_primary_and_copy_use_selected_language_without_changing_codes();
+  test_english_masking_bounds_and_tampered_model_fallback();
   std::cout << "ui support error presentation tests: PASS\n";
   return 0;
 }

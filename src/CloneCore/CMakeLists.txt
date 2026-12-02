@@ -2,6 +2,7 @@ add_library(
   CloneCore
   STATIC
     src/error.cpp
+    src/fat32_snapshot.cpp
     src/crc32.cpp
     src/completion_power_action.cpp
     src/disk_identity.cpp

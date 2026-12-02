@@ -6,6 +6,7 @@ add_library(
     src/disk_health.cpp
     src/inventory_formatter.cpp
     src/physical_disk.cpp
+    src/opened_descriptor_identity.cpp
     src/stable_identity.cpp
     src/system_disk.cpp
     src/volume_mapping.cpp

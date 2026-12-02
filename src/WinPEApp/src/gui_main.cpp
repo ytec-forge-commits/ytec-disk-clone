@@ -14,6 +14,7 @@
 #include "ytec/imageformat/tsumugi_stream.h"
 #include "ytec/operationcore/windows_resume_slot_platform.h"
 #include "ytec/uisupport/error_presentation.h"
+#include "ytec/uisupport/branding.h"
 #include "ytec/uisupport/private_fonts.h"
 #include "ytec/winpeapp/app_runner.h"
 #include "ytec/winpeapp/active_rescue_media.h"
@@ -208,17 +209,17 @@ static_assert(
         ytec::uisupport::kMaximumErrorDetailCharacters,
     "The expanded error preview must remain inside the shared detail bound.");
 
-constexpr COLORREF kCanvas = RGB(244, 247, 249);
-constexpr COLORREF kSidebar = RGB(29, 37, 49);
-constexpr COLORREF kSidebarSelected = RGB(51, 64, 81);
+constexpr COLORREF kCanvas = ytec::uisupport::brand::canvas;
+constexpr COLORREF kSidebar = ytec::uisupport::brand::sidebar;
+constexpr COLORREF kSidebarSelected = ytec::uisupport::brand::selected;
 constexpr COLORREF kCard = RGB(255, 255, 255);
-constexpr COLORREF kInk = RGB(29, 40, 52);
-constexpr COLORREF kMuted = RGB(91, 105, 118);
-constexpr COLORREF kBorder = RGB(214, 222, 228);
-constexpr COLORREF kTsumugiBlue = RGB(30, 145, 160);
-constexpr COLORREF kTsumugiPurple = RGB(121, 91, 174);
+constexpr COLORREF kInk = ytec::uisupport::brand::ink;
+constexpr COLORREF kMuted = ytec::uisupport::brand::muted;
+constexpr COLORREF kBorder = ytec::uisupport::brand::border;
+constexpr COLORREF kTsumugiBlue = ytec::uisupport::brand::teal;
+constexpr COLORREF kTsumugiPurple = ytec::uisupport::brand::purple;
 constexpr COLORREF kSafeGreen = RGB(42, 137, 93);
-constexpr COLORREF kWarning = RGB(183, 112, 26);
+constexpr COLORREF kWarning = ytec::uisupport::brand::warning;
 constexpr COLORREF kDanger = RGB(179, 59, 59);
 
 class ThreadSleepPrevention final {
@@ -4480,34 +4481,6 @@ void draw_metric_tile(
       state.small_font,
       kInk,
       DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
-void draw_strands(
-    HDC dc,
-    const int left,
-    const int top,
-    const int width) {
-  constexpr std::array<COLORREF, 3> kColors{
-      kTsumugiBlue,
-      kTsumugiPurple,
-      RGB(82, 176, 132)};
-  for (std::size_t index = 0; index < kColors.size(); ++index) {
-    const HPEN pen = CreatePen(
-        PS_SOLID,
-        2,
-        kColors[index]);
-    const HGDIOBJ old_pen = SelectObject(dc, pen);
-    const int offset = static_cast<int>(index) * 7;
-    POINT points[4]{
-        {left, top + offset},
-        {left + width / 3, top + 18 - offset},
-        {left + width * 2 / 3, top - 8 + offset},
-        {left + width, top + 8 + offset},
-    };
-    PolyBezier(dc, points, 4);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
-  }
 }
 
 RECT content_rect(const AppState& state) {
@@ -9667,32 +9640,13 @@ void paint_sidebar(const AppState& state, HDC dc, const RECT& client) {
   SetDCBrushColor(dc, kSidebar);
   FillRect(dc, &sidebar, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-  RECT brand{20, 24, 210, 62};
-  draw_text(
-      dc,
-      L"Y-TEC",
-      brand,
-      state.heading_font,
-      RGB(255, 255, 255),
-      DT_LEFT | DT_TOP | DT_SINGLELINE);
-  RECT name{20, 59, 214, 91};
-  draw_text(
-      dc,
-      L"Tsumugi Drive",
-      name,
-      state.body_font,
-      RGB(215, 231, 235),
-      DT_LEFT | DT_TOP | DT_SINGLELINE);
-  draw_strands(dc, 22, 112, 170);
-  RECT concept_bounds{
-      22, kSidebarConceptTop, 210, kSidebarConceptBottom};
-  draw_text(
-      dc,
-      L"3つの工程を、ひとつに",
-      concept_bounds,
-      state.small_font,
-      RGB(161, 179, 191),
-      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+  ytec::uisupport::brand::draw_mark(dc, RECT{20, 38, 62, 72});
+  draw_text(dc, L"Y-TEC", RECT{72, 24, 218, 47}, state.small_font,
+      kMuted, DT_LEFT | DT_TOP | DT_SINGLELINE);
+  draw_text(dc, L"Tsumugi Drive", RECT{72, 49, 224, 81}, state.body_font,
+      kInk, DT_LEFT | DT_TOP | DT_SINGLELINE);
+  draw_text(dc, L"データを、次のドライブへ。", RECT{20, 99, 220, 126},
+      state.small_font, kMuted, DT_LEFT | DT_TOP | DT_SINGLELINE);
   if (client.bottom < 640) {
     RECT compact{20, 424, 208, client.bottom - 6};
     draw_text(
@@ -9702,7 +9656,7 @@ void paint_sidebar(const AppState& state, HDC dc, const RECT& client) {
         L"コピー元は変更しません。",
         compact,
         state.small_font,
-        RGB(161, 179, 191),
+        kMuted,
         DT_LEFT | DT_TOP);
   } else {
     RECT mode{20, kSidebarModeTop, 208, kSidebarModeTop + 52};
@@ -9711,7 +9665,7 @@ void paint_sidebar(const AppState& state, HDC dc, const RECT& client) {
         L"起動環境モード\r\nネットワーク通信なし",
         mode,
         state.small_font,
-        RGB(161, 179, 191),
+        kMuted,
         DT_LEFT | DT_TOP);
     RECT safety{20, client.bottom - 96, 208, client.bottom - 24};
     draw_text(
@@ -9719,7 +9673,7 @@ void paint_sidebar(const AppState& state, HDC dc, const RECT& client) {
         L"不明な対象は実行しません。\r\nコピー元は変更しません。",
         safety,
         state.small_font,
-        RGB(161, 179, 191),
+        kMuted,
         DT_LEFT | DT_TOP);
   }
 }
@@ -9747,7 +9701,13 @@ void paint_header(const AppState& state, HDC dc, const RECT& client) {
     subtitle =
         L"モデル・容量・形式・パーティションを読み取り専用で表示します";
   }
-  RECT title_bounds{260, 18, client.right - 28, 49};
+  constexpr std::array<ytec::uisupport::brand::Asset, 5> icons{
+      ytec::uisupport::brand::Asset::clone, ytec::uisupport::brand::Asset::create_image,
+      ytec::uisupport::brand::Asset::restore_image, ytec::uisupport::brand::Asset::boot_repair,
+      ytec::uisupport::brand::Asset::diagnostics};
+  static_cast<void>(ytec::uisupport::brand::draw_asset(dc, RECT{260, 16, 296, 50},
+      icons[static_cast<std::size_t>(state.page)], kCard));
+  RECT title_bounds{310, 18, client.right - 28, 49};
   draw_text(
       dc,
       title,
@@ -10627,14 +10587,22 @@ void draw_navigation_button(
   const bool selected = state.page == page;
   const bool pressed = (item.itemState & ODS_SELECTED) != 0;
   const COLORREF background =
-      pressed ? RGB(64, 78, 96)
+      pressed ? RGB(209, 229, 232)
               : selected ? kSidebarSelected : kSidebar;
   const HBRUSH brush = CreateSolidBrush(background);
   FillRect(item.hDC, &item.rcItem, brush);
   DeleteObject(brush);
 
+  constexpr std::array<ytec::uisupport::brand::Asset, 5> icons{
+      ytec::uisupport::brand::Asset::clone, ytec::uisupport::brand::Asset::create_image,
+      ytec::uisupport::brand::Asset::restore_image, ytec::uisupport::brand::Asset::boot_repair,
+      ytec::uisupport::brand::Asset::diagnostics};
+  const LONG center = (item.rcItem.top + item.rcItem.bottom) / 2;
+  static_cast<void>(ytec::uisupport::brand::draw_asset(item.hDC,
+      RECT{item.rcItem.left + 8, center - 14, item.rcItem.left + 36, center + 14},
+      icons[static_cast<std::size_t>(page)], background));
   RECT text_bounds = item.rcItem;
-  text_bounds.left += 16;
+  text_bounds.left += 44;
   const wchar_t* text = L"ドライブをクローン";
   if (page == Page::image_create) {
     text = L"イメージを作成";
@@ -10649,8 +10617,8 @@ void draw_navigation_button(
       item.hDC,
       text,
       text_bounds,
-      state.body_font,
-      selected ? RGB(255, 255, 255) : RGB(205, 217, 225),
+      state.small_font,
+      selected ? kTsumugiBlue : kInk,
       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
   if ((item.itemState & ODS_FOCUS) != 0) {
     RECT focus = item.rcItem;
@@ -11129,12 +11097,17 @@ void initialize_controls(AppState& state) {
     state.image_resume_platform_ready = false;
     state.image_resume_slot_present = true;
     state.restore_resume_platform_ready = false;
+    const std::wstring startup_error =
+        std::wstring(L"単一再開slotを通常イメージ作成用として安全に分類できません。\r\n"
+        L"unknown、corrupt、orphan、relink、またはidentity不一致は自動修復／削除せず保持し、"
+        L"全ての新しい書込み操作を開始しません。\r\n\r\n"
+        L"Resume storage cannot be verified. New writes are blocked; existing files are kept.\r\n\r\n") +
+        inspected.error().operation + L"\r\n" + inspected.error().message +
+        L"\r\nWin32: " + std::to_wstring(inspected.error().native_code);
     MessageBoxW(
         state.window,
-        L"単一再開slotを通常イメージ作成用として安全に分類できません。\r\n"
-        L"unknown、corrupt、orphan、relink、またはidentity不一致は自動修復／削除せず保持し、"
-        L"全ての新しい書込み操作を開始しません。",
-        L"イメージ作成の再開情報を確認できません",
+        startup_error.c_str(),
+        L"再開情報の確認失敗 / Resume storage unavailable",
         MB_OK | MB_ICONWARNING);
     return false;
   }
@@ -12508,6 +12481,8 @@ int WINAPI wWinMain(
   window_class.lpfnWndProc = window_proc;
   window_class.hInstance = instance;
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  window_class.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_TSUMUGI_DRIVE));
+  window_class.hIconSm = window_class.hIcon;
   window_class.hbrBackground =
       reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
   window_class.lpszClassName = kWindowClass;

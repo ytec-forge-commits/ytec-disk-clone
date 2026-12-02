@@ -1,0 +1,12 @@
+#include <windows.h>
+
+5700 RCDATA "brand/brand-mark.bgra"
+5701 RCDATA "brand/drive-hdd.bgra"
+5702 RCDATA "brand/drive-sata-ssd.bgra"
+5703 RCDATA "brand/drive-nvme-ssd.bgra"
+5704 RCDATA "brand/menu-clone.bgra"
+5705 RCDATA "brand/menu-create-image.bgra"
+5706 RCDATA "brand/menu-restore-image.bgra"
+5707 RCDATA "brand/menu-boot-repair.bgra"
+5708 RCDATA "brand/menu-rescue-media.bgra"
+5709 RCDATA "brand/menu-diagnostics.bgra"

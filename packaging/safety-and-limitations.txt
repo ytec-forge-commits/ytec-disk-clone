@@ -49,8 +49,8 @@ Y-TEC Tsumugi Drive 安全上の注意と既知の制限
 縮小移行
 --------
 
-- 現在の開発候補では、2台だけを使う縮小移行の直接クローンは準備中です。
-  クローン画面の安全ゲートは書き込みを開始しません。
+- 現在の開発候補は、コピー先内の一時WIMを使う縮小直接クローンを接続済みです。
+  全構成のVM受入は未完了です。一時領域不足では未完成・offlineのまま停止します。
 - コピー元をその場で縮小せず、コピー先だけへ小さいレイアウトを再作成します。
 - NTFS、exFAT、FAT32を縮小対象とします。
 - 未対応ファイルシステムは元サイズのRAWコピーだけを許可します。
@@ -88,3 +88,74 @@ VM、ADK未導入クリーンVM、UIマトリクス、代表実機は未完了�
 利用者が先に導入する必要があります。ADKの自動取得・自動導入は未接続です。
 
 確認が完了するまで公式バイナリを一般公開せず、実運用にも使用しません。
+
+English - safety and known limitations
+=====================================
+
+Critical precautions
+--------------------
+- Hardware acceptance is pending. Do not use with important data, production
+  systems or your only backup. Keep a verified backup on separate media.
+- Clone/restore targets and initial or unknown rescue USBs are erased completely.
+  Check model, capacity, connection, serial suffix and partition diagram, not just
+  disk number or capacity. Destructive actions require a summary and uppercase OK.
+- Do not disable or bypass UAC, Microsoft signatures, Secure Boot or BitLocker.
+
+Source protection
+-----------------
+The application does not write the source. Running Windows and VSS may perform
+ordinary writes, so Windows mode does not promise physical immutability. Use PE
+when this is required; PE also holds the source read-only at OS level. Operations
+stop if required read-only, stable-identity or source-state guarantees cannot be
+established.
+
+Intended stable support boundaries
+---------------------------------
+- Tested OS baselines: Windows 10 22H2 x64 and Windows 11 25H2 x64. This does not
+  mean every current product path passed the full OS matrix.
+- Windows 11 24H2 x64 is unverified in this candidate; compatibility is not claimed.
+  Windows 10 is identified as outside Microsoft support. Windows 11 26H1 x64 is
+  outside formal support until a corresponding official x64 ADK is confirmed.
+- Basic GPT/MBR: GPT-to-GPT, MBR-to-MBR and MBR-to-GPT. GPT-to-MBR, Dynamic Disk,
+  LDM, Storage Spaces and Windows software RAID are unsupported.
+- SATA HDD/SSD, NVMe and USB-attached disks are intended. USB flash drives are
+  excluded as clone, restore and data-recovery targets; creating a rescue boot
+  USB is a separate operation. 4Kn and 512-family/4Kn transitions
+  are conditional; normal cloning requires equal logical sector sizes.
+- BitLocker is an unguaranteed advanced feature; no source decryption writes.
+  Windows 7/8-family disks may be attempted with warning without a guarantee;
+  application execution on Windows 7/8 is not supported.
+
+Images and shrink migration
+---------------------------
+- One .tsumugi v1 container represents normal/shrink/selected/encrypted images
+  and rescue loss maps. Save on NTFS/exFAT; no FAT32 4-GiB splitting.
+- Restore always completely verifies the same held file. Lost encryption
+  passwords cannot be recovered. Stable UI/CLI does not open or convert old formats.
+- Direct shrink cloning now uses target-owned temporary WIM staging. Full VM
+  acceptance is pending; insufficient staging space leaves the target incomplete
+  and offline. The source is never shrunk in place; only the target is rebuilt.
+- Intended shrink filesystems: NTFS, exFAT, FAT32. Unsupported filesystems permit
+  only original-size RAW copying. Even one byte below the calculated minimum
+  stops before writing. Data recovery with missing data forbids shrink/conversion.
+
+Rescue USB and failure handling
+------------------------------
+- Minimum 8 GiB; recommended 16 GiB. Default 4 GiB FAT32 boot plus remaining NTFS
+  data; advanced settings may select exFAT data.
+- Verified Y-TEC USB updates preserve data. Initial/unknown USBs are fully erased.
+  The entire USB hosting the running PE is excluded from other erase targets.
+- Failure, cancellation, missing data and unverified results are not success.
+  A target may remain offline/incomplete after destructive processing starts.
+  Data recovery with unreadable ranges always reports partial data loss.
+- Inspect logs and disk state before recovery/retry. Power-loss resilience is not
+  a promise of uninterrupted power or recoverable data.
+
+Current candidate
+-----------------
+Safety components and direct entry points exist, but full mode integration, OS
+VMs, ADK-free clean VMs, UI matrices and hardware acceptance are incomplete.
+Historical VM successes do not establish acceptance of current 1.0.0 paths.
+Install the tested ADK/WinPE add-on and required update before media creation;
+automatic acquisition/installation remains gated. Official binaries are not for
+general publication or production use until required checks are complete.

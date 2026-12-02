@@ -282,6 +282,28 @@ class WindowsSnapshotVolumeBackend final
               L"オープン後の容量または論理セクターが固定済み要求と一致しません"));
     }
 
+    // NTFS may otherwise return a successful zero-byte read for the final
+    // sectors even though they lie within the verified partition geometry.
+    // This handle is snapshot-only and GENERIC_READ. validate_read_range
+    // still enforces the independently observed partition boundary.
+    DWORD extended_bytes_returned = 0;
+    if (!DeviceIoControl(
+            handle.get(),
+            FSCTL_ALLOW_EXTENDED_DASD_IO,
+            nullptr,
+            0,
+            nullptr,
+            0,
+            &extended_bytes_returned,
+            nullptr)) {
+      return clonecore::Result<
+          std::unique_ptr<clonecore::ISourceDiskReader>>::failure(
+          clonecore::make_win32_error(
+              clonecore::ErrorCode::io_failed,
+              L"Snapshot末尾の読取り許可 / Snapshot partition-tail read access",
+              GetLastError()));
+    }
+
     return clonecore::Result<
         std::unique_ptr<clonecore::ISourceDiskReader>>::success(
         std::make_unique<WindowsSnapshotVolumeReader>(

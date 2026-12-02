@@ -1,4 +1,5 @@
 #include "ytec/mediabuilder/driver_selection.h"
+#include "ytec/mediabuilder/driver_source_lease.h"
 
 #include "ytec/clonecore/error.h"
 #include "ytec/clonecore/unique_handle.h"
@@ -373,11 +374,21 @@ bool path_is_within(
 
 clonecore::Result<std::filesystem::path> inspect_directory(
     const std::filesystem::path& path,
-    const std::optional<std::filesystem::path>& required_parent = std::nullopt) {
+    const std::optional<std::filesystem::path>& required_parent = std::nullopt,
+    std::vector<clonecore::UniqueHandle>* retained = nullptr) {
+  const auto normalized=path.lexically_normal();
+  const bool local_volume_root=normalized.is_absolute()&&
+      normalized.root_name().native().size()==2U&&normalized.root_name().native()[1]==L':'&&
+      normalized==normalized.root_path();
+  // Holding a volume root without write sharing prevents DISM from opening
+  // the volume for servicing and makes its API report a RW mount as RO.
+  // Keep read-only access and deny deletion for this ancestor. Every package
+  // file and every non-root directory still denies write and delete sharing.
+  const DWORD retained_sharing=FILE_SHARE_READ|(local_volume_root?FILE_SHARE_WRITE:0U);
   clonecore::UniqueHandle handle(CreateFileW(
       path.c_str(),
-      0U,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      retained ? GENERIC_READ : 0U,
+      retained ? retained_sharing : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       nullptr,
       OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -422,16 +433,25 @@ clonecore::Result<std::filesystem::path> inspect_directory(
         L"ドライバーフォルダー範囲確認",
         L"フォルダーの最終パスが承認されたルート外へ移動しました"));
   }
+  if(retained){
+    if(retained->size()>=8192U){
+      return clonecore::Result<std::filesystem::path>::failure(driver_error(
+          clonecore::ErrorCode::invalid_data,ERROR_FILE_TOO_LARGE,
+          L"ドライバー保持上限",L"保持対象のファイル／フォルダーが安全上限を超えています"));
+    }
+    retained->push_back(std::move(handle));
+  }
   return final_path;
 }
 
 clonecore::Result<FileSnapshot> inspect_and_hash_file(
     const std::filesystem::path& path,
-    const std::optional<std::filesystem::path>& required_parent = std::nullopt) {
+    const std::optional<std::filesystem::path>& required_parent = std::nullopt,
+    std::vector<clonecore::UniqueHandle>* retained = nullptr) {
   clonecore::UniqueHandle handle(CreateFileW(
       path.c_str(),
       GENERIC_READ,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      retained ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       nullptr,
       OPEN_EXISTING,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
@@ -545,6 +565,14 @@ clonecore::Result<FileSnapshot> inspect_and_hash_file(
         L"ファイルが読取り中に差し替えられました"));
   }
 
+  if(retained){
+    if(retained->size()>=8192U){
+      return clonecore::Result<FileSnapshot>::failure(driver_error(
+          clonecore::ErrorCode::invalid_data,ERROR_FILE_TOO_LARGE,
+          L"ドライバー保持上限",L"保持対象のファイル／フォルダーが安全上限を超えています"));
+    }
+    retained->push_back(std::move(handle));
+  }
   return clonecore::Result<FileSnapshot>::success(FileSnapshot{
       .canonical_path = final_path.take_value(),
       .sha256 = digest_hex(digest.value()),
@@ -553,8 +581,9 @@ clonecore::Result<FileSnapshot> inspect_and_hash_file(
 }
 
 clonecore::Result<PackageSnapshot> snapshot_package_tree(
-    const std::filesystem::path& requested_root) {
-  auto inspected_root = inspect_directory(requested_root);
+    const std::filesystem::path& requested_root,
+    std::vector<clonecore::UniqueHandle>* retained = nullptr) {
+  auto inspected_root = inspect_directory(requested_root,std::nullopt,retained);
   if (!inspected_root) {
     return clonecore::Result<PackageSnapshot>::failure(inspected_root.error());
   }
@@ -595,12 +624,12 @@ clonecore::Result<PackageSnapshot> snapshot_package_tree(
           L"パッケージ内にリンクまたは通常外の要素があります"));
     }
     if (std::filesystem::is_directory(status)) {
-      auto directory = inspect_directory(entry_path, root);
+      auto directory = inspect_directory(entry_path, root,retained);
       if (!directory) {
         return clonecore::Result<PackageSnapshot>::failure(directory.error());
       }
     } else if (std::filesystem::is_regular_file(status)) {
-      auto file = inspect_and_hash_file(entry_path, root);
+      auto file = inspect_and_hash_file(entry_path, root,retained);
       if (!file) {
         return clonecore::Result<PackageSnapshot>::failure(file.error());
       }
@@ -717,6 +746,31 @@ clonecore::Result<PackageSnapshot> snapshot_package_tree(
       .file_count = entries.size(),
   });
 }
+
+class WindowsDriverSourceTreeLease final : public IDriverSourceTreeLease {
+ public:
+  WindowsDriverSourceTreeLease(PackageSnapshot snapshot,
+      std::vector<clonecore::UniqueHandle> handles)
+      : root_(std::move(snapshot.canonical_root)),
+        fingerprint_{std::move(snapshot.tree_sha256),snapshot.total_bytes,snapshot.file_count},
+        handles_(std::move(handles)) {}
+  const DriverSourceTreeFingerprint& fingerprint() const override {return fingerprint_;}
+  clonecore::Status revalidate() override {
+    auto current=snapshot_package_tree(root_);
+    if(!current){return clonecore::Status::failure(current.error());}
+    if(current.value().canonical_root!=root_ || current.value().tree_sha256!=fingerprint_.sha256 ||
+        current.value().total_bytes!=fingerprint_.total_bytes || current.value().file_count!=fingerprint_.file_count) {
+      return clonecore::Status::failure(driver_error(
+          clonecore::ErrorCode::identity_mismatch,ERROR_FILE_INVALID,
+          L"ドライバー保持内容の再検証",L"保持開始後にパッケージの構成または内容が変化しました"));
+    }
+    return clonecore::success_status();
+  }
+ private:
+  std::filesystem::path root_;
+  DriverSourceTreeFingerprint fingerprint_;
+  std::vector<clonecore::UniqueHandle> handles_;
+};
 
 std::optional<DriverCategory> category_for_guid(const GUID& guid) noexcept {
   if (IsEqualGUID(guid, kStorageAdapterClass) ||
@@ -997,34 +1051,6 @@ SignatureEvidence verify_inf_signature(
   };
 }
 
-clonecore::Result<std::string> candidate_id(
-    const DriverOrigin origin,
-    const DriverCategory category,
-    const std::filesystem::path& inf_path) {
-  Sha256 hash;
-  const auto initialized = hash.initialize();
-  if (!initialized) {
-    return clonecore::Result<std::string>::failure(initialized.error());
-  }
-  const std::array<std::byte, 2U> prefix{
-      static_cast<std::byte>(origin), static_cast<std::byte>(category)};
-  auto updated = hash.update(prefix);
-  if (!updated) {
-    return clonecore::Result<std::string>::failure(updated.error());
-  }
-  const std::wstring lower_path = lower_text(inf_path.lexically_normal().native());
-  updated = hash.update(std::as_bytes(std::span<const wchar_t>(
-      lower_path.data(), lower_path.size())));
-  if (!updated) {
-    return clonecore::Result<std::string>::failure(updated.error());
-  }
-  auto digest = hash.finish();
-  if (!digest) {
-    return clonecore::Result<std::string>::failure(digest.error());
-  }
-  return clonecore::Result<std::string>::success(digest_hex(digest.value()));
-}
-
 clonecore::Result<DriverCandidateEvidence> inspect_inf_candidate(
     const DriverOrigin origin,
     const DriverCategory category,
@@ -1059,7 +1085,15 @@ clonecore::Result<DriverCandidateEvidence> inspect_inf_candidate(
         L"選択対象が.inf通常ファイルではありません"));
   }
   const SignatureEvidence signature = verify_inf_signature(inf.value().canonical_path);
-  auto id = candidate_id(origin, category, inf.value().canonical_path);
+  auto id = make_driver_candidate_id_v2({
+      .origin=origin,
+      .category=category,
+      .inf_path=inf.value().canonical_path,
+      .inf_sha256=inf.value().sha256,
+      .package_tree_sha256=package.value().tree_sha256,
+      .package_total_bytes=package.value().total_bytes,
+      .package_file_count=package.value().file_count,
+  });
   if (!id) {
     return clonecore::Result<DriverCandidateEvidence>::failure(id.error());
   }
@@ -1442,6 +1476,54 @@ DriverDiscoveryReport discover_manufacturer_driver_candidates(
   return report;
 }
 
+clonecore::Result<std::unique_ptr<IDriverSourceTreeLease>> hold_driver_source_tree(
+    const std::filesystem::path& requested_root) {
+  using Result=clonecore::Result<std::unique_ptr<IDriverSourceTreeLease>>;
+  const auto root=requested_root.lexically_normal();
+  // Local drive paths only: acquiring a lease must not initiate network I/O.
+  if(!root.is_absolute() || root.root_name().native().size()!=2U ||
+      root.root_name().native()[1]!=L':' || root==root.root_path()) {
+    return Result::failure(driver_error(clonecore::ErrorCode::invalid_argument,
+        ERROR_BAD_PATHNAME,L"ドライバー入力保持",L"ローカルドライブ内のパッケージフォルダーが必要です"));
+  }
+  for(const auto& part:requested_root){if(part==L".."){return Result::failure(driver_error(
+      clonecore::ErrorCode::invalid_argument,ERROR_BAD_PATHNAME,
+      L"ドライバー入力保持",L"親フォルダー参照を含むパスは使用しません"));}}
+  const UINT drive_type=GetDriveTypeW(root.root_path().c_str());
+  if(drive_type!=DRIVE_FIXED && drive_type!=DRIVE_REMOVABLE &&
+      drive_type!=DRIVE_CDROM && drive_type!=DRIVE_RAMDISK) {
+    return Result::failure(driver_error(clonecore::ErrorCode::invalid_argument,
+        ERROR_BAD_NETPATH,L"ドライバー入力保持",
+        L"ネットワーク割当または種別不明のドライブは使用しません"));
+  }
+  std::vector<clonecore::UniqueHandle> handles;
+  std::vector<std::filesystem::path> ancestors;
+  for(auto current=root.parent_path();!current.empty();current=current.parent_path()) {
+    if(ancestors.size()>=256U){return Result::failure(driver_error(
+        clonecore::ErrorCode::invalid_argument,ERROR_BAD_PATHNAME,
+        L"ドライバー入力保持",L"親パスの深さが安全上限を超えています"));}
+    ancestors.push_back(current);
+    if(current==current.root_path()){break;}
+  }
+  // Hold the path from the volume root down, before opening any package file.
+  for(auto it=ancestors.rbegin();it!=ancestors.rend();++it) {
+    auto inspected=inspect_directory(*it,std::nullopt,&handles);
+    if(!inspected){return Result::failure(inspected.error());}
+    if(!equal_text_case_insensitive(inspected.value().native(),it->native())) {
+      return Result::failure(driver_error(clonecore::ErrorCode::identity_mismatch,
+          ERROR_BAD_PATHNAME,L"ドライバー保持親パス",L"親パスの実体が指定したパスと一致しません"));
+    }
+  }
+  auto snapshot=snapshot_package_tree(root,&handles);
+  if(!snapshot){return Result::failure(snapshot.error());}
+  if(!equal_text_case_insensitive(snapshot.value().canonical_root.native(),root.native())) {
+    return Result::failure(driver_error(clonecore::ErrorCode::identity_mismatch,
+        ERROR_BAD_PATHNAME,L"ドライバー保持パス",L"パッケージの実体が指定したパスと一致しません"));
+  }
+  return Result::success(std::make_unique<WindowsDriverSourceTreeLease>(
+      snapshot.take_value(),std::move(handles)));
+}
+
 clonecore::Status revalidate_driver_injection_plan(
     const DriverInjectionPlan& plan) {
   if (plan.items().empty() || plan.items().size() != plan.commands().size()) {
@@ -1557,6 +1639,116 @@ clonecore::Status revalidate_driver_injection_plan(
     }
   }
   return clonecore::success_status();
+}
+
+namespace {
+clonecore::Status verify_held_dism_modules(const std::filesystem::path& root) {
+  auto environment=make_windows_adk_environment();
+  std::error_code error;
+  std::filesystem::recursive_directory_iterator it(root,std::filesystem::directory_options::none,error);
+  const std::filesystem::recursive_directory_iterator end;
+  std::size_t modules{};
+  while(!error && it!=end) {
+    const auto extension=lower_text(it->path().extension().native());
+    if(extension==L".exe" || extension==L".dll") {
+      const auto trusted=environment->verify_microsoft_signed_executable(it->path());
+      if(!trusted){return trusted;}
+      ++modules;
+    }
+    it.increment(error);
+  }
+  if(error || modules==0U){return clonecore::Status::failure(driver_error(
+      clonecore::ErrorCode::verification_failed,error ? static_cast<DWORD>(error.value()) : ERROR_FILE_NOT_FOUND,
+      L"DISM実行モジュール検証",L"DISMの実行モジュールを完全に検証できません"));}
+  return clonecore::success_status();
+}
+
+class WindowsDriverInjectionSourceLease final : public IDriverInjectionSourceLease {
+ public:
+  WindowsDriverInjectionSourceLease(DriverInjectionPlan plan,
+      std::vector<std::unique_ptr<IDriverSourceTreeLease>> trees)
+      : plan_(std::move(plan)),trees_(std::move(trees)) {}
+  clonecore::Status revalidate() override {
+    for(const auto& tree:trees_) {
+      const auto verified=tree->revalidate();
+      if(!verified){return verified;}
+    }
+    auto trusted=revalidate_driver_injection_plan(plan_);
+    if(!trusted){return trusted;}
+    trusted=verify_held_dism_modules(plan_.dism_path().parent_path());
+    if(!trusted){return trusted;}
+    // Signature/PnP checks can take time; notice new members added meanwhile.
+    for(const auto& tree:trees_) {
+      const auto verified=tree->revalidate();
+      if(!verified){return verified;}
+    }
+    return clonecore::success_status();
+  }
+ private:
+  DriverInjectionPlan plan_;
+  std::vector<std::unique_ptr<IDriverSourceTreeLease>> trees_;
+};
+}
+
+clonecore::Result<std::unique_ptr<IDriverInjectionSourceLease>> hold_driver_injection_sources(
+    const DriverInjectionPlan& plan) {
+  using Result=clonecore::Result<std::unique_ptr<IDriverInjectionSourceLease>>;
+  if(plan.items().empty() || plan.items().size()!=plan.commands().size()) {
+    return Result::failure(driver_error(clonecore::ErrorCode::invalid_argument,
+        ERROR_INVALID_DATA,L"ドライバー入力保持",L"明示選択された追加計画が必要です"));
+  }
+  std::vector<std::filesystem::path> roots{plan.dism_path().parent_path()};
+  for(const auto& item:plan.items()) {
+    if(std::none_of(roots.begin(),roots.end(),[&](const auto& root){
+        return equal_text_case_insensitive(root.lexically_normal().native(),item.package_root.lexically_normal().native());})) {
+      roots.push_back(item.package_root);
+    }
+  }
+  std::vector<std::unique_ptr<IDriverSourceTreeLease>> trees;
+  for(const auto& root:roots) {
+    auto held=hold_driver_source_tree(root);
+    if(!held){return Result::failure(held.error());}
+    trees.push_back(held.take_value());
+  }
+  auto lease=std::make_unique<WindowsDriverInjectionSourceLease>(plan,std::move(trees));
+  const auto verified=lease->revalidate();
+  if(!verified){return Result::failure(verified.error());}
+  return Result::success(std::move(lease));
+}
+namespace {
+class SignedDismApiTree final : public IDriverSourceTreeLease {
+ public:
+  SignedDismApiTree(std::unique_ptr<IDriverSourceTreeLease> tree,
+      std::vector<clonecore::UniqueHandle> exact,const std::filesystem::path& root)
+      : tree_(std::move(tree)),exact_(std::move(exact)),root_(root) {}
+  const DriverSourceTreeFingerprint& fingerprint() const override {return tree_->fingerprint();}
+  clonecore::Status revalidate() override {
+    auto verified=tree_->revalidate();if(!verified){return verified;}
+    verified=verify_held_dism_modules(root_);if(!verified){return verified;}
+    return tree_->revalidate();
+  }
+ private:
+  std::unique_ptr<IDriverSourceTreeLease> tree_;
+  std::vector<clonecore::UniqueHandle> exact_;
+  std::filesystem::path root_;
+};
+}
+clonecore::Result<std::unique_ptr<IDriverSourceTreeLease>> hold_signed_dism_api_runtime_tree(
+    const std::filesystem::path& dism) {
+  using Return=clonecore::Result<std::unique_ptr<IDriverSourceTreeLease>>;
+  const auto root=dism.parent_path();
+  auto tree=hold_driver_source_tree(root);if(!tree){return Return::failure(tree.error());}
+  std::vector<clonecore::UniqueHandle> exact;
+  const auto dll=root/L"dismapi.dll";
+  const auto file=inspect_and_hash_file(dll,root,&exact);
+  if(!file){return Return::failure(driver_error(clonecore::ErrorCode::verification_failed,
+      file.error().native_code,L"DISM API実体保持",L"保持対象に通常のdismapi.dllがありません"));}
+  auto trust=make_windows_adk_environment();
+  const auto verified=trust->verify_microsoft_signed_executable(dll);
+  if(!verified){return Return::failure(verified.error());}
+  auto held=std::make_unique<SignedDismApiTree>(tree.take_value(),std::move(exact),root);
+  const auto fresh=held->revalidate();if(!fresh){return Return::failure(fresh.error());}
+  return Return::success(std::move(held));
 }
 
 }  // namespace ytec::mediabuilder

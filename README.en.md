@@ -4,17 +4,12 @@
 
 Operation manual: [Japanese](docs/operation-manual.md) | [English](docs/operation-manual.en.md)
 
-This republication covers source and documents; general product-ZIP
-distribution is on hold. Source: <https://github.com/ytec-forge-commits/ytec-disk-clone>
-Product page: <https://ytec.cloudfree.jp/forge/projects/tsumugi-drive/>
-Contact: <https://ytec.cloudfree.jp/forge/contact/>
-The pinned source has Japanese UI. Existing uncommitted English UI and icon
-changes are not integrated. See [republication status](docs/republication-status.md).
+The December 3 development snapshot includes Japanese and English UI, VSS cloning changes, and recovery work for BCD and WinRE. The standard GPT system clone stops before writing to the target. See the [test results and remaining work](docs/republication-status.md).
 
 Y-TEC Tsumugi Drive is a Windows x64 native application for safety-first disk
 cloning, image creation and restore, and boot repair on Windows and Windows PE.
 
-> **This repository contains the `1.0.0-internal-beta` pre-release validation
+> **This repository contains the `1.0.0-internal-beta-20261203` pre-release validation
 > candidate, not the stable 1.0.0 release.** Representative hardware acceptance and the
 > final distribution audit are incomplete. Do not use this build with important
 > data, production systems, or as your only backup.
@@ -28,9 +23,7 @@ The authoritative product specification is currently written in Japanese in
 [DiskClone_Development_Spec.md](DiskClone_Development_Spec.md). Historical
 phase and handover documents are retained as engineering evidence; they do not
 mean that the current product path is complete.
-This republication uses Markdown document masters and does not carry forward old
-DOCX or PDF artifacts. Operation-manual PDFs are newly generated documents
-from this source's Markdown documents.
+Use the Markdown manuals linked above for current operating instructions. The PDFs document the September 2026 snapshot.
 
 ## Intended 1.0 scope
 

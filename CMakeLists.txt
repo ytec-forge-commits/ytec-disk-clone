@@ -133,6 +133,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(YTEC_ENABLE_ASAN "Enable MSVC AddressSanitizer instrumentation" OFF)
 option(YTEC_ENABLE_MSVC_ANALYZE "Enable MSVC native code analysis" OFF)
+if(YTEC_ENABLE_ASAN)
+  # CMake's default MSVC Debug flags add RTC and incremental linking, both
+  # unsupported by ASan. Override only this generation's directory variables;
+  # the normal Debug configuration retains its original cache defaults.
+  foreach(_ytec_asan_configuration "" "_DEBUG" "_RELEASE" "_RELWITHDEBINFO" "_MINSIZEREL")
+    foreach(_ytec_asan_language C CXX)
+      set(_ytec_asan_flags_variable "CMAKE_${_ytec_asan_language}_FLAGS${_ytec_asan_configuration}")
+      string(REGEX REPLACE "(^|[ \t])[-/]RTC[1su]*([ \t]|$)" "\\1\\2"
+        ${_ytec_asan_flags_variable} "${${_ytec_asan_flags_variable}}")
+      string(REGEX REPLACE "(^|[ \t])/ZI([ \t]|$)" "\\1/Zi\\2"
+        ${_ytec_asan_flags_variable} "${${_ytec_asan_flags_variable}}")
+    endforeach()
+    foreach(_ytec_asan_link_kind EXE SHARED MODULE)
+      set(_ytec_asan_link_variable "CMAKE_${_ytec_asan_link_kind}_LINKER_FLAGS${_ytec_asan_configuration}")
+      string(REGEX REPLACE "(^|[ \t])[-/]INCREMENTAL(:[^ \t]*)?([ \t]|$)" "\\1\\3"
+        ${_ytec_asan_link_variable} "${${_ytec_asan_link_variable}}")
+    endforeach()
+  endforeach()
+endif()
 option(
   YTEC_BUILD_DESTRUCTIVE_VM_TESTS
   "Build VM-only destructive disk integration harnesses"
@@ -169,6 +188,12 @@ function(ytec_add_product_version_resource target original_filename description)
   set(YTEC_RC_INTERNAL_NAME "${target}")
   set(YTEC_RC_ORIGINAL_FILENAME "${original_filename}")
   set(YTEC_RC_FILE_DESCRIPTION "${description}")
+  get_target_property(_ytec_version_target_type "${target}" TYPE)
+  if(_ytec_version_target_type STREQUAL "SHARED_LIBRARY")
+    set(YTEC_RC_FILE_TYPE VFT_DLL)
+  else()
+    set(YTEC_RC_FILE_TYPE VFT_APP)
+  endif()
   set(_ytec_rc_output_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/version")
   file(MAKE_DIRECTORY "${_ytec_rc_output_dir}")
   set(_ytec_rc_output "${_ytec_rc_output_dir}/${target}-version.rc")
@@ -199,6 +224,11 @@ ytec_add_product_version_resource(
   ytec-winpe-gui
   "ytec-winpe-gui.exe"
   "Y-TEC Tsumugi Drive WinPE GUI"
+)
+ytec_add_product_version_resource(
+  ytec-rescue-wim-bridge
+  "ytec-rescue-wim-bridge.dll"
+  "Y-TEC Tsumugi Drive Rescue WIM Bridge"
 )
 
 if(BUILD_TESTING)

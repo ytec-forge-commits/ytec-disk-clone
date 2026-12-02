@@ -76,6 +76,7 @@ WinReDiagnosticReport missing_diagnostic() {
       .source_state = ytec::bootrepair::WinReSourceState::missing,
       .microsoft_signature_verified = true,
       .read_only_command = true,
+      .enablement = ytec::bootrepair::WinReEnablement::disabled,
   };
 }
 
@@ -88,6 +89,7 @@ WinReDiagnosticReport fallback_diagnostic(const std::uint64_t length) {
       .microsoft_signature_verified = true,
       .read_only_command = true,
       .fallback_image_present = true,
+      .enablement = ytec::bootrepair::WinReEnablement::disabled,
   };
 }
 
@@ -109,6 +111,7 @@ WinReDiagnosticReport registered_diagnostic(
       .registered_path_kind_reported = true,
       .registered_location_matches_expected_disk = true,
       .registered_image_present = true,
+      .enablement = ytec::bootrepair::WinReEnablement::enabled,
   };
 }
 
@@ -126,6 +129,7 @@ WinReDiagnosticReport cloned_source_stale_diagnostic(
       .registered_location_matches_expected_disk = false,
       .registered_location_mismatch_classified_as_cloned_source_stale =
           true,
+      .enablement = ytec::bootrepair::WinReEnablement::enabled,
   };
 }
 
@@ -749,12 +753,99 @@ void test_identity_equivalence_binds_every_field() {
       "Complete SHA-256 must be part of immutable evidence");
 }
 
+void test_native_runner_rejects_unbound_winre_mutation_before_launch() {
+  // A nonexistent executable makes the regression safe even before the guard
+  // exists: this test must never launch the host's real REAgentC.
+  std::array<wchar_t, MAX_PATH + 1U> temporary{};
+  const auto count = GetTempPathW(
+      static_cast<DWORD>(temporary.size()), temporary.data());
+  check(count > 0U && count < temporary.size(), "Temporary path unavailable");
+  const std::wstring root = std::wstring(temporary.data()) +
+      L"ytec-no-reagentc-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+      std::to_wstring(GetTickCount64());
+  check(GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES,
+        "The synthetic executable parent must not exist");
+  const std::array<std::vector<std::wstring>, 6U> mutating_arguments{{
+      {L"/enable", L"/target", L"W:\\Windows"},
+      {L"/disable", L"/target", L"W:\\Windows"},
+      {L"/setreimage", L"/path", L"R:\\Recovery\\WindowsRE",
+       L"/target", L"W:\\Windows"},
+      {L"/info", L"/target", L"W:\\Windows", L"/enable"},
+      {L"/ENABLE"},
+      {},
+  }};
+  for (const bool servicing : {false, true}) {
+    auto runner = servicing
+        ? ytec::bootrepair::make_windows_servicing_process_runner()
+        : ytec::bootrepair::make_windows_process_runner();
+    for (const auto& arguments : mutating_arguments) {
+      const auto result = runner->run(root + L"\\ReAgEnTc.ExE", arguments, L"");
+      check(!result.has_value() &&
+                result.error().code == ErrorCode::unsupported_layout &&
+                result.error().native_code == ERROR_NOT_SUPPORTED,
+            "Native runner must refuse unbound WinRE mutation before CreateProcess");
+      std::size_t callbacks = 0U;
+      const auto streamed = runner->run_streamed(
+          root + L"/reagentc.exe", arguments, L"",
+          [&callbacks](const std::string_view) { ++callbacks; });
+      check(!streamed.has_value() &&
+                streamed.error().native_code == ERROR_NOT_SUPPORTED &&
+                callbacks == 0U,
+            "Streaming must not bypass the native WinRE mutation guard");
+    }
+    for (const auto& arguments :
+         std::array<std::vector<std::wstring>, 2U>{{
+             {L"/info"}, {L"/INFO", L"/TARGET", L"W:\\Windows"}}}) {
+      const auto info = runner->run(
+          root + L"\\reagentc.exe", arguments, temporary.data());
+      check(!info.has_value() &&
+                info.error().code == ErrorCode::io_failed &&
+                (info.error().native_code == ERROR_PATH_NOT_FOUND ||
+                 info.error().native_code == ERROR_FILE_NOT_FOUND),
+            "Read-only REAgentC diagnostics must still reach process creation");
+    }
+  }
+}
+
+void test_enablement_proof_required_for_commit_and_rollback() {
+  using ytec::bootrepair::WinReEnablement;
+  for(const auto state:{WinReEnablement::disabled,WinReEnablement::unknown}) {
+    Fixture fixture;
+    fixture.diagnostic.reports[0].enablement=state;
+    fixture.diagnostic.reports.push_back(missing_diagnostic());
+    const auto result=ytec::bootrepair::execute_winre_registration_transaction(
+        fixture.request,fixture.trust,fixture.process,fixture.locker,fixture.guard,fixture.diagnostic);
+    check(result && result.value().outcome==WinReRegistrationOutcome::failed_rolled_back &&
+        !result.value().registration_verified && result.value().rollback_verified,
+        "matching target path and WIM with Disabled/unknown status must not prove WinRE enabled");
+  }
+  for(const auto state:{WinReEnablement::enabled,WinReEnablement::unknown}) {
+    Fixture fixture;
+    fixture.diagnostic.reports[0].registered_partition_number=8U;
+    auto rollback=missing_diagnostic();rollback.enablement=state;
+    fixture.diagnostic.reports.push_back(rollback);
+    const auto result=ytec::bootrepair::execute_winre_registration_transaction(
+        fixture.request,fixture.trust,fixture.process,fixture.locker,fixture.guard,fixture.diagnostic);
+    check(result && result.value().outcome==WinReRegistrationOutcome::failed_rollback_incomplete &&
+        !result.value().rollback_verified,
+        "a missing location with Enabled/unknown status must not prove disabled rollback");
+  }
+  Fixture unknown_prior;
+  unknown_prior.request.prior_diagnostic.enablement=WinReEnablement::unknown;
+  const auto result=ytec::bootrepair::execute_winre_registration_transaction(
+      unknown_prior.request,unknown_prior.trust,unknown_prior.process,unknown_prior.locker,
+      unknown_prior.guard,unknown_prior.diagnostic);
+  check(!result && unknown_prior.process.invocations.empty() && unknown_prior.locker.paths.empty(),
+      "unknown prior enablement must stop before acquiring mutation dependencies or launching commands");
+}
 }  // namespace
 
 int main() {
   try {
+    test_native_runner_rejects_unbound_winre_mutation_before_launch();
     test_argument_builders_are_fixed_and_validate_paths();
     test_partial_outcome_performs_zero_io();
+    test_enablement_proof_required_for_commit_and_rollback();
     test_success_locks_identity_and_verifies_registration();
     test_expected_registered_path_kind_is_immutable();
     test_validation_trust_and_identity_fail_before_mutation();

@@ -2,6 +2,9 @@ add_library(
   VssRequester
   STATIC
     src/workflow.cpp
+    src/asr_bcd.cpp
+    src/asr_esp.cpp
+    src/callback_esp_reader.cpp
     src/snapshot_reader.cpp
     src/snapshot_metadata.cpp
     src/snapshot_plan.cpp

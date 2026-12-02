@@ -438,6 +438,10 @@ Result<WinReDiagnosticReport> inspect_winre_source(
         std::move(report));
   }
 
+  const auto enablement=parse_reagentc_enablement(process.value().standard_output);
+  if(!enablement) { return Result<WinReDiagnosticReport>::failure(enablement.error()); }
+  report.enablement=enablement.value();
+
   const auto registered = parse_reagentc_registered_location(
       process.value().standard_output);
   if (!registered) {

@@ -146,6 +146,7 @@ class MockBackend final : public ytec::vssrequester::IWorkflowBackend {
       const std::vector<ytec::vssrequester::SnapshotMapping>& received)
       override {
     copied_mapping_count = received.size();
+    copied_mappings = received;
     return step("copy");
   }
   ytec::clonecore::Status backup_complete() override {
@@ -161,6 +162,7 @@ class MockBackend final : public ytec::vssrequester::IWorkflowBackend {
 
   std::vector<std::string> calls;
   std::vector<std::wstring> added_volumes;
+  std::vector<ytec::vssrequester::SnapshotMapping> copied_mappings;
   std::vector<ytec::vssrequester::WriterStatus> writers{
       ytec::vssrequester::WriterStatus{
           .name = L"System Writer",
@@ -361,6 +363,40 @@ void test_wrong_snapshot_mapping_prevents_copy() {
         "Unverified snapshot mapping must not be read");
   check(backend.calls.back() == "delete",
         "Mapping failure must delete the snapshot set");
+}
+
+void test_reversed_provider_mappings_are_bound_in_requested_volume_order() {
+  MockBackend backend;
+  backend.mappings = {
+      {.original_volume_guid_path = volume_path(L'2'),
+       .snapshot_id = guid_value(L'8'),
+       .snapshot_device_path = L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy28",
+       .provider_id = L"{eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee}",
+       .creation_timestamp = 2'008},
+      {.original_volume_guid_path = volume_path(L'1'),
+       .snapshot_id = guid_value(L'7'),
+       .snapshot_device_path = L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy17",
+       .provider_id = L"{dddddddd-dddd-dddd-dddd-dddddddddddd}",
+       .creation_timestamp = 1'007},
+  };
+  auto request = valid_request();
+  // Only GUID letter case differs; identity still denotes the same volume.
+  request.volumes[0].volume_guid_path = L"\\\\?\\Volume{00000000-0000-0000-0000-00000000000A}\\";
+  backend.mappings[1].original_volume_guid_path = L"\\\\?\\Volume{00000000-0000-0000-0000-00000000000a}\\";
+  const auto result = ytec::vssrequester::execute_backup_workflow(request, backend);
+  check(result.has_value() && backend.copied_mappings.size() == 2U,
+        "Valid reverse-order provider output must remain usable");
+  const auto& first = backend.copied_mappings[0];
+  const auto& second = backend.copied_mappings[1];
+  check(first.snapshot_device_path == L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy17" &&
+            first.snapshot_id == L"{00000000-0000-0000-0000-000000000007}" &&
+            first.provider_id == L"{dddddddd-dddd-dddd-dddd-dddddddddddd}" &&
+            first.creation_timestamp == 1'007 &&
+            second.snapshot_device_path == L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy28" &&
+            second.snapshot_id == L"{00000000-0000-0000-0000-000000000008}" &&
+            second.provider_id == L"{eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee}" &&
+            second.creation_timestamp == 2'008,
+        "Copy callback must receive each exact snapshot generation in requested source-volume order");
 }
 
 void test_duplicate_snapshot_id_prevents_copy() {
@@ -626,6 +662,8 @@ int main() {
        test_empty_writer_state_is_not_ignored},
       {"wrong_snapshot_mapping_prevents_copy",
        test_wrong_snapshot_mapping_prevents_copy},
+      {"reversed_provider_mappings_are_bound_in_requested_volume_order",
+       test_reversed_provider_mappings_are_bound_in_requested_volume_order},
       {"duplicate_snapshot_id_prevents_copy",
        test_duplicate_snapshot_id_prevents_copy},
       {"failure_after_set_creation_always_attempts_cleanup",

@@ -2,6 +2,8 @@
 
 #include "ytec/bootrepair/standalone_repair.h"
 #include "ytec/bootrepair/system_volume_mount.h"
+#include "ytec/bootrepair/clone_source_winre.h"
+#include "ytec/bootrepair/winre_metadata_transaction.h"
 #include "ytec/clonecore/disk_identity.h"
 #include "ytec/clonecore/result.h"
 #include "ytec/diskmodel/disk_inventory.h"
@@ -19,6 +21,11 @@ struct CloneBootFinalizationRequest final {
   diskmodel::PartitionStyle expected_style{
       diskmodel::PartitionStyle::unknown};
   std::optional<std::uint64_t> expected_windows_partition_offset;
+  // A caller-owned source observation with retained-snapshot content evidence.
+  // When present, content evidence is required before mounting, and recovery
+  // metadata must be independently finalized. The value grants no restart or
+  // snapshot authority; the caller retains the active source context throughout.
+  std::optional<CloneSourceWinReState> source_winre;
 };
 
 struct CloneBootFinalizationReport final {
@@ -28,7 +35,24 @@ struct CloneBootFinalizationReport final {
   bool temporary_mounts_released{};
   bool final_target_reidentified{};
   bool partition_layout_unchanged{};
+  // Durable BCD/XML commit evidence, not proof of WinRE enablement or boot.
+  std::optional<WinReMetadataReport> winre_metadata;
 };
+
+class ICloneWinReMetadataFinalizer {
+ public:
+  virtual ~ICloneWinReMetadataFinalizer() = default;
+  [[nodiscard]] virtual clonecore::Result<WinReMetadataReport> execute(
+      const CloneSourceWinReState& source,
+      const clonecore::StableDiskIdentity& expected_target,
+      const diskmodel::DiskInfo& reviewed_target,
+      std::uint64_t system_partition_offset) = 0;
+};
+
+// Only for an already confirmed, caller-owned clone operation. This component
+// commits recovery metadata; it does not grant snapshot or restart authority.
+[[nodiscard]] std::unique_ptr<ICloneWinReMetadataFinalizer>
+make_windows_clone_winre_metadata_finalizer(diskmodel::IDiskInventoryProvider& inventory);
 
 // Read-only observations that are deliberately kept separate from disk
 // mutation.  The Windows implementation uses Volume GUID enumeration and an
@@ -79,7 +103,8 @@ finalize_cloned_windows_boot(
     ICloneBootFinalizationVolumeProvider& volume_provider,
     IEfiBootOwnershipInspector& efi_ownership_inspector,
     ISystemVolumeMountApi& mount_api,
-    IStandaloneBootRepairService& boot_repair_service);
+    IStandaloneBootRepairService& boot_repair_service,
+    ICloneWinReMetadataFinalizer* winre_finalizer = nullptr);
 
 // Uses only Windows public APIs and is valid from both the installed Windows
 // application and WinPE.  The caller must keep the already cloned target

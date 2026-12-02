@@ -7,7 +7,9 @@ param(
     [int]$MaximumInputBytes = 65536,
 
     [ValidateRange(0, 2)]
-    [int]$FuzzerVerbosity = 1
+    [int]$FuzzerVerbosity = 1,
+
+    [string]$BuildDirectory = 'out\build\msvc-x64-libfuzzer'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,7 +75,11 @@ $repositoryRoot = [IO.Path]::GetFullPath(
     (Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $repositoryRoot 'scripts\Enter-MsvcEnvironment.ps1')
 
-$buildDirectory = Join-Path $repositoryRoot 'out\build\msvc-x64-libfuzzer'
+$buildDirectory = [IO.Path]::GetFullPath((Join-Path $repositoryRoot $BuildDirectory))
+$buildRoot = (Join-Path $repositoryRoot 'out\build') + [IO.Path]::DirectorySeparatorChar
+if (-not $buildDirectory.StartsWith($buildRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'ImageFuzz build directory must be under the project out/build directory.'
+}
 & cmake --preset msvc-x64 -B $buildDirectory `
     -DYTEC_BUILD_IMAGE_LIBFUZZER=ON
 if ($LASTEXITCODE -ne 0) {

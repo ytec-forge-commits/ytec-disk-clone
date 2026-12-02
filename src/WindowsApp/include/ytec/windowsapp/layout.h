@@ -22,6 +22,46 @@ struct CloneColumnLayout final {
   HorizontalBounds target_control;
 };
 
+struct MainHeaderLayout final {
+  HorizontalBounds heading;
+  HorizontalBounds language;
+  HorizontalBounds refresh;
+};
+
+// Header/navigation and the action row stay outside this scrolling viewport.
+struct WorkAreaViewport final {
+  int top{};
+  int bottom{};
+  int virtual_client_height{};
+  int maximum_scroll{};
+  int scroll{};
+};
+
+[[nodiscard]] WorkAreaViewport calculate_work_area_viewport(
+    int client_height, int required_height, int requested_scroll) noexcept;
+[[nodiscard]] int reveal_work_area_control(
+    const WorkAreaViewport& viewport, int logical_top, int logical_bottom) noexcept;
+
+struct CloneVerticalLayout final {
+  int stepper_bottom{};
+  int card_top{};
+  int card_bottom{};
+  int combo_top{};
+  int summary_top{};
+  int bar_top{};
+  int parts_top{};
+  int badge_top{};
+  int progress_top{};
+  int guidance_top{};
+  int guidance_bottom{};
+  int details_top{};
+  int details_bottom{};
+};
+
+[[nodiscard]] MainHeaderLayout calculate_main_header_layout(int client_width) noexcept;
+[[nodiscard]] CloneVerticalLayout calculate_clone_vertical_layout(
+    int client_height, bool details_expanded = false) noexcept;
+
 struct RescueMediaControlLayout final {
   HorizontalBounds card;
   HorizontalBounds kind_control;

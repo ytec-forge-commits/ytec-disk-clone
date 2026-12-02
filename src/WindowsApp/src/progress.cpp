@@ -48,18 +48,52 @@ std::wstring_view stage_label(const OperationStage stage) noexcept {
 }
 
 std::wstring_view online_image_stage_label(
-    const clonecore::DiskOperationStage stage) noexcept {
+    const clonecore::DiskOperationStage stage,
+    const TransferProgressOperation operation,
+    const UiLanguage language) noexcept {
+  const bool english=language==UiLanguage::english;
+  if(operation==TransferProgressOperation::image_restore || operation==TransferProgressOperation::drive_clone) {
+    const bool restore=operation==TransferProgressOperation::image_restore;
+    switch(stage) {
+      case clonecore::DiskOperationStage::planning:
+        return english?L"Checking source and destination":L"入力と復元先を安全確認中";
+      case clonecore::DiskOperationStage::verifying_source:
+        return english?L"Verifying input data":L"入力データを検証中";
+      case clonecore::DiskOperationStage::invalidating_target:
+        return english?L"Preparing destination":L"復元先を準備中";
+      case clonecore::DiskOperationStage::copying_data:
+        return restore?(english?L"Restoring image data to destination":L"画像データを復元先へ復元中"):
+          (english?L"Cloning source data to destination":L"コピー元のデータを復元先へ複製中");
+      case clonecore::DiskOperationStage::flushing_data:
+        return english?L"Flushing destination data":L"復元先への書込みを確定中";
+      case clonecore::DiskOperationStage::staging_partition_table:
+        return english?L"Preparing partition table":L"パーティション表を準備中";
+      case clonecore::DiskOperationStage::committing_partition_table:
+        return english?L"Finalizing partition table":L"パーティション表を確定中";
+      case clonecore::DiskOperationStage::validating_conversion:
+        return english?L"Checking partition conversion":L"パーティション形式の変換条件を確認中";
+      case clonecore::DiskOperationStage::converting_partition_style:
+        return english?L"Converting destination partition style":L"復元先のパーティション形式を変換中";
+      case clonecore::DiskOperationStage::rebuilding_boot:
+        return english?L"Finalizing boot configuration":L"起動構成を確定中";
+      case clonecore::DiskOperationStage::verifying_final:
+        return english?L"Verifying data and metadata":L"データと構成を検証中";
+      case clonecore::DiskOperationStage::completed:
+        return restore?(english?L"Restore completed":L"復元完了"):(english?L"Clone completed":L"複製完了");
+    }
+  }
+  if(operation!=TransferProgressOperation::image_create){return english?L"Unknown operation":L"処理を識別できません";}
   switch (stage) {
     case clonecore::DiskOperationStage::planning:
-      return L"VSSと保存先を安全確認中";
+      return english?L"Checking image source and storage":L"画像のコピー元と保存先を安全確認中";
     case clonecore::DiskOperationStage::copying_data:
-      return L"Snapshotから読み取り、イメージへ保存中";
+      return english?L"Saving source data to image":L"コピー元から読み取り、イメージへ保存中";
     case clonecore::DiskOperationStage::verifying_source:
-      return L"作成したイメージを読み戻し検証中";
+      return english?L"Verifying image data":L"イメージを読み戻し検証中";
     case clonecore::DiskOperationStage::flushing_data:
-      return L"VSSを完了し、最終ファイル名へ確定中";
+      return english?L"Finalizing image file":L"イメージの最終ファイル名へ確定中";
     case clonecore::DiskOperationStage::completed:
-      return L"イメージ作成完了";
+      return english?L"Image creation completed":L"イメージ作成完了";
     case clonecore::DiskOperationStage::invalidating_target:
     case clonecore::DiskOperationStage::staging_partition_table:
     case clonecore::DiskOperationStage::committing_partition_table:
@@ -67,9 +101,9 @@ std::wstring_view online_image_stage_label(
     case clonecore::DiskOperationStage::converting_partition_style:
     case clonecore::DiskOperationStage::rebuilding_boot:
     case clonecore::DiskOperationStage::verifying_final:
-      return L"安全な最終処理中";
+      return english?L"Finalizing safely":L"安全な最終処理中";
   }
-  return L"処理中";
+  return english?L"Working":L"処理中";
 }
 
 std::wstring byte_progress_label(
@@ -127,7 +161,8 @@ std::wstring format_bytes(const std::uint64_t bytes) {
   return stream.str();
 }
 
-std::wstring format_duration(std::chrono::seconds duration) {
+std::wstring format_duration(std::chrono::seconds duration,const UiLanguage language) {
+  const bool english=language==UiLanguage::english;
   if (duration.count() < 0) {
     duration = std::chrono::seconds::zero();
   }
@@ -140,12 +175,12 @@ std::wstring format_duration(std::chrono::seconds duration) {
 
   std::wostringstream stream;
   if (hours.count() > 0) {
-    stream << hours.count() << L"時間";
+    stream << hours.count() << (english?L"h ":L"時間");
   }
   if (minutes.count() > 0 || hours.count() > 0) {
-    stream << minutes.count() << L"分";
+    stream << minutes.count() << (english?L"m ":L"分");
   }
-  stream << duration.count() << L"秒";
+  stream << duration.count() << (english?L"s":L"秒");
   return stream.str();
 }
 
@@ -220,7 +255,10 @@ ProgressView calculate_progress(const ProgressInput& input) {
 
 OnlineImageProgressView build_online_image_progress_view(
     const clonecore::DiskOperationProgress& progress,
-    const std::chrono::milliseconds elapsed) {
+    const std::chrono::milliseconds elapsed,
+    const TransferProgressOperation operation,
+    const UiLanguage language) {
+  const bool english=language==UiLanguage::english;
   const std::uint64_t bounded_read =
       progress.total_read_bytes == 0
       ? progress.read_bytes
@@ -277,7 +315,10 @@ OnlineImageProgressView build_online_image_progress_view(
 
   std::wstring remaining_label;
   if (progress.stage == clonecore::DiskOperationStage::completed) {
-    remaining_label = L"0秒";
+    remaining_label = english?L"0s":L"0秒";
+  } else if (progress.stage == clonecore::DiskOperationStage::verifying_final &&
+      operation != TransferProgressOperation::image_create) {
+    remaining_label = english?L"Verifying":L"検証中";
   } else if (
       progress.stage == clonecore::DiskOperationStage::flushing_data ||
       progress.stage ==
@@ -290,11 +331,11 @@ OnlineImageProgressView build_online_image_progress_view(
           clonecore::DiskOperationStage::converting_partition_style ||
       progress.stage == clonecore::DiskOperationStage::rebuilding_boot ||
       progress.stage == clonecore::DiskOperationStage::verifying_final) {
-    remaining_label = L"仕上げ中";
+    remaining_label = english?L"Finalizing":L"仕上げ中";
   } else if (remaining.has_value()) {
-    remaining_label = format_duration(remaining.value());
+    remaining_label = format_duration(remaining.value(),language);
   } else if (measurable_stage) {
-    remaining_label = L"計算中";
+    remaining_label = english?L"Calculating":L"計算中";
   } else {
     remaining_label = L"—";
   }
@@ -306,7 +347,7 @@ OnlineImageProgressView build_online_image_progress_view(
       .fraction = fraction,
       .percentage_label = percentage.str(),
       .stage_label =
-          std::wstring(online_image_stage_label(progress.stage)),
+          std::wstring(online_image_stage_label(progress.stage,operation,language)),
       .read_label =
           byte_progress_label(progress.read_bytes, progress.total_read_bytes),
       .write_label = byte_progress_label(
@@ -315,10 +356,10 @@ OnlineImageProgressView build_online_image_progress_view(
           progress.verified_bytes, progress.total_verify_bytes),
       .speed_label =
           bytes_per_second == 0
-          ? L"測定中"
-          : format_bytes(bytes_per_second) + L"/秒",
+          ? (english?L"Measuring":L"測定中")
+          : format_bytes(bytes_per_second) + (english?L"/s":L"/秒"),
       .elapsed_label = format_duration(
-          std::chrono::duration_cast<std::chrono::seconds>(elapsed)),
+          std::chrono::duration_cast<std::chrono::seconds>(elapsed),language),
       .remaining_label = std::move(remaining_label),
       .cancellation_allowed = progress.cancellation_allowed,
       .pause_allowed = progress.pause_allowed,

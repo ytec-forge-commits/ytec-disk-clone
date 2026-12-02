@@ -908,6 +908,25 @@ void test_verify_then_deliver_and_hold_input_immutable() {
         "all callbacks should start only after complete first-pass verification");
   check(write_open_was_blocked,
         "the one input handle must deny concurrent write and delete access");
+  std::size_t copying_updates=0U;
+  for(const auto& observed:progress){
+    if(observed.stage==ytec::clonecore::DiskOperationStage::verifying_final ||
+       observed.stage==ytec::clonecore::DiskOperationStage::verifying_source){
+      check(observed.total_verify_bytes==restored.value().inspection.header.footer.offset+16'384U &&
+        observed.verified_bytes<=observed.total_verify_bytes,
+        "Sparse full-image verification must count hashed container bytes plus actual plaintext payload");
+    }
+    if(observed.stage==ytec::clonecore::DiskOperationStage::copying_data){
+      ++copying_updates;
+      check(observed.total_read_bytes==16'384U && observed.total_write_bytes==16'384U &&
+        observed.total_verify_bytes==16'384U && observed.read_bytes<=16'384U &&
+        observed.written_bytes<=16'384U && observed.verified_bytes<=16'384U,
+        "Sparse restore progress totals must count delivered payload including zero ranges, not source disk capacity");
+    }
+  }
+  check(copying_updates==3U && progress.back().total_read_bytes==16'384U &&
+    progress.back().total_write_bytes==16'384U && progress.back().total_verify_bytes==16'384U,
+    "All sparse delivery updates and final flush must retain the actual work total");
   check(
       std::count_if(
           boundaries.begin(), boundaries.end(), [](const auto& boundary) {

@@ -481,10 +481,45 @@ void test_mbr_collects_connected_signatures_before_offline() {
       "MBR collision signatures must be collected before destructive state change");
 }
 
+void test_layout_publication_is_required_before_native_completion() {
+  Fixture done;auto dependencies=done.dependencies();bool published{};
+  dependencies.publish_verified_final_layout=[&](const auto& request){
+    check(done.engine_called && done.offline_requests==std::vector<bool>{true,true} &&
+        request.expected_target.serial_suffix=="T004","publish only the reviewed target after verified engine/offline protection");
+    published=true;return ytec::clonecore::success_status();
+  };
+  auto completed=ytec::windowsapp::execute_online_image_restore(done.request(),dependencies);
+  check(completed && published,"one-shot completion must include layout publication");
+  Fixture failed;auto failing=failed.dependencies();
+  failing.publish_verified_final_layout=[](const auto&){return ytec::clonecore::Status::failure(injected_error(L"synthetic layout publication"));};
+  auto rejected=ytec::windowsapp::execute_online_image_restore(failed.request(),failing);
+  check(!rejected && rejected.error().code==ytec::clonecore::ErrorCode::io_failed &&
+      failed.offline_requests==std::vector<bool>{true,true},"publication failure must not become a successful restore");
+  failing.publish_verified_final_layout=[](const auto&)->ytec::clonecore::Status{throw std::runtime_error("synthetic publication exception");};
+  auto exception=ytec::windowsapp::execute_online_image_restore(failed.request(),failing);
+  check(!exception && exception.error().code==ytec::clonecore::ErrorCode::internal_error,
+      "publication exception must become a bounded failure, not escape the product controller");
+  Fixture early;early.omit_final_proof=true;auto early_dependencies=early.dependencies();bool premature{};
+  early_dependencies.publish_verified_final_layout=[&](const auto&){premature=true;return ytec::clonecore::success_status();};
+  check(!ytec::windowsapp::execute_online_image_restore(early.request(),early_dependencies) && !premature,
+      "incomplete engine proof must never publish target properties");
+}
+
+void test_native_publication_closure_rejects_missing_confirmation_before_io() {
+  const auto dependencies=ytec::windowsapp::make_online_image_restore_windows_dependencies();
+  check(static_cast<bool>(dependencies.publish_verified_final_layout),"native one-shot adapter must bind publication");
+  Fixture fixture;auto request=fixture.request();request.confirmation.typed_token=L"ok";
+  const auto blocked=dependencies.publish_verified_final_layout(request);
+  check(!blocked && blocked.error().code==ytec::clonecore::ErrorCode::confirmation_required,
+      "native publication must reject unconfirmed targets before any physical access");
+}
+
 }  // namespace
 
 int main() {
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"layout_publication_is_required_before_native_completion",test_layout_publication_is_required_before_native_completion},
+      {"native_publication_closure_rejects_missing_confirmation_before_io",test_native_publication_closure_rejects_missing_confirmation_before_io},
       {"happy_path_verifies_before_offline_and_leaves_offline",
        test_happy_path_verifies_before_offline_and_leaves_offline},
       {"original_source_is_rejected_before_offline",

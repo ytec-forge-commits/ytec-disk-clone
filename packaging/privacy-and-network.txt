@@ -64,3 +64,46 @@ dataへ書き込めない場合はAppDataへ自動退避せず、読取り専用
 
 正式なプライバシーポリシーURL、運営者表示、問い合わせ先はY-TEC側の最終決定が
 必要です。本書だけで公開用の法的文書が確定したとは扱いません。
+
+English - privacy and network activity
+=====================================
+
+No network requests occur at startup or during ordinary operations. There is no
+cloud synchronization, analytics, advertising, user authentication, telemetry or
+image/log upload. Only two explicitly user-started product flows may communicate:
+Microsoft ADK/WinPE acquisition when missing, and the settings Check for updates
+button for Y-TEC version information.
+
+Automatic ADK acquisition/installation is still gated in this candidate. The ADK
+guide opens an official Microsoft page in the default browser only when the user
+explicitly selects it. The acquisition design displays the official URL, EULA and
+components before consent; without consent it does not communicate. Authenticode,
+pinned version, SHA-256 and required servicing checks must pass before installing.
+The application never accepts Microsoft's terms on the user's behalf.
+
+Update checking displays the version, download page and SHA-256 under a fixed
+schema. It does not automatically download or install a product update.
+
+Local storage
+-------------
+- Settings, ordinary/failure logs and one checkpoint: data beside the EXE.
+- .tsumugi and ISO: user-selected local paths.
+- Rescue USB: the medium confirmed through its summary and uppercase OK.
+- ADK/WinPE: local locations managed by Microsoft's installer.
+If data is unwritable, only read-only diagnostics are permitted, with no AppData
+fallback. In-progress logs/checkpoints must avoid the source disk; safe RAM,
+target, output or rescue-USB storage is selected instead.
+
+Logs may include product/OS version, phase, error codes, disk model/capacity,
+connection, serial suffix and hashes. Full disk serials, passwords, derived keys,
+BitLocker recovery keys, Windows product keys, file contents, cookies, credentials
+and unnecessary absolute user-profile paths are not stored or sent.
+Ordinary logs are designed to rotate at 30 days or 200 MiB; failure logs at no more
+than 90 days. Support-ZIP creation presents a content list for user review.
+
+Users control logs, images, ISOs and offline layouts. Check the object and location
+before removing unneeded files through safe application functions or manually.
+Inspect for personal/confidential information before sharing.
+
+The published privacy-policy URL, operator information and contact route require
+final Y-TEC decisions. This document alone does not finalize public legal terms.

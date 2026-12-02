@@ -2,6 +2,8 @@
     [Parameter(Mandatory)]
     [string]$OutputRoot,
 
+    [string]$BuildRoot = '',
+
     [switch]$BuildPackage
 )
 
@@ -170,12 +172,16 @@ $zipSha256Path = Assert-NewExternalPath `
     -RepositoryRoot $repoRoot `
     -CandidatePath ($zipPath + '.sha256')
 
-$staticRoot = Join-Path $repoRoot 'out\build\msvc-x64-vm'
+$staticRoot = if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
+    Join-Path $repoRoot 'out\build\msvc-x64-vm'
+} else { [IO.Path]::GetFullPath($BuildRoot) }
 $sources = [ordered]@{
     windowsApp = Join-Path $staticRoot `
         'src\WindowsApp\ytec-tsumugi-drive.exe'
     environment = Join-Path $staticRoot `
         'src\MediaBuilder\ytec-winpe-environment.exe'
+    rescueWimBridge = Join-Path $staticRoot `
+        'src\MediaBuilder\ytec-rescue-wim-bridge.dll'
     winpeCli = Join-Path $staticRoot `
         'src\WinPEApp\ytec-winpe-app.exe'
     winpeGui = Join-Path $staticRoot `
@@ -206,7 +212,7 @@ $sources = [ordered]@{
         'licenses\Argon2-Apache-2.0.txt'
 }
 
-foreach ($name in @('windowsApp', 'environment', 'winpeCli', 'winpeGui')) {
+foreach ($name in @('windowsApp', 'environment', 'winpeCli', 'winpeGui', 'rescueWimBridge')) {
     Assert-Amd64Pe -Path $sources[$name] -Description $name
 }
 $expectedExecutableMetadata = [ordered]@{
@@ -217,6 +223,10 @@ $expectedExecutableMetadata = [ordered]@{
     environment = [ordered]@{
         originalFilename = 'ytec-winpe-environment.exe'
         fileDescription = 'Y-TEC Tsumugi Drive WinPE Environment'
+    }
+    rescueWimBridge = [ordered]@{
+        originalFilename = 'ytec-rescue-wim-bridge.dll'
+        fileDescription = 'Y-TEC Tsumugi Drive Rescue WIM Bridge'
     }
     winpeCli = [ordered]@{
         originalFilename = 'ytec-winpe-app.exe'
@@ -295,6 +305,8 @@ Copy-Item -LiteralPath $sources.windowsApp `
     -Destination (Join-Path $outputFullPath 'ytec-tsumugi-drive.exe')
 Copy-Item -LiteralPath $sources.environment `
     -Destination (Join-Path $tools 'ytec-winpe-environment.exe')
+Copy-Item -LiteralPath $sources.rescueWimBridge `
+    -Destination (Join-Path $tools 'ytec-rescue-wim-bridge.dll')
 Copy-Item -LiteralPath $sources.builderScript `
     -Destination (Join-Path $tools 'New-WinPEAppValidationMedia.ps1')
 Copy-Item -LiteralPath $sources.winpeCli `

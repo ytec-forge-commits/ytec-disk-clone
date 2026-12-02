@@ -1,15 +1,20 @@
 #include "ytec/bootrepair/registry_hive.h"
+#include "ytec/bootrepair/winre_bcd.h"
+#include "ytec/bootrepair/bcd_store_set.h"
 
 #include "ytec/clonecore/unique_handle.h"
 
 #include <Windows.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -61,6 +66,49 @@ bool has_bytes(
     const std::size_t offset,
     const std::size_t count) noexcept {
   return offset <= bytes.size() && count <= bytes.size() - offset;
+}
+
+bool is_hex_digit(const wchar_t c) noexcept {
+  return (c >= L'0' && c <= L'9') ||
+      (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+bool is_explicit_bcd_guid(const std::wstring_view guid) noexcept {
+  if (guid.size() != 38U || guid.front() != L'{' || guid.back() != L'}') {
+    return false;
+  }
+  bool nonzero = false;
+  for (std::size_t index = 1U; index < 37U; ++index) {
+    if (index == 9U || index == 14U || index == 19U || index == 24U) {
+      if (guid[index] != L'-') {
+        return false;
+      }
+    } else {
+      if (!is_hex_digit(guid[index])) {
+        return false;
+      }
+      nonzero = nonzero || guid[index] != L'0';
+    }
+  }
+  return nonzero;
+}
+
+bool is_local_bcd_path(const std::wstring& path) {
+  if (path.size() < 3U || path.size() > 32760U ||
+      !((path[0] >= L'A' && path[0] <= L'Z') ||
+        (path[0] >= L'a' && path[0] <= L'z')) ||
+      path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
+      path.find(L':', 2U) != std::wstring::npos ||
+      path.find_first_of(L"\"*?<>|") != std::wstring::npos ||
+      std::any_of(path.begin(), path.end(),
+                  [](const wchar_t c) { return c < 0x20; })) {
+    return false;
+  }
+  auto normalized = path;
+  std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+  return normalized.find(L"\\..\\") == std::wstring::npos &&
+      normalized.find(L"\\.\\") == std::wstring::npos &&
+      !normalized.ends_with(L"\\..") && !normalized.ends_with(L"\\.");
 }
 
 clonecore::Result<std::uint16_t> read_u16(
@@ -116,7 +164,8 @@ bool has_signature(
 }
 
 clonecore::Result<std::vector<std::byte>> read_hive_file(
-    const std::wstring& path) {
+    const std::wstring& path,
+    const std::uint64_t maximum_bytes = kMaximumHiveBytes) {
   clonecore::UniqueHandle file(CreateFileW(
       path.c_str(),
       GENERIC_READ,
@@ -164,7 +213,7 @@ clonecore::Result<std::vector<std::byte>> read_hive_file(
             GetLastError()));
   }
   if (size.QuadPart < static_cast<LONGLONG>(kBaseBlockBytes) ||
-      static_cast<std::uint64_t>(size.QuadPart) > kMaximumHiveBytes) {
+      static_cast<std::uint64_t>(size.QuadPart) > maximum_bytes) {
     return invalid_hive<std::vector<std::byte>>(
         L"hiveサイズが許可範囲外です");
   }
@@ -413,6 +462,113 @@ class HiveParser final {
         });
   }
 
+  clonecore::Result<std::vector<BcdHiveObject>> read_bcd_objects() const {
+    using ObjectsResult = clonecore::Result<std::vector<BcdHiveObject>>;
+    const auto objects = find_subkey(root_cell_, L"Objects");
+    if (!objects) {
+      return ObjectsResult::failure(objects.error());
+    }
+    const auto parent = parse_key(objects.value());
+    if (!parent) {
+      return ObjectsResult::failure(parent.error());
+    }
+    if (parent.value().subkey_count > 256U) {
+      return invalid_hive<std::vector<BcdHiveObject>>(
+          L"BCD object件数が256件を超えています");
+    }
+    std::vector<BcdHiveObject> result;
+    if (parent.value().subkey_count == 0U) {
+      return ObjectsResult::success(std::move(result));
+    }
+    std::vector<std::uint32_t> visited;
+    std::vector<std::uint32_t> keys;
+    const auto status = collect_subkeys(
+        parent.value().subkey_list, 0U, visited, keys,
+        parent.value().subkey_count);
+    if (!status) {
+      return ObjectsResult::failure(status.error());
+    }
+    if (keys.size() != parent.value().subkey_count) {
+      return invalid_hive<std::vector<BcdHiveObject>>(
+          L"BCD object件数がkey宣言と一致しません");
+    }
+    for (const auto offset : keys) {
+      const auto object = parse_key(offset);
+      if (!object) {
+        return ObjectsResult::failure(object.error());
+      }
+      if (!is_explicit_bcd_guid(object.value().name)) {
+        return invalid_hive<std::vector<BcdHiveObject>>(
+            L"BCD objectは明示的な非zero GUIDである必要があります");
+      }
+      auto guid = object.value().name;
+      std::transform(guid.begin(), guid.end(), guid.begin(), [](wchar_t c) {
+        return c >= L'A' && c <= L'F' ? static_cast<wchar_t>(c + 32) : c;
+      });
+      if (std::any_of(result.begin(), result.end(), [&](const auto& prior) {
+            return prior.guid == guid;
+          })) {
+        return invalid_hive<std::vector<BcdHiveObject>>(
+            L"BCD object GUIDが重複しています");
+      }
+      const auto description = find_subkey(offset, L"Description");
+      if (!description) {
+        return ObjectsResult::failure(description.error());
+      }
+      const auto type = find_value(description.value(), L"Type");
+      if (!type) {
+        return ObjectsResult::failure(type.error());
+      }
+      if (type.value().type != REG_DWORD || type.value().data.size() != 4U) {
+        return invalid_hive<std::vector<BcdHiveObject>>(
+            L"BCD object Typeは4-byte REG_DWORDである必要があります");
+      }
+      const auto value = read_u32(type.value().data, 0U);
+      if (!value) {
+        return ObjectsResult::failure(value.error());
+      }
+      result.push_back(BcdHiveObject{.guid = std::move(guid), .type = value.value()});
+    }
+    return ObjectsResult::success(std::move(result));
+  }
+
+  clonecore::Result<BcdHiveElement> read_bcd_element(
+      const std::wstring_view object_guid,
+      const std::wstring_view element_id) const {
+    std::uint32_t current = root_cell_;
+    for (const std::wstring_view segment :
+         {std::wstring_view(L"Objects"), object_guid,
+          std::wstring_view(L"Elements"), element_id}) {
+      const auto child = find_subkey(current, segment);
+      if (!child) {
+        return clonecore::Result<BcdHiveElement>::failure(child.error());
+      }
+      current = child.value();
+    }
+    auto value = find_value(current, L"Element");
+    if (!value) {
+      return clonecore::Result<BcdHiveElement>::failure(value.error());
+    }
+    return clonecore::Result<BcdHiveElement>::success(BcdHiveElement{
+        .registry_type = value.value().type,
+        .bytes = std::move(value.value().data),
+    });
+  }
+
+  clonecore::Result<std::optional<BcdHiveElement>> read_optional_bcd_element(
+      const std::wstring_view object_guid,const std::wstring_view element_id) const {
+    using R=clonecore::Result<std::optional<BcdHiveElement>>;
+    std::uint32_t current=root_cell_;
+    for(const auto segment:{std::wstring_view(L"Objects"),object_guid,std::wstring_view(L"Elements")}){
+      auto child=find_subkey(current,segment);if(!child)return R::failure(child.error());current=child.value();
+    }
+    auto selected=find_subkey(current,element_id,true);
+    if(!selected)return R::failure(selected.error());
+    if(selected.value()==kNoCell)return R::success(std::nullopt);
+    auto value=find_value(selected.value(),L"Element");if(!value)return R::failure(value.error());
+    return R::success(BcdHiveElement{value.value().type,std::move(value.value().data)});
+  }
+
  private:
   clonecore::Result<std::span<const std::byte>> cell(
       const std::uint32_t relative_offset) const {
@@ -585,13 +741,16 @@ class HiveParser final {
 
   clonecore::Result<std::uint32_t> find_subkey(
       const std::uint32_t parent_offset,
-      const std::wstring_view expected_name) const {
+      const std::wstring_view expected_name,
+      const bool allow_missing=false) const {
     const auto parent = parse_key(parent_offset);
     if (!parent) {
       return clonecore::Result<std::uint32_t>::failure(parent.error());
     }
     if (parent.value().subkey_count == 0 ||
         parent.value().subkey_list == kNoCell) {
+      if(allow_missing && parent.value().subkey_count==0U && parent.value().subkey_list==kNoCell)
+        return clonecore::Result<std::uint32_t>::success(kNoCell);
       return invalid_hive<std::uint32_t>(L"必須subkeyがありません");
     }
     std::vector<std::uint32_t> visited;
@@ -635,6 +794,7 @@ class HiveParser final {
       }
     }
     if (match == kNoCell) {
+      if(allow_missing)return clonecore::Result<std::uint32_t>::success(kNoCell);
       return invalid_hive<std::uint32_t>(L"必須subkeyが見つかりません");
     }
     return clonecore::Result<std::uint32_t>::success(match);
@@ -811,6 +971,837 @@ class HiveParser final {
 
 }  // namespace
 
+namespace {
+clonecore::Status validate_winre_bcd_bindings_impl(
+    const std::wstring* hive_path,std::span<const std::byte> snapshot,
+    const WinReBcdBinding& expected,bool source_recovery_root_padding=false) {
+  const auto failure=[](bool argument=false){return clonecore::Status::failure(hive_error(
+      argument?clonecore::ErrorCode::invalid_argument:clonecore::ErrorCode::verification_failed,
+      argument?ERROR_INVALID_PARAMETER:ERROR_INVALID_DATA,
+      L"BCD WinRE参照の整合確認 / BCD WinRE binding verification",
+      L"確認したBCDの参照関係と対象が一致しません。 / The BCD bindings do not match the reviewed target."));};
+  const auto equal=[](std::wstring_view a,std::wstring_view b){return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;};
+  const auto& w=expected.windows_loader_guid;const auto& r=expected.recovery_loader_guid;const auto& o=expected.ramdisk_options_guid;
+  const BcdDeviceReference windows_shape{.partition=expected.windows_partition};
+  const BcdDeviceReference recovery_shape{.partition=expected.recovery_partition};
+  if((hive_path&&!is_local_bcd_path(*hive_path))||!is_explicit_bcd_guid(w)||!is_explicit_bcd_guid(r)||!is_explicit_bcd_guid(o)||
+      equal(w,r)||equal(w,o)||equal(r,o)||
+      !validate_bcd_partition_reference(windows_shape,expected.windows_partition)||
+      !validate_bcd_partition_reference(recovery_shape,expected.recovery_partition)||
+      expected.windows_partition.index()!=expected.recovery_partition.index()||
+      (expected.firmware!=BcdBootFirmware::bios&&expected.firmware!=BcdBootFirmware::uefi)||
+      (!equal(expected.recovery_directory,L"\\Recovery\\WindowsRE")&&!equal(expected.recovery_directory,L"\\Windows\\System32\\Recovery")))return failure(true);
+  if(const auto* m=std::get_if<BcdMbrPartitionReference>(&expected.windows_partition)){
+    if(m->signature!=std::get<BcdMbrPartitionReference>(expected.recovery_partition).signature)return failure(true);
+  }else if(std::get<BcdGptPartitionReference>(expected.windows_partition).disk_guid!=std::get<BcdGptPartitionReference>(expected.recovery_partition).disk_guid)return failure(true);
+  GUID options_guid{};
+  if(FAILED(CLSIDFromString(o.c_str(),&options_guid)))return failure(true);
+  BcdDeviceGuid options{};static_assert(sizeof(options_guid)==options.size());std::memcpy(options.data(),&options_guid,options.size());
+  std::vector<std::byte> owned_snapshot;
+  if(hive_path){
+    auto bytes=read_hive_file(*hive_path,16ULL*1024ULL*1024ULL);
+    if(!bytes)return clonecore::Status::failure(bytes.error());
+    owned_snapshot=bytes.take_value();snapshot=owned_snapshot;
+  }
+  if(snapshot.size()<kBaseBlockBytes||snapshot.size()>16U*1024U*1024U)return failure();
+  HiveParser parser(snapshot);const auto parsed=parser.validate();if(!parsed)return parsed;
+  const auto objects=parser.read_bcd_objects();if(!objects)return clonecore::Status::failure(objects.error());
+  for(const auto& role:{std::pair{std::wstring_view(w),0x10200003U},std::pair{std::wstring_view(r),0x10200003U},std::pair{std::wstring_view(o),0x30000000U}}){
+    const auto found=std::find_if(objects.value().begin(),objects.value().end(),[&](const auto& obj){return equal(obj.guid,role.first);});
+    if(found==objects.value().end()||found->type!=role.second)return failure();
+  }
+  const auto text_matches=[&](std::wstring_view object,std::wstring_view id,DWORD type,std::wstring_view text,std::size_t terminators=1U){
+    const auto value=parser.read_bcd_element(object,id);
+    if(!value||value.value().registry_type!=type)return false;
+    const auto length=value.value().bytes.size();
+    // Observed native source recovery systemroot is REG_SZ with two zero
+    // WCHARs. Permit exactly that representation only for source inspection;
+    // target/prepared verification retains its canonical one-terminator rule.
+    const bool padded_source_root=source_recovery_root_padding&&type==REG_SZ&&
+        equal(object,r)&&id==L"22000002"&&terminators==1U&&length==(text.size()+2U)*2U;
+    if(length!=(text.size()+terminators)*2U&&!padded_source_root)return false;
+    std::wstring actual;actual.reserve(text.size());
+    for(std::size_t i=0;i<text.size();++i){const auto c=read_u16(value.value().bytes,i*2U);if(!c)return false;actual.push_back(static_cast<wchar_t>(c.value()));}
+    if(!equal(actual,text))return false;
+    return std::all_of(value.value().bytes.begin()+text.size()*2U,value.value().bytes.end(),[](auto b){return b==std::byte{};});
+  };
+  const auto true_flag=[&](std::wstring_view object,std::wstring_view id){const auto value=parser.read_bcd_element(object,id);
+    return value&&value.value().registry_type==REG_BINARY&&value.value().bytes==std::vector<std::byte>{std::byte{1U}};};
+  const auto device_matches=[&](std::wstring_view object,std::wstring_view id,const BcdPartitionReference& partition_expected,bool ramdisk){
+    const auto raw=parser.read_bcd_element(object,id);if(!raw)return false;
+    const auto d=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+    if(!d||!validate_bcd_partition_reference(d.value(),partition_expected))return false;
+    if(ramdisk)return d.value().kind==BcdDeviceReferenceKind::ramdisk_file&&d.value().additional_options==options&&
+      equal(d.value().relative_file_path,expected.recovery_directory+L"\\Winre.wim");
+    return d.value().kind==BcdDeviceReferenceKind::partition&&d.value().additional_options==BcdDeviceGuid{}&&d.value().relative_file_path.empty();
+  };
+  const auto loader_path=expected.firmware==BcdBootFirmware::bios?L"\\Windows\\System32\\winload.exe":L"\\Windows\\System32\\winload.efi";
+  for(const auto object:{std::wstring_view(w),std::wstring_view(r)})
+    if(!text_matches(object,L"12000002",REG_SZ,loader_path)||!text_matches(object,L"22000002",REG_SZ,L"\\Windows"))return failure();
+  if(!device_matches(w,L"11000001",expected.windows_partition,false)||!device_matches(w,L"21000001",expected.windows_partition,false)||
+      !device_matches(r,L"11000001",expected.recovery_partition,true)||!device_matches(r,L"21000001",expected.recovery_partition,true)||
+      !device_matches(o,L"31000003",expected.recovery_partition,false)||
+      !text_matches(o,L"32000004",REG_SZ,expected.recovery_directory+L"\\boot.sdi")||
+      !text_matches(w,L"14000008",REG_MULTI_SZ,r,2U)||!true_flag(w,L"16000009")||!true_flag(r,L"26000022"))return failure();
+  const auto main_pe=parser.read_optional_bcd_element(w,L"26000022");
+  if(!main_pe)return clonecore::Status::failure(main_pe.error());
+  if(main_pe.value()&&(main_pe.value()->registry_type!=REG_BINARY||main_pe.value()->bytes!=std::vector<std::byte>{std::byte{}}))return failure();
+  return clonecore::success_status();
+}
+}  // namespace
+
+clonecore::Status validate_winre_bcd_bindings(
+    const std::span<const std::byte> snapshot,const WinReBcdBinding& expected) {
+  return validate_winre_bcd_bindings_impl(nullptr,snapshot,expected);
+}
+
+clonecore::Result<WinReBcdBinding> inspect_enabled_source_winre_bcd(
+    std::span<const std::byte> snapshot,const WinReBcdSourceRequest& request) {
+  using R=clonecore::Result<WinReBcdBinding>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"コピー元WinRE BCDの照合 / Source WinRE BCD verification",
+      L"コピー元の有効な回復設定を一意に確認できません。 / Enabled source recovery settings could not be uniquely verified.");
+  const auto equal=[](std::wstring_view a,std::wstring_view b){
+    return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;
+  };
+  const auto& wpart=request.windows_partition;const auto& rpart=request.recovery_partition;
+  if(snapshot.size()<kBaseBlockBytes||snapshot.size()>16U*1024U*1024U||
+      !is_explicit_bcd_guid(request.recovery_loader_guid)||
+      !validate_bcd_partition_reference(BcdDeviceReference{.partition=wpart},wpart)||
+      !validate_bcd_partition_reference(BcdDeviceReference{.partition=rpart},rpart)||wpart.index()!=rpart.index()||
+      (request.firmware!=BcdBootFirmware::bios&&request.firmware!=BcdBootFirmware::uefi)||
+      (!equal(request.recovery_directory,L"\\Recovery\\WindowsRE")&&
+       !equal(request.recovery_directory,L"\\Windows\\System32\\Recovery")))return R::failure(invalid);
+  if(const auto* m=std::get_if<BcdMbrPartitionReference>(&wpart)) {
+    if(m->signature!=std::get<BcdMbrPartitionReference>(rpart).signature)return R::failure(invalid);
+  }else if(std::get<BcdGptPartitionReference>(wpart).disk_guid!=
+      std::get<BcdGptPartitionReference>(rpart).disk_guid)return R::failure(invalid);
+  HiveParser parser(snapshot);const auto valid=parser.validate();if(!valid)return R::failure(valid.error());
+  const auto objects=parser.read_bcd_objects();if(!objects)return R::failure(objects.error());
+  const auto raw=parser.read_bcd_element(request.recovery_loader_guid,L"11000001");
+  if(!raw)return R::failure(raw.error());
+  const auto recovery=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+  if(!recovery||recovery.value().kind!=BcdDeviceReferenceKind::ramdisk_file||
+      !validate_bcd_partition_reference(recovery.value(),rpart))return R::failure(invalid);
+  GUID options{};static_assert(sizeof(options)==sizeof(BcdDeviceGuid));
+  std::memcpy(&options,recovery.value().additional_options.data(),sizeof(options));
+  std::array<wchar_t,39> option_text{};
+  if(IsEqualGUID(options,GUID_NULL)||StringFromGUID2(options,option_text.data(),
+      static_cast<int>(option_text.size()))!=39)return R::failure(invalid);
+  std::wstring options_id(option_text.data());
+  std::transform(options_id.begin(),options_id.end(),options_id.begin(),[](wchar_t c){
+    return c>=L'A'&&c<=L'F'?static_cast<wchar_t>(c+(L'a'-L'A')):c;
+  });
+  const auto plain_windows=[&](std::wstring_view object,std::wstring_view id)->clonecore::Result<bool>{
+    using T=clonecore::Result<bool>;const auto value=parser.read_bcd_element(object,id);
+    if(!value)return T::failure(value.error());
+    const auto device=parse_bcd_device_reference(value.value().registry_type,value.value().bytes);
+    if(!device)return T::failure(device.error());
+    return T::success(device.value().kind==BcdDeviceReferenceKind::partition&&
+        device.value().additional_options==BcdDeviceGuid{}&&device.value().relative_file_path.empty()&&
+        validate_bcd_partition_reference(device.value(),wpart).has_value());
+  };
+  std::optional<WinReBcdBinding> selected;
+  for(const auto& object:objects.value()) {
+    if(object.type!=0x10200003U||equal(object.guid,request.recovery_loader_guid))continue;
+    const auto device=plain_windows(object.guid,L"11000001"),osdevice=plain_windows(object.guid,L"21000001");
+    if(!device||!osdevice)return R::failure(invalid);
+    if(!device.value()&&!osdevice.value())continue;
+    if(!device.value()||!osdevice.value()||selected)return R::failure(invalid);
+    WinReBcdBinding binding{object.guid,request.recovery_loader_guid,options_id,wpart,rpart,
+        request.firmware,request.recovery_directory};
+    const auto graph=validate_winre_bcd_bindings_impl(nullptr,snapshot,binding,true);
+    if(!graph)return R::failure(graph.error());
+    selected=std::move(binding);
+  }
+  if(!selected)return R::failure(invalid);
+  return R::success(std::move(*selected));
+}
+
+static clonecore::Result<UefiClonedSourceBootGraph> inspect_uefi_rebind_profile_impl(
+    std::span<const std::byte> snapshot,const BcdGptPartitionReference& input_esp,
+    const BcdGptPartitionReference& input_windows,bool input_esp_on_windows_disk) {
+  using R=clonecore::Result<UefiClonedSourceBootGraph>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"UEFI Windows BCD再結合 / UEFI Windows BCD rebind",
+      L"作業BCDのWindows/ESPと対象GPTを一意に結べません。 / Scratch BCD and target GPT roles could not be bound uniquely.");
+  const auto valid_partition=[](const BcdGptPartitionReference& part){
+    return validate_bcd_partition_reference(BcdDeviceReference{.partition=part},part).has_value();};
+  if(snapshot.size()<kBaseBlockBytes||snapshot.size()>16U*1024U*1024U||
+      !valid_partition(input_esp)||!valid_partition(input_windows)||
+      (input_esp.disk_guid==input_windows.disk_guid)!=input_esp_on_windows_disk||
+      (input_esp_on_windows_disk&&
+          input_esp.partition_guid==input_windows.partition_guid))
+    return R::failure(invalid);
+  const auto equal=[](std::wstring_view a,std::wstring_view b){
+    return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;};
+  HiveParser parser(snapshot);
+  auto checked=parser.validate();if(!checked)return R::failure(checked.error());
+  auto objects=parser.read_bcd_objects();if(!objects)return R::failure(objects.error());
+  const auto type_of=[&](std::wstring_view id)->std::optional<std::uint32_t>{
+    for(const auto& object:objects.value())if(equal(object.guid,id))return object.type;
+    return std::nullopt;};
+  const auto text=[&](const BcdHiveElement& element,bool allow_one_extra_zero=false)->std::optional<std::wstring>{
+    if(element.registry_type!=REG_SZ||element.bytes.size()<4U||
+        element.bytes.size()>512U||element.bytes.size()%2U!=0U)return std::nullopt;
+    const bool padded=allow_one_extra_zero&&element.bytes.size()>=6U&&
+        std::all_of(element.bytes.end()-4U,element.bytes.end(),
+            [](std::byte byte){return byte==std::byte{};});
+    const auto ending=padded?4U:2U;
+    std::wstring value;value.reserve((element.bytes.size()-ending)/2U);
+    for(std::size_t i=0;i<element.bytes.size()-ending;i+=2U){
+      auto ch=read_u16(element.bytes,i);
+      if(!ch||ch.value()==0U)return std::nullopt;
+      value.push_back(static_cast<wchar_t>(ch.value()));
+    }
+    if(!std::all_of(element.bytes.end()-ending,element.bytes.end(),
+        [](std::byte byte){return byte==std::byte{};}))return std::nullopt;
+    return value;
+  };
+  const auto text_is=[&](std::wstring_view object,std::wstring_view element,
+      std::wstring_view expected,bool allow_one_extra_zero=false){
+    auto raw=parser.read_bcd_element(object,element);
+    if(!raw)return false;
+    auto value=text(raw.value(),allow_one_extra_zero);return value&&equal(*value,expected);};
+  const auto plain_partition=[&](std::wstring_view object,std::wstring_view element,
+      const BcdGptPartitionReference& expected)->clonecore::Result<bool>{
+    using B=clonecore::Result<bool>;
+    auto raw=parser.read_bcd_element(object,element);
+    if(!raw)return B::failure(raw.error());
+    auto device=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+    if(!device)return B::failure(device.error());
+    return B::success(device.value().kind==BcdDeviceReferenceKind::partition&&
+        device.value().additional_options==BcdDeviceGuid{}&&
+        device.value().relative_file_path.empty()&&
+        validate_bcd_partition_reference(device.value(),expected).has_value());
+  };
+  std::optional<std::wstring> loader;
+  for(const auto& object:objects.value())if(object.type==0x10200003U){
+    auto device=plain_partition(object.guid,L"11000001",input_windows);
+    auto osdevice=plain_partition(object.guid,L"21000001",input_windows);
+    if(!device||!osdevice)return R::failure(invalid);
+    if(!device.value()&&!osdevice.value())continue;
+    auto pe=parser.read_optional_bcd_element(object.guid,L"26000022");
+    if(!pe)return R::failure(pe.error());
+    if(!device.value()||!osdevice.value()||loader||
+        !text_is(object.guid,L"12000002",L"\\Windows\\System32\\winload.efi")||
+        !text_is(object.guid,L"22000002",L"\\Windows")||
+        (pe.value()&&(pe.value()->registry_type!=REG_BINARY||
+            pe.value()->bytes!=std::vector<std::byte>{std::byte{}})))
+      return R::failure(invalid);
+    loader=object.guid;
+  }
+  constexpr std::wstring_view bootmgr=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+  if(!loader||type_of(bootmgr)!=0x10100002U||
+      !text_is(bootmgr,L"12000002",L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+          input_esp_on_windows_disk)||
+      !text_is(bootmgr,L"23000003",*loader))return R::failure(invalid);
+  const auto bootmgr_path=parser.read_bcd_element(bootmgr,L"12000002");
+  if(!bootmgr_path)return R::failure(invalid);
+  const bool normalize_bootmgr_path=input_esp_on_windows_disk&&
+      bootmgr_path.value().bytes.size()==
+          (std::wstring_view(L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi").size()+2U)*2U;
+  auto display=parser.read_bcd_element(bootmgr,L"24000001");
+  if(!display||display.value().registry_type!=REG_MULTI_SZ||
+      display.value().bytes.size()!=loader->size()*2U+4U)return R::failure(invalid);
+  for(std::size_t i=0;i<loader->size();++i){
+    auto ch=read_u16(display.value().bytes,i*2U);
+    if(!ch||towupper(static_cast<wchar_t>(ch.value()))!=towupper((*loader)[i]))
+      return R::failure(invalid);
+  }
+  if(!std::all_of(display.value().bytes.end()-4U,display.value().bytes.end(),
+      [](std::byte value){return value==std::byte{};}))return R::failure(invalid);
+  auto scratch_device=plain_partition(bootmgr,L"11000001",input_esp);
+  if(!scratch_device||!scratch_device.value())return R::failure(invalid);
+  UefiClonedSourceBootGraph profile;profile.windows_loader_guid=*loader;
+  profile.normalize_bootmgr_path=normalize_bootmgr_path;
+  auto resume=parser.read_optional_bcd_element(*loader,L"23000003");
+  if(!resume)return R::failure(resume.error());
+  if(resume.value()){
+    auto id=text(*resume.value());
+    if(!id||!is_explicit_bcd_guid(*id)||type_of(*id)!=0x10200004U)
+      return R::failure(invalid);
+    auto resume_device=plain_partition(*id,L"11000001",input_windows);
+    auto filedevice=parser.read_optional_bcd_element(*id,L"21000001");
+    if(!resume_device||!resume_device.value()||!filedevice||
+        !text_is(*id,L"12000002",L"\\Windows\\System32\\winresume.efi")||
+        !text_is(*id,L"22000002",L"\\hiberfil.sys"))return R::failure(invalid);
+    if(filedevice.value()){
+      auto present=plain_partition(*id,L"21000001",input_windows);
+      if(!present||!present.value())return R::failure(invalid);
+    }
+    profile.resume_loader_guid=*id;
+  }
+  return R::success(std::move(profile));
+}
+
+static clonecore::Result<UefiWindowsRebindPlan> build_uefi_rebind_plan_impl(
+    std::span<const std::byte> snapshot,const UefiWindowsRebindRequest& request,
+    const BcdGptPartitionReference& input_windows,bool input_esp_on_windows_disk) {
+  using R=clonecore::Result<UefiWindowsRebindPlan>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"UEFI Windows BCD再結合 / UEFI Windows BCD rebind",
+      L"作業BCDのWindows/ESPと対象GPTを一意に結べません。 / Scratch BCD and target GPT roles could not be bound uniquely.");
+  const auto valid_partition=[](const BcdGptPartitionReference& part){
+    return validate_bcd_partition_reference(BcdDeviceReference{.partition=part},part).has_value();};
+  const auto native_volume=[](std::wstring_view name){
+    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
+    if(!name.starts_with(prefix)||name.size()<=prefix.size()||
+        name.size()>prefix.size()+10U||name[prefix.size()]==L'0')return false;
+    std::uint64_t number{};
+    for(auto ch:name.substr(prefix.size())){
+      if(ch<L'0'||ch>L'9')return false;
+      number=number*10U+static_cast<unsigned>(ch-L'0');
+    }
+    return number<=MAXDWORD;
+  };
+  if(!valid_partition(request.target_windows)||!valid_partition(request.target_esp)||
+      (input_esp_on_windows_disk&&request.target_windows.disk_guid==input_windows.disk_guid)||
+      request.target_windows.disk_guid!=request.target_esp.disk_guid||
+      request.target_windows.partition_guid==request.target_esp.partition_guid||
+      !native_volume(request.target_windows_native_volume)||
+      !native_volume(request.target_esp_native_volume)||
+      request.target_windows_native_volume==request.target_esp_native_volume)
+    return R::failure(invalid);
+  auto profile=inspect_uefi_rebind_profile_impl(snapshot,request.scratch_esp,
+      input_windows,input_esp_on_windows_disk);
+  if(!profile)return R::failure(profile.error());
+  UefiWindowsRebindPlan plan;plan.windows_loader_guid=profile.value().windows_loader_guid;
+  plan.resume_loader_guid=profile.value().resume_loader_guid;
+  plan.command_tails={
+      {L"/set",plan.windows_loader_guid,L"device",L"partition="+request.target_windows_native_volume},
+      {L"/set",plan.windows_loader_guid,L"osdevice",L"partition="+request.target_windows_native_volume}};
+  if(profile.value().normalize_bootmgr_path)plan.command_tails.push_back(
+      {L"/set",L"{bootmgr}",L"path",L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"});
+  if(plan.resume_loader_guid){
+    plan.command_tails.push_back({L"/set",*plan.resume_loader_guid,L"device",
+        L"partition="+request.target_windows_native_volume});
+    plan.command_tails.push_back({L"/set",*plan.resume_loader_guid,L"filedevice",
+        L"partition="+request.target_windows_native_volume});
+  }
+  plan.command_tails.push_back({L"/set",L"{bootmgr}",L"device",
+      L"partition="+request.target_esp_native_volume});
+  plan.command_tails.push_back({L"/displayorder",plan.windows_loader_guid});
+  plan.command_tails.push_back({L"/default",plan.windows_loader_guid});
+  return R::success(std::move(plan));
+}
+
+clonecore::Result<UefiWindowsRebindPlan> build_uefi_windows_rebind_plan(
+    std::span<const std::byte> snapshot,const UefiWindowsRebindRequest& request) {
+  return build_uefi_rebind_plan_impl(snapshot,request,request.target_windows,false);
+}
+
+clonecore::Result<UefiTargetRecoveryScratchPlan>
+build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
+    const UefiTargetRecoveryScratchRequest& request) {
+  using R=clonecore::Result<UefiTargetRecoveryScratchPlan>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,
+      ERROR_INVALID_DATA,L"UEFI target Recovery scratch BCD",
+      L"対象Recoveryの作業BCDを三つのGPT区画へ一意に結べません。 / Target Recovery scratch BCD could not be bound to the three reviewed GPT roles.");
+  const auto valid_partition=[](const BcdGptPartitionReference& part){
+    return validate_bcd_partition_reference(BcdDeviceReference{.partition=part},part)
+        .has_value();};
+  const auto native_volume=[](std::wstring_view name){
+    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
+    if(!name.starts_with(prefix)||name.size()<=prefix.size()||
+        name.size()>prefix.size()+10U||name[prefix.size()]==L'0')return false;
+    std::uint64_t number{};
+    for(auto ch:name.substr(prefix.size())){
+      if(ch<L'0'||ch>L'9')return false;
+      number=number*10U+static_cast<unsigned>(ch-L'0');
+    }
+    return number<=MAXDWORD;
+  };
+  const auto& recovery=request.target_recovery;
+  const auto& windows=request.target_windows;
+  const auto& esp=request.target_esp;
+  if(!valid_partition(recovery)||!valid_partition(windows)||!valid_partition(esp)||
+      recovery.disk_guid!=windows.disk_guid||windows.disk_guid!=esp.disk_guid||
+      recovery.partition_guid==windows.partition_guid||
+      recovery.partition_guid==esp.partition_guid||
+      windows.partition_guid==esp.partition_guid||
+      !native_volume(request.target_recovery_native_volume)||
+      !native_volume(request.target_windows_native_volume)||
+      !native_volume(request.target_esp_native_volume)||
+      request.target_recovery_native_volume==request.target_windows_native_volume||
+      request.target_recovery_native_volume==request.target_esp_native_volume||
+      request.target_windows_native_volume==request.target_esp_native_volume)
+    return R::failure(invalid);
+  const auto profile=inspect_uefi_rebind_profile_impl(snapshot,recovery,windows,true);
+  if(!profile)return R::failure(profile.error());
+  HiveParser parser(snapshot);
+  const auto checked=parser.validate();if(!checked)return R::failure(checked.error());
+  const auto objects=parser.read_bcd_objects();if(!objects)return R::failure(objects.error());
+  constexpr std::wstring_view memdiag=L"{b2721d73-1db4-4c62-bf78-c548a880142d}";
+  bool found=false;
+  for(const auto& object:objects.value()){
+    if(object.guid.size()==memdiag.size()&&
+        _wcsnicmp(object.guid.c_str(),memdiag.data(),memdiag.size())==0){
+      if(found||object.type!=0x10200005U)return R::failure(invalid);
+      found=true;
+    }
+  }
+  if(!found)return R::failure(invalid);
+  const auto device_raw=parser.read_bcd_element(memdiag,L"11000001");
+  const auto path_raw=parser.read_bcd_element(memdiag,L"12000002");
+  if(!device_raw||!path_raw)return R::failure(invalid);
+  const auto device=parse_bcd_device_reference(device_raw.value().registry_type,
+      device_raw.value().bytes);
+  if(!device||device.value().kind!=BcdDeviceReferenceKind::partition||
+      device.value().additional_options!=BcdDeviceGuid{}||
+      !device.value().relative_file_path.empty()||
+      !validate_bcd_partition_reference(device.value(),recovery))
+    return R::failure(invalid);
+  constexpr std::wstring_view path=L"\\EFI\\Microsoft\\Boot\\memtest.efi";
+  const auto& raw=path_raw.value();
+  if(raw.registry_type!=REG_SZ||
+      (raw.bytes.size()!=(path.size()+1U)*2U&&
+       raw.bytes.size()!=(path.size()+2U)*2U))
+    return R::failure(invalid);
+  for(std::size_t i=0;i<raw.bytes.size()/2U;++i){
+    const auto ch=read_u16(raw.bytes,i*2U);
+    if(!ch||ch.value()!=(i<path.size()?static_cast<std::uint16_t>(path[i]):0U))
+      return R::failure(invalid);
+  }
+  UefiTargetRecoveryScratchPlan plan;
+  plan.windows_loader_guid=profile.value().windows_loader_guid;
+  plan.resume_loader_guid=profile.value().resume_loader_guid;
+  if(profile.value().normalize_bootmgr_path)
+    plan.command_tails.push_back({L"/set",L"{bootmgr}",L"path",
+        L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"});
+  plan.command_tails.push_back({L"/set",L"{bootmgr}",L"device",
+      L"partition="+request.target_esp_native_volume});
+  plan.command_tails.push_back({L"/set",L"{memdiag}",L"device",
+      L"partition="+request.target_esp_native_volume});
+  plan.command_tails.push_back({L"/displayorder",plan.windows_loader_guid});
+  plan.command_tails.push_back({L"/default",plan.windows_loader_guid});
+  return R::success(std::move(plan));
+}
+
+clonecore::Result<UefiPrivateTemplatePlan> build_uefi_private_template_plan(
+    std::span<const std::byte> snapshot,
+    const UefiPrivateTemplateRequest& request) {
+  using R=clonecore::Result<UefiPrivateTemplatePlan>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,
+      ERROR_INVALID_DATA,L"UEFI private BCD-Template plan",
+      L"未結合のテンプレートと対象GPT役割を一意に確認できません。 / Unbound template and reviewed target roles did not agree.");
+  const auto native_volume=[](std::wstring_view name){
+    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
+    if(!name.starts_with(prefix)||name.size()<=prefix.size()||
+        name.size()>prefix.size()+10U||name[prefix.size()]==L'0')return false;
+    std::uint64_t number{};
+    for(auto ch:name.substr(prefix.size())){
+      if(ch<L'0'||ch>L'9')return false;
+      number=number*10U+static_cast<unsigned>(ch-L'0');
+    }
+    return number<=MAXDWORD;
+  };
+  if(snapshot.size()<kBaseBlockBytes||snapshot.size()>16U*1024U*1024U||
+      !is_explicit_bcd_guid(request.new_windows_loader_guid)||
+      !validate_bcd_partition_reference(BcdDeviceReference{
+          .partition=request.target_windows},request.target_windows)||
+      !validate_bcd_partition_reference(BcdDeviceReference{
+          .partition=request.target_esp},request.target_esp)||
+      request.target_windows.disk_guid!=request.target_esp.disk_guid||
+      request.target_windows.partition_guid==request.target_esp.partition_guid||
+      !native_volume(request.target_windows_native_volume)||
+      !native_volume(request.target_esp_native_volume)||
+      request.target_windows_native_volume==request.target_esp_native_volume)
+    return R::failure(invalid);
+  HiveParser parser(snapshot);
+  auto checked=parser.validate();if(!checked)return R::failure(checked.error());
+  auto objects=parser.read_bcd_objects();if(!objects)return R::failure(objects.error());
+  const auto equal=[](std::wstring_view a,std::wstring_view b){
+    return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;};
+  constexpr std::wstring_view bootmgr=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+  constexpr std::wstring_view settings=L"{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}";
+  bool bootmgr_found=false,settings_found=false;
+  std::vector<std::wstring> old_loaders,old_resume;
+  for(const auto& object:objects.value()){
+    if(equal(object.guid,request.new_windows_loader_guid))return R::failure(invalid);
+    if(equal(object.guid,bootmgr)){
+      if(bootmgr_found||object.type!=0x10100002U)return R::failure(invalid);
+      bootmgr_found=true;
+    }else if(equal(object.guid,settings)){
+      if(settings_found||object.type!=0x20200003U)return R::failure(invalid);
+      settings_found=true;
+    }
+    if(object.type!=0x10200003U&&object.type!=0x10200004U)continue;
+    const auto device=parser.read_optional_bcd_element(object.guid,L"11000001");
+    const auto osdevice=parser.read_optional_bcd_element(object.guid,L"21000001");
+    if(!device||!osdevice||device.value()||osdevice.value())
+      return R::failure(invalid);
+    auto& destination=object.type==0x10200003U?old_loaders:old_resume;
+    destination.push_back(object.guid);
+    if(old_loaders.size()+old_resume.size()>16U)return R::failure(invalid);
+  }
+  if(!bootmgr_found||!settings_found||old_loaders.empty())
+    return R::failure(invalid);
+  const auto path=parser.read_bcd_element(bootmgr,L"12000002");
+  if(!path||path.value().registry_type!=REG_SZ||
+      path.value().bytes.size()<4U||path.value().bytes.size()>256U||
+      path.value().bytes.size()%2U!=0U)return R::failure(invalid);
+  const std::wstring_view expected=L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+  const auto count=path.value().bytes.size()/2U;
+  if(count!=expected.size()+1U&&count!=expected.size()+2U)
+    return R::failure(invalid);
+  for(std::size_t i=0;i<expected.size();++i){
+    const auto character=read_u16(path.value().bytes,i*2U);
+    if(!character||towupper(static_cast<wchar_t>(character.value()))!=
+        towupper(expected[i]))return R::failure(invalid);
+  }
+  for(std::size_t i=expected.size();i<count;++i){
+    const auto terminator=read_u16(path.value().bytes,i*2U);
+    if(!terminator||terminator.value()!=0U)return R::failure(invalid);
+  }
+  std::sort(old_loaders.begin(),old_loaders.end());
+  std::sort(old_resume.begin(),old_resume.end());
+  UefiPrivateTemplatePlan plan;
+  plan.windows_loader_guid=request.new_windows_loader_guid;
+  const auto& id=plan.windows_loader_guid;
+  const auto& windows=request.target_windows_native_volume;
+  const auto& esp=request.target_esp_native_volume;
+  plan.command_tails={
+      {L"/create",id,L"/d",L"Microsoft Windows",L"/application",L"osloader"},
+      {L"/set",id,L"device",L"partition="+windows},
+      {L"/set",id,L"osdevice",L"partition="+windows},
+      {L"/set",id,L"path",L"\\Windows\\System32\\winload.efi"},
+      {L"/set",id,L"systemroot",L"\\Windows"},
+      {L"/set",id,L"inherit",L"{bootloadersettings}"},
+      {L"/set",L"{bootmgr}",L"path",L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
+      {L"/set",L"{bootmgr}",L"device",L"partition="+esp},
+      {L"/displayorder",id},
+      {L"/default",id}};
+  for(const auto& old:old_loaders)
+    plan.command_tails.push_back({L"/delete",old,L"/f"});
+  plan.template_object_ids_expected_absent=old_loaders;
+  plan.template_object_ids_expected_absent.insert(
+      plan.template_object_ids_expected_absent.end(),old_resume.begin(),old_resume.end());
+  return R::success(std::move(plan));
+}
+
+clonecore::Status validate_uefi_private_template_bound_stage(
+    std::span<const std::byte> template_snapshot,
+    std::span<const std::byte> bound_snapshot,
+    const UefiPrivateTemplateRequest& request,
+    const UefiPrivateTemplatePlan& plan,
+    const EspBcdXmlTargetBinding& target) {
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,
+      ERROR_INVALID_DATA,L"UEFI private BCD-Template handoff",
+      L"私有BCDのローダーと対象GPTを照合できません。 / Private BCD loader and reviewed target GPT did not agree.");
+  const auto reject=[&]{return clonecore::Status::failure(invalid);};
+  const auto expected=build_uefi_private_template_plan(template_snapshot,request);
+  if(!expected || plan.windows_loader_guid!=expected.value().windows_loader_guid ||
+      plan.command_tails!=expected.value().command_tails ||
+      plan.template_object_ids_expected_absent!=
+          expected.value().template_object_ids_expected_absent ||
+      target.disk_size_bytes==0U ||
+      target.disk_guid!=request.target_windows.disk_guid ||
+      target.disk_guid!=request.target_esp.disk_guid ||
+      target.partitions[0].partition_guid!=request.target_esp.partition_guid ||
+      target.partitions[1].partition_guid!=request.target_windows.partition_guid)
+    return reject();
+  for(const auto& partition:target.partitions){
+    if(partition.offset_bytes==0U || partition.length_bytes==0U ||
+        partition.offset_bytes%512U!=0U || partition.length_bytes%512U!=0U ||
+        partition.offset_bytes>target.disk_size_bytes ||
+        partition.length_bytes>target.disk_size_bytes-partition.offset_bytes)
+      return reject();
+  }
+  for(std::size_t i=0;i<target.partitions.size();++i){
+    for(std::size_t j=0;j<i;++j){
+      const auto& a=target.partitions[i];const auto& b=target.partitions[j];
+      const bool same=a.partition_guid==b.partition_guid &&
+          a.offset_bytes==b.offset_bytes && a.length_bytes==b.length_bytes;
+      if(i==2U && j==1U && same)continue;
+      if(a.partition_guid==b.partition_guid ||
+          (a.offset_bytes<b.offset_bytes+b.length_bytes &&
+           b.offset_bytes<a.offset_bytes+a.length_bytes))return reject();
+    }
+  }
+  const auto profile=inspect_uefi_rebind_profile_impl(bound_snapshot,
+      request.target_esp,request.target_windows,true);
+  if(!profile || profile.value().windows_loader_guid!=plan.windows_loader_guid ||
+      profile.value().resume_loader_guid)return reject();
+  HiveParser parser(bound_snapshot);
+  auto checked=parser.validate();if(!checked)return checked;
+  auto objects=parser.read_bcd_objects();
+  if(!objects)return clonecore::Status::failure(objects.error());
+  std::size_t os_loaders{};
+  for(const auto& object:objects.value()){
+    if(object.type==0x10200003U)++os_loaders;
+    if(object.type==0x10200004U)return reject();
+    for(const auto& old:plan.template_object_ids_expected_absent){
+      if(object.guid.size()==old.size() &&
+          _wcsnicmp(object.guid.c_str(),old.c_str(),old.size())==0)
+        return reject();
+    }
+  }
+  if(os_loaders!=1U)return reject();
+  return clonecore::success_status();
+}
+
+clonecore::Result<UefiClonedSourceBootGraph> inspect_uefi_cloned_source_boot_graph(
+    std::span<const std::byte> snapshot,const WinReBcdSourceRequest& source_winre,
+    const BcdGptPartitionReference& source_esp) {
+  using R=clonecore::Result<UefiClonedSourceBootGraph>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"コピー元UEFI BCD再結合 / Cloned source UEFI BCD rebind",
+      L"同一BCDのWinRE登録とGPT区画を照合できません。 / Source WinRE graph and GPT roles do not agree.");
+  const auto* windows=std::get_if<BcdGptPartitionReference>(&source_winre.windows_partition);
+  const auto* recovery=std::get_if<BcdGptPartitionReference>(&source_winre.recovery_partition);
+  if(source_winre.firmware!=BcdBootFirmware::uefi||!windows||!recovery||
+      windows->disk_guid!=recovery->disk_guid||
+      windows->disk_guid!=source_esp.disk_guid||
+      source_esp.partition_guid==recovery->partition_guid||
+      source_esp.partition_guid==windows->partition_guid)
+    return R::failure(invalid);
+  auto source_graph=inspect_enabled_source_winre_bcd(snapshot,source_winre);
+  if(!source_graph)return R::failure(source_graph.error());
+  auto profile=inspect_uefi_rebind_profile_impl(snapshot,source_esp,*windows,true);
+  if(!profile)return profile;
+  if(profile.value().windows_loader_guid!=source_graph.value().windows_loader_guid)
+    return R::failure(invalid);
+  return profile;
+}
+
+clonecore::Result<UefiWindowsRebindPlan> build_uefi_cloned_source_rebind_plan(
+    std::span<const std::byte> snapshot,const UefiClonedSourceRebindRequest& request) {
+  using R=clonecore::Result<UefiWindowsRebindPlan>;
+  auto source=inspect_uefi_cloned_source_boot_graph(snapshot,request.source_winre,
+      request.source_esp);
+  if(!source)return R::failure(source.error());
+  const auto* windows=std::get_if<BcdGptPartitionReference>(&request.source_winre.windows_partition);
+  const UefiWindowsRebindRequest roles{request.source_esp,request.target_windows,
+      request.target_esp,request.target_windows_native_volume,
+      request.target_esp_native_volume};
+  auto plan=build_uefi_rebind_plan_impl(snapshot,roles,*windows,true);
+  if(!plan)return plan;
+  if(plan.value().windows_loader_guid!=source.value().windows_loader_guid)
+    return R::failure(hive_error(clonecore::ErrorCode::verification_failed,
+        ERROR_INVALID_DATA,L"Cloned source BCD graph",L"Source graph changed."));
+  return plan;
+}
+
+clonecore::Result<WinReBcdStagePlan> build_winre_bcd_stage_plan(
+    const std::span<const std::byte> snapshot,const WinReBcdStageRequest& request) {
+  using R=clonecore::Result<WinReBcdStagePlan>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"WinRE BCD準備 / WinRE BCD preparation",
+      L"対象Windowsと回復設定を一意に確認できません。 / The target Windows and recovery settings could not be uniquely verified.");
+  const auto equal=[](std::wstring_view a,std::wstring_view b){return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;};
+  const auto native_volume=[](std::wstring_view s){
+    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
+    if(!s.starts_with(prefix)||s.size()<=prefix.size()||s.size()>prefix.size()+10U||s[prefix.size()]==L'0')return false;
+    std::uint64_t n{};for(auto c:s.substr(prefix.size())){if(c<L'0'||c>L'9')return false;n=n*10U+static_cast<unsigned>(c-L'0');}
+    return n<=MAXDWORD;
+  };
+  const auto& wpart=request.windows_partition;const auto& rpart=request.recovery_partition;
+  if(snapshot.size()<kBaseBlockBytes||snapshot.size()>16U*1024U*1024U||
+      !is_explicit_bcd_guid(request.new_recovery_guid)||!is_explicit_bcd_guid(request.new_options_guid)||
+      equal(request.new_recovery_guid,request.new_options_guid)||
+      !native_volume(request.windows_native_volume)||!native_volume(request.recovery_native_volume)||
+      !validate_bcd_partition_reference(BcdDeviceReference{.partition=wpart},wpart)||
+      !validate_bcd_partition_reference(BcdDeviceReference{.partition=rpart},rpart)||wpart.index()!=rpart.index()||
+      (request.firmware!=BcdBootFirmware::bios&&request.firmware!=BcdBootFirmware::uefi)||
+      (!equal(request.recovery_directory,L"\\Recovery\\WindowsRE")&&!equal(request.recovery_directory,L"\\Windows\\System32\\Recovery")))return R::failure(invalid);
+  if(const auto* m=std::get_if<BcdMbrPartitionReference>(&wpart)){
+    if(m->signature!=std::get<BcdMbrPartitionReference>(rpart).signature)return R::failure(invalid);
+  }else if(std::get<BcdGptPartitionReference>(wpart).disk_guid!=std::get<BcdGptPartitionReference>(rpart).disk_guid)return R::failure(invalid);
+  if(request.firmware==BcdBootFirmware::uefi){
+    const auto* system=request.system_partition?
+        std::get_if<BcdGptPartitionReference>(&*request.system_partition):nullptr;
+    const auto* windows=std::get_if<BcdGptPartitionReference>(&wpart);
+    const auto* recovery=std::get_if<BcdGptPartitionReference>(&rpart);
+    if(!system||!windows||!recovery||!native_volume(request.system_native_volume)||
+        !validate_bcd_partition_reference(BcdDeviceReference{.partition=*system},*system)||
+        system->disk_guid!=windows->disk_guid||
+        system->partition_guid==windows->partition_guid||
+        system->partition_guid==recovery->partition_guid||
+        equal(request.system_native_volume,request.windows_native_volume)||
+        equal(request.system_native_volume,request.recovery_native_volume))return R::failure(invalid);
+  }else if(request.system_partition||!request.system_native_volume.empty())return R::failure(invalid);
+  if((wpart==rpart)!=equal(request.windows_native_volume,request.recovery_native_volume))return R::failure(invalid);
+  HiveParser parser(snapshot);const auto valid=parser.validate();if(!valid)return R::failure(valid.error());
+  const auto objects=parser.read_bcd_objects();if(!objects)return R::failure(objects.error());
+  const auto object_type=[&](std::wstring_view id)->std::optional<std::uint32_t>{
+    for(const auto& o:objects.value())if(equal(o.guid,id))return o.type;return std::nullopt;
+  };
+  if(object_type(request.new_recovery_guid)||object_type(request.new_options_guid))return R::failure(invalid);
+  const std::wstring loader_settings=L"{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}";
+  if(object_type(loader_settings)!=0x20200003U)return R::failure(invalid);
+  const auto text=[&](const BcdHiveElement& value)->clonecore::Result<std::wstring>{
+    using T=clonecore::Result<std::wstring>;
+    if(value.registry_type!=REG_SZ||value.bytes.size()<4U||value.bytes.size()%2U!=0U||
+        value.bytes[value.bytes.size()-1U]!=std::byte{}||value.bytes[value.bytes.size()-2U]!=std::byte{})return T::failure(invalid);
+    std::wstring s;for(std::size_t i=0;i+2U<value.bytes.size();i+=2U){auto c=read_u16(value.bytes,i);if(!c||c.value()==0U)return T::failure(invalid);s.push_back(static_cast<wchar_t>(c.value()));}
+    return T::success(std::move(s));
+  };
+  const auto text_is=[&](std::wstring_view object,std::wstring_view id,std::wstring_view expected){
+    const auto raw=parser.read_bcd_element(object,id);if(!raw)return false;const auto decoded=text(raw.value());return decoded&&equal(decoded.value(),expected);
+  };
+  const auto plain_windows=[&](std::wstring_view object,std::wstring_view id)->clonecore::Result<bool>{
+    using T=clonecore::Result<bool>;const auto raw=parser.read_bcd_element(object,id);if(!raw)return T::failure(raw.error());
+    const auto device=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);if(!device)return T::failure(device.error());
+    return T::success(device.value().kind==BcdDeviceReferenceKind::partition&&device.value().additional_options==BcdDeviceGuid{}&&
+      device.value().relative_file_path.empty()&&validate_bcd_partition_reference(device.value(),wpart).has_value());
+  };
+  const auto loader_path=request.firmware==BcdBootFirmware::bios?L"\\Windows\\System32\\winload.exe":L"\\Windows\\System32\\winload.efi";
+  std::optional<std::wstring> selected;
+  for(const auto& o:objects.value())if(o.type==0x10200003U){
+    const auto device=plain_windows(o.guid,L"11000001"),osdevice=plain_windows(o.guid,L"21000001");
+    if(!device||!osdevice)return R::failure(invalid);
+    if(!device.value()||!osdevice.value())continue;
+    if(!text_is(o.guid,L"12000002",loader_path)||!text_is(o.guid,L"22000002",L"\\Windows"))return R::failure(invalid);
+    const auto pe=parser.read_optional_bcd_element(o.guid,L"26000022");
+    if(!pe)return R::failure(pe.error());
+    if(pe.value()&&(pe.value()->registry_type!=REG_BINARY||pe.value()->bytes!=std::vector<std::byte>{std::byte{}}))return R::failure(invalid);
+    if(selected)return R::failure(invalid);selected=o.guid;
+  }
+  if(!selected)return R::failure(invalid);
+  if(request.firmware==BcdBootFirmware::uefi){
+    constexpr std::wstring_view bootmgr=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    const auto raw=parser.read_bcd_element(bootmgr,L"11000001");
+    if(!raw||object_type(bootmgr)!=0x10100002U||
+        !text_is(bootmgr,L"12000002",L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi")||
+        !text_is(bootmgr,L"23000003",*selected))return R::failure(invalid);
+    const auto device=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+    if(!device||device.value().kind!=BcdDeviceReferenceKind::partition||
+        device.value().additional_options!=BcdDeviceGuid{}||
+        !device.value().relative_file_path.empty()||
+        !validate_bcd_partition_reference(device.value(),*request.system_partition))
+      return R::failure(invalid);
+    const auto display=parser.read_bcd_element(bootmgr,L"24000001");
+    if(!display||display.value().registry_type!=REG_MULTI_SZ||
+        display.value().bytes.size()!=selected->size()*2U+4U)return R::failure(invalid);
+    for(std::size_t i=0;i<selected->size();++i){
+      const auto ch=read_u16(display.value().bytes,i*2U);
+      if(!ch||towupper(static_cast<wchar_t>(ch.value()))!=towupper((*selected)[i]))
+        return R::failure(invalid);
+    }
+    if(!std::all_of(display.value().bytes.end()-4U,display.value().bytes.end(),
+        [](std::byte value){return value==std::byte{};}))return R::failure(invalid);
+  }
+  WinReBcdStagePlan plan;
+  plan.binding={*selected,request.new_recovery_guid,request.new_options_guid,wpart,rpart,request.firmware,request.recovery_directory};
+  plan.system_partition=request.system_partition;
+  bool supply_resume_filedevice=false;
+  const auto resume=parser.read_optional_bcd_element(*selected,L"23000003");if(!resume)return R::failure(resume.error());
+  if(resume.value()){
+    const auto id=text(*resume.value());if(!id||!is_explicit_bcd_guid(id.value())||object_type(id.value())!=0x10200004U)return R::failure(invalid);
+    const auto device=plain_windows(id.value(),L"11000001");
+    const auto filedevice=parser.read_optional_bcd_element(id.value(),L"21000001");
+    if(!filedevice)return R::failure(filedevice.error());
+    if(filedevice.value()){
+      const auto bound=plain_windows(id.value(),L"21000001");
+      if(!bound||!bound.value())return R::failure(invalid);
+    }else{
+      // Fresh BCDBoot stores can omit this field. Normalize only this absence
+      // on the private stage, from the independently reviewed Windows volume.
+      // The prepared-stage verifier still requires both explicit references.
+      supply_resume_filedevice=true;
+    }
+    const auto resume_path=request.firmware==BcdBootFirmware::bios?L"\\Windows\\System32\\winresume.exe":L"\\Windows\\System32\\winresume.efi";
+    if(!device||!device.value()||!text_is(id.value(),L"12000002",resume_path)||!text_is(id.value(),L"22000002",L"\\hiberfil.sys"))return R::failure(invalid);
+    plan.resume_loader_guid=id.value();
+  }
+  const auto& main=*selected;const auto& rec=request.new_recovery_guid;const auto& opt=request.new_options_guid;
+  const auto ramdisk=L"ramdisk=["+request.recovery_native_volume+L"]"+request.recovery_directory+L"\\Winre.wim,"+opt;
+  plan.command_tails={
+    {L"/create",opt,L"/d",L"Y-TEC WinRE ramdisk",L"/device"},
+    {L"/set",opt,L"ramdisksdidevice",L"partition="+request.recovery_native_volume},
+    {L"/set",opt,L"ramdisksdipath",request.recovery_directory+L"\\boot.sdi"},
+    {L"/create",rec,L"/d",L"Windows Recovery Environment",L"/application",L"osloader"},
+    {L"/set",rec,L"device",ramdisk},{L"/set",rec,L"osdevice",ramdisk},
+    {L"/set",rec,L"path",loader_path},{L"/set",rec,L"systemroot",L"\\Windows"},
+    {L"/set",rec,L"inherit",loader_settings},{L"/set",rec,L"winpe",L"yes"},
+    {L"/set",rec,L"nx",L"OptIn"},{L"/set",rec,L"displaymessage",L"Recovery"},
+    {L"/set",rec,L"custom:46000010",L"yes"},{L"/set",main,L"winpe",L"no"},
+    {L"/set",main,L"recoverysequence",rec},{L"/set",main,L"recoveryenabled",L"yes"}};
+  if(plan.resume_loader_guid){
+    if(supply_resume_filedevice)plan.command_tails.push_back({L"/set",*plan.resume_loader_guid,L"filedevice",L"partition="+request.windows_native_volume});
+    plan.command_tails.push_back({L"/set",*plan.resume_loader_guid,L"recoverysequence",rec});plan.command_tails.push_back({L"/set",*plan.resume_loader_guid,L"recoveryenabled",L"yes"});}
+  if(request.firmware==BcdBootFirmware::uefi){
+    plan.command_tails.push_back({L"/set",L"{bootmgr}",L"device",L"partition="+request.system_native_volume});
+    plan.command_tails.push_back({L"/displayorder",main});
+    plan.command_tails.push_back({L"/default",main});
+  }
+  return R::success(std::move(plan));
+}
+
+clonecore::Status validate_prepared_winre_bcd_stage(
+    const std::span<const std::byte> snapshot,const WinReBcdStagePlan& expected) {
+  auto basic=validate_winre_bcd_bindings(snapshot,expected.binding);if(!basic)return basic;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+    L"WinRE BCD準備結果の照合 / Prepared WinRE BCD readback",
+    L"生成したBCD設定が確認した内容と一致しません。 / The generated BCD settings do not match the reviewed profile.");
+  const auto equal=[](std::wstring_view a,std::wstring_view b){return a.size()==b.size()&&_wcsnicmp(a.data(),b.data(),a.size())==0;};
+  HiveParser parser(snapshot);auto valid=parser.validate();if(!valid)return valid;
+  const auto objects=parser.read_bcd_objects();if(!objects)return clonecore::Status::failure(objects.error());
+  const auto type_is=[&](std::wstring_view id,std::uint32_t type){return std::any_of(objects.value().begin(),objects.value().end(),[&](const auto& o){return equal(o.guid,id)&&o.type==type;});};
+  const auto text_is=[&](std::wstring_view object,std::wstring_view id,DWORD type,std::wstring_view value,std::size_t zeros=1U){
+    const auto raw=parser.read_bcd_element(object,id);
+    if(!raw||raw.value().registry_type!=type||raw.value().bytes.size()!=(value.size()+zeros)*2U)return false;
+    for(std::size_t i=0;i<value.size();++i){const auto c=read_u16(raw.value().bytes,i*2U);
+      if(!c||towupper(static_cast<wchar_t>(c.value()))!=towupper(value[i]))return false;}
+    return std::all_of(raw.value().bytes.begin()+value.size()*2U,raw.value().bytes.end(),[](auto b){return b==std::byte{};});
+  };
+  const auto binary_is=[&](std::wstring_view object,std::wstring_view id,unsigned first,std::size_t length){
+    const auto raw=parser.read_bcd_element(object,id);return raw&&raw.value().registry_type==REG_BINARY&&raw.value().bytes.size()==length&&
+      raw.value().bytes.front()==static_cast<std::byte>(first)&&std::all_of(raw.value().bytes.begin()+1,raw.value().bytes.end(),[](auto b){return b==std::byte{};});
+  };
+  const auto& b=expected.binding;const std::wstring_view settings=L"{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}";
+  if(b.firmware==BcdBootFirmware::uefi){
+    constexpr std::wstring_view bootmgr=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    const auto* system=expected.system_partition?
+        std::get_if<BcdGptPartitionReference>(&*expected.system_partition):nullptr;
+    const auto* windows=std::get_if<BcdGptPartitionReference>(&b.windows_partition);
+    const auto* recovery=std::get_if<BcdGptPartitionReference>(&b.recovery_partition);
+    if(!system||!windows||!recovery||
+        !validate_bcd_partition_reference(BcdDeviceReference{.partition=*system},*system)||
+        system->disk_guid!=windows->disk_guid||
+        recovery->disk_guid!=windows->disk_guid||
+        system->partition_guid==windows->partition_guid||
+        system->partition_guid==recovery->partition_guid)
+      return clonecore::Status::failure(invalid);
+    const auto raw=parser.read_bcd_element(bootmgr,L"11000001");
+    if(!raw)return clonecore::Status::failure(invalid);
+    const auto device=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+    if(!device||device.value().kind!=BcdDeviceReferenceKind::partition||
+        device.value().additional_options!=BcdDeviceGuid{}||
+        !device.value().relative_file_path.empty()||
+        !validate_bcd_partition_reference(device.value(),*expected.system_partition)||
+        !type_is(bootmgr,0x10100002U)||
+        !text_is(bootmgr,L"12000002",REG_SZ,L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi")||
+        !text_is(bootmgr,L"24000001",REG_MULTI_SZ,b.windows_loader_guid,2U)||
+        !text_is(bootmgr,L"23000003",REG_SZ,b.windows_loader_guid))
+      return clonecore::Status::failure(invalid);
+  }
+  if(!type_is(settings,0x20200003U)||!text_is(b.recovery_loader_guid,L"14000006",REG_MULTI_SZ,settings,2U)||
+      !binary_is(b.windows_loader_guid,L"26000022",0U,1U)||!binary_is(b.recovery_loader_guid,L"25000020",0U,8U)||
+      !binary_is(b.recovery_loader_guid,L"15000065",3U,8U)||!binary_is(b.recovery_loader_guid,L"46000010",1U,1U))
+    return clonecore::Status::failure(invalid);
+  const auto associated=parser.read_optional_bcd_element(b.windows_loader_guid,L"23000003");
+  if(!associated)return clonecore::Status::failure(associated.error());
+  if(!expected.resume_loader_guid){if(associated.value())return clonecore::Status::failure(invalid);return clonecore::success_status();}
+  const auto& resume=*expected.resume_loader_guid;
+  if(!is_explicit_bcd_guid(resume)||!type_is(resume,0x10200004U)||!text_is(b.windows_loader_guid,L"23000003",REG_SZ,resume))return clonecore::Status::failure(invalid);
+  const auto plain_windows=[&](std::wstring_view id){const auto raw=parser.read_bcd_element(resume,id);if(!raw)return false;
+    const auto device=parse_bcd_device_reference(raw.value().registry_type,raw.value().bytes);
+    return device&&device.value().kind==BcdDeviceReferenceKind::partition&&device.value().additional_options==BcdDeviceGuid{}&&
+      device.value().relative_file_path.empty()&&validate_bcd_partition_reference(device.value(),b.windows_partition).has_value();};
+  const auto path=b.firmware==BcdBootFirmware::bios?L"\\Windows\\System32\\winresume.exe":L"\\Windows\\System32\\winresume.efi";
+  if(!plain_windows(L"11000001")||!plain_windows(L"21000001")||!text_is(resume,L"12000002",REG_SZ,path)||
+      !text_is(resume,L"22000002",REG_SZ,L"\\hiberfil.sys")||!text_is(resume,L"14000008",REG_MULTI_SZ,b.recovery_loader_guid,2U)||
+      !binary_is(resume,L"16000009",1U,1U))return clonecore::Status::failure(invalid);
+  return clonecore::success_status();
+}
+
+clonecore::Status validate_winre_bcd_bindings_from_hive(
+    const std::wstring& hive_path,const WinReBcdBinding& expected) {
+  return validate_winre_bcd_bindings_impl(&hive_path,{},expected);
+}
+
 clonecore::Result<WindowsCurrentVersionValues>
 read_windows_current_version_from_hive(const std::wstring& hive_path) {
   if (hive_path.empty()) {
@@ -832,6 +1823,52 @@ read_windows_current_version_from_hive(const std::wstring& hive_path) {
         status.error());
   }
   return parser.read_current_version();
+}
+
+clonecore::Result<std::vector<BcdHiveObject>> read_bcd_objects_from_hive(
+    const std::wstring& hive_path) {
+  using ObjectsResult = clonecore::Result<std::vector<BcdHiveObject>>;
+  if (!is_local_bcd_path(hive_path)) {
+    return ObjectsResult::failure(hive_error(
+        clonecore::ErrorCode::invalid_argument, ERROR_INVALID_PARAMETER,
+        L"オフラインBCD object読取り / Offline BCD object observation",
+        L"ローカル絶対パスが必要です / A local absolute path is required"));
+  }
+  const auto bytes = read_hive_file(hive_path, 16ULL * 1024ULL * 1024ULL);
+  if (!bytes) {
+    return ObjectsResult::failure(bytes.error());
+  }
+  HiveParser parser(bytes.value());
+  const auto status = parser.validate();
+  if (!status) {
+    return ObjectsResult::failure(status.error());
+  }
+  return parser.read_bcd_objects();
+}
+
+clonecore::Result<BcdHiveElement> read_bcd_element_from_hive(
+    const std::wstring& hive_path,
+    const std::wstring_view object_guid,
+    const std::wstring_view element_id) {
+  if (!is_local_bcd_path(hive_path) || !is_explicit_bcd_guid(object_guid) ||
+      element_id.size() != 8U ||
+      !std::all_of(element_id.begin(), element_id.end(), is_hex_digit)) {
+    return clonecore::Result<BcdHiveElement>::failure(hive_error(
+        clonecore::ErrorCode::invalid_argument, ERROR_INVALID_PARAMETER,
+        L"オフラインBCD element読取り",
+        L"ローカル絶対パス、明示的な非zero GUID、8桁のelement識別子が必要です"));
+  }
+  // BCD is much smaller than SOFTWARE; retain a separate preallocation bound.
+  const auto bytes = read_hive_file(hive_path, 16ULL * 1024ULL * 1024ULL);
+  if (!bytes) {
+    return clonecore::Result<BcdHiveElement>::failure(bytes.error());
+  }
+  HiveParser parser(bytes.value());
+  const auto status = parser.validate();
+  if (!status) {
+    return clonecore::Result<BcdHiveElement>::failure(status.error());
+  }
+  return parser.read_bcd_element(object_guid, element_id);
 }
 
 }  // namespace ytec::bootrepair
