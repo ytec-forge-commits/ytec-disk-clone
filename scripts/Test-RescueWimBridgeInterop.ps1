@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$DllPath,[string]$SanitizerRuntimePath='')
+﻿param([Parameter(Mandatory)][string]$DllPath,[string]$SanitizerRuntimePath='')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 # CTest inherits the PowerShell 7 module search path, unlike PowerShell's
