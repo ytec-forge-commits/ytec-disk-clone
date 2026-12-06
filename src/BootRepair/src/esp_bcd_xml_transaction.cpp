@@ -59,7 +59,11 @@ Result<EspBcdXmlSnapshot> observe(IEspBcdXmlSession& session,
     IWinReRegistrationTargetGuard& guard,EspBcdXmlReport& report) {
   auto proof=target(guard,report);
   if(!proof)return Result<EspBcdXmlSnapshot>::failure(proof.error());
-  return session.observe();
+  auto snapshot = session.observe();
+  if (!snapshot) return snapshot;
+  proof = target(guard, report);
+  if (!proof) return Result<EspBcdXmlSnapshot>::failure(proof.error());
+  return snapshot;
 }
 bool same_plan(const EspBcdXmlPreparation& a,const EspBcdXmlPreparation& b) {
   const auto left=serialize_esp_bcd_xml_record({a,EspBcdXmlRecordState::prepared,false});
@@ -208,9 +212,28 @@ void recover_impl(const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
 }
 }  // namespace
 
+EspBcdXmlPublicationGuard::EspBcdXmlPublicationGuard(std::function<Status()> check)
+    : check_(std::move(check)) {}
+
+Status EspBcdXmlPublicationGuard::revalidate_target() {
+  if (!failure_) {
+    try {
+      auto proof = check_();
+      if (proof) return proof;
+      failure_ = proof.error();
+    } catch (...) {
+      failure_ = clonecore::Error{clonecore::ErrorCode::internal_error, ERROR_UNHANDLED_EXCEPTION,
+          L"GPT boot publication ownership",
+          L"起動設定の所有を確認できませんでした。 / Boot file ownership could not be verified."};
+    }
+  }
+  return Status::failure(*failure_);
+}
+
 Result<EspBcdXmlReport> publish_esp_bcd_xml_set(
     const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
-    IEspBcdXmlRecordStore& records,IWinReRegistrationTargetGuard& guard) {
+    IEspBcdXmlRecordStore& records,IWinReRegistrationTargetGuard& owner) {
+  EspBcdXmlPublicationGuard guard([&owner] { return owner.revalidate_target(); });
   using R=Result<EspBcdXmlReport>;
   EspBcdXmlReport report;
   if(!validate_esp_bcd_xml_preparation(plan))return R::failure(invalid());
@@ -237,6 +260,13 @@ Result<EspBcdXmlReport> publish_esp_bcd_xml_set(
       return R::success(report);
     }
     report.prepared_record_verified=true;
+    // Preparing and reading the journal takes place on a different volume
+    // from the XML files. Recheck the entire namespace before the first move.
+    auto ready = observe(session,guard,report);
+    if (!ready || !state_matches(plan,ready.value(),false)) {
+      if (!report.primary_failure) report.primary_failure = ready ? invalid() : ready.error();
+      return R::success(report);
+    }
     if(!status){
       recovery_started=true;recover_impl(plan,session,records,guard,report);
       return R::success(report);
@@ -290,7 +320,8 @@ Result<EspBcdXmlReport> publish_esp_bcd_xml_set(
 
 Result<EspBcdXmlReport> recover_esp_bcd_xml_set(
     const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
-    IEspBcdXmlRecordStore& records,IWinReRegistrationTargetGuard& guard) {
+    IEspBcdXmlRecordStore& records,IWinReRegistrationTargetGuard& owner) {
+  EspBcdXmlPublicationGuard guard([&owner] { return owner.revalidate_target(); });
   if(!validate_esp_bcd_xml_preparation(plan))
     return Result<EspBcdXmlReport>::failure(invalid());
   EspBcdXmlReport report;

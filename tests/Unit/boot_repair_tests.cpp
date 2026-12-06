@@ -3238,6 +3238,74 @@ void test_uefi_rebind_binds_associated_resume_only() {
   hive.write_element(rebind_resume,L"11000001",REG_BINARY,foreign);
   check(!call(),"Foreign resume device must refuse");
 }
+void test_private_windows_path_normalization_checks_the_complete_edit() {
+  using namespace ytec::bootrepair;
+  TemporaryBcdHive hive(false);
+  write_uefi_rebind_fixture(hive, true);
+  const auto windows=uefi_rebind_request().target_windows;
+  auto scratch=windows;
+  scratch.partition_guid[0]^=std::byte{3};
+  auto scratch_device=bcd_graph_native_bytes("actual-R-kind-2");
+  scratch_device[32]^=3U;
+  constexpr auto manager=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+  constexpr auto tester=L"{b2721d73-1db4-4c62-bf78-c548a880142d}";
+  hive.write_object_type(tester,REG_DWORD,{5U,0U,0x20U,0x10U});
+  hive.write_element(manager,L"11000001",REG_BINARY,scratch_device);
+  hive.write_element(manager,L"23000006",REG_SZ,bcd_graph_text(rebind_resume));
+  hive.write_element(manager,L"24000010",REG_MULTI_SZ,bcd_graph_text(tester,true));
+  hive.write_element(tester,L"11000001",REG_BINARY,scratch_device);
+  hive.write_element(tester,L"12000002",REG_SZ,bcd_graph_text(L"\\EFI\\Microsoft\\Boot\\memtest.efi"));
+  const auto strings=[&](bool a,bool b,bool c){
+    const std::wstring root=L"\\.ytec-image\\Windows", normal=L"\\Windows";
+    hive.write_element(rebind_loader,L"12000002",REG_SZ,bcd_graph_text((a?normal:root)+L"\\System32\\winload.efi"));
+    hive.write_element(rebind_loader,L"22000002",REG_SZ,bcd_graph_text(b?normal:root));
+    hive.write_element(rebind_resume,L"12000002",REG_SZ,bcd_graph_text((c?normal:root)+L"\\System32\\winresume.efi"));
+  };
+  strings(false,false,false);
+  const auto before=bcd_graph_read_file(hive.path());
+  const auto verify=[&](const auto& left,const auto& right,const auto& w,const auto& s){
+    return validate_uefi_private_boot_path_normalization(
+        std::as_bytes(std::span(left)),std::as_bytes(std::span(right)),w,s).has_value();};
+  strings(true,true,true);
+  const auto after=bcd_graph_read_file(hive.path());
+  check(verify(before,after,windows,scratch),"Three linked fields in a separate store must normalize");
+  check(!verify(before,before,windows,scratch)&&!verify(after,after,windows,scratch),
+        "Neither identical store proves a normalization");
+  for(unsigned mask=1;mask<7;++mask){
+    strings((mask&1)!=0,(mask&2)!=0,(mask&4)!=0);
+    const auto mixed=bcd_graph_read_file(hive.path());
+    check(!verify(mixed,after,windows,scratch)&&!verify(before,mixed,windows,scratch),
+          "A mixed root on either side must refuse");
+  }
+  check(!verify(before,after,scratch,windows)&&!verify(before,after,windows,windows),
+        "Scratch and Windows cannot be swapped or aliased");
+  auto foreign=windows;foreign.disk_guid[0]^=std::byte{1};
+  check(!verify(before,after,foreign,scratch),"A foreign disk cannot supply Windows");
+  strings(true,true,true);
+  hive.write_element(rebind_loader,L"12000004",REG_SZ,bcd_graph_text(L"Other description"));
+  check(!verify(before,bcd_graph_read_file(hive.path()),windows,scratch),
+        "Changing an otherwise unrelated BCD element must refuse");
+  strings(false,false,false);
+  hive.write_element(manager,L"23000006",REG_SZ,bcd_graph_text(rebind_loader));
+  const auto mislinked=bcd_graph_read_file(hive.path());
+  strings(true,true,true);
+  check(!verify(mislinked,bcd_graph_read_file(hive.path()),windows,scratch),
+        "Both images must reference the reviewed resume application");
+  hive.write_element(manager,L"23000006",REG_SZ,bcd_graph_text(rebind_resume));
+  hive.write_element(rebind_loader,L"12000004",REG_BINARY,{1U,2U});
+  const auto malformed=bcd_graph_read_file(hive.path());
+  strings(false,false,false);
+  check(!verify(bcd_graph_read_file(hive.path()),malformed,windows,scratch),
+        "Matching malformed element encodings must not pass the known profile");
+  hive.write_element(rebind_loader,L"12000004",REG_SZ,bcd_graph_text(L"Windows"));
+  strings(true,true,true);
+  hive.write_object_type(L"{11111111-1111-1111-1111-111111111111}",REG_DWORD,{3U,0U,0x20U,0x20U});
+  const auto unknown=bcd_graph_read_file(hive.path());
+  strings(false,false,false);
+  check(!verify(bcd_graph_read_file(hive.path()),unknown,windows,scratch),
+        "Matching extra objects of unknown identity cannot gain admission");
+}
+
 void test_uefi_target_recovery_scratch_plan_binds_three_roles() {
   using namespace ytec::bootrepair;
   TemporaryBcdHive hive(false);write_uefi_rebind_fixture(hive,true);
@@ -4056,6 +4124,7 @@ int main() {
       {"uefi_private_template_bound_stage_rejects_stale_and_foreign_graph",test_uefi_private_template_bound_stage_rejects_stale_and_foreign_graph},
       {"uefi_rebind_refuses_ambiguous_loader_and_foreign_target",test_uefi_rebind_refuses_ambiguous_loader_and_foreign_target},
       {"uefi_rebind_binds_associated_resume_only",test_uefi_rebind_binds_associated_resume_only},
+      {"private_windows_path_normalization",test_private_windows_path_normalization_checks_the_complete_edit},
       {"uefi_target_recovery_scratch_plan_binds_three_roles",test_uefi_target_recovery_scratch_plan_binds_three_roles},
       {"uefi_cloned_source_rebind_requires_same_verified_winre_graph",test_uefi_cloned_source_rebind_requires_same_verified_winre_graph},
       {"bcd_stage_plan_refuses_corrupt_snapshots_and_invalid_expectations",test_bcd_stage_plan_refuses_corrupt_snapshots_and_invalid_expectations},

@@ -1,6 +1,7 @@
 #include "ytec/bootrepair/efi_delete_transaction_windows.h"
 
 #include "ytec/bootrepair/efi_boot_ownership.h"
+#include "windows_metadata_primitives.h"
 #include "ytec/clonecore/unique_handle.h"
 #include "ytec/diskmodel/physical_disk.h"
 
@@ -153,7 +154,8 @@ clonecore::Result<clonecore::UniqueHandle> open_relative_object(
     const std::wstring_view name,
     const bool directory,
     const bool delete_access,
-    const ULONG create_disposition = kFileOpen) {
+    const ULONG create_disposition = kFileOpen,
+    PSECURITY_DESCRIPTOR security = nullptr) {
   if (parent == nullptr || parent == INVALID_HANDLE_VALUE || name.empty() ||
       name.size() > kMaximumEfiDeleteNameCharacters ||
       name.size() >
@@ -180,7 +182,7 @@ clonecore::Result<clonecore::UniqueHandle> open_relative_object(
       &relative,
       OBJ_CASE_INSENSITIVE,
       parent,
-      nullptr);
+      security);
   IO_STATUS_BLOCK io{};
   HANDLE opened = INVALID_HANDLE_VALUE;
   ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -2262,4 +2264,21 @@ make_windows_efi_delete_transaction_platform(
       std::move(requests_in_boot_priority), {});
 }
 
+namespace detail {
+clonecore::Result<clonecore::UniqueHandle> create_private_recovery_efi(
+    HANDLE recovery_root, PSECURITY_DESCRIPTOR security) {
+  if (!security) return clonecore::Result<clonecore::UniqueHandle>::failure(
+      windows_delete_error(clonecore::ErrorCode::invalid_argument, ERROR_INVALID_PARAMETER,
+                           L"Recovery EFI reservation", L"Missing private directory ACL"));
+  return open_relative_object(recovery_root, L"EFI", true, false, kFileCreate, security);
+}
+clonecore::Status verify_empty_recovery_efi(HANDLE owned) {
+  const auto entries=enumerate_directory(owned);
+  if(!entries)return clonecore::Status::failure(entries.error());
+  if(!entries.value().empty())return clonecore::Status::failure(windows_delete_error(
+      clonecore::ErrorCode::verification_failed,ERROR_DIR_NOT_EMPTY,L"Recovery EFI reservation",
+      L"作成したEFIディレクトリが空ではありません。 / The reserved EFI directory is not empty."));
+  return clonecore::success_status();
+}
+}  // namespace detail
 }  // namespace ytec::bootrepair

@@ -274,6 +274,21 @@ clonecore::Result<std::vector<std::wstring>> query_mount_points(
       std::move(paths));
 }
 
+clonecore::Status verify_drive_volume(const std::wstring& root, const std::wstring& expected) {
+  std::array<wchar_t, MAX_PATH> resolved{};
+  if (!GetVolumeNameForVolumeMountPointW(root.c_str(), resolved.data(),
+                                         static_cast<DWORD>(resolved.size()))) {
+    return clonecore::Status::failure(clonecore::make_win32_error(
+        clonecore::ErrorCode::query_failed, L"一時ドライブ文字のVolume GUID確認", GetLastError()));
+  }
+  if (!equals_case_insensitive(resolved.data(), expected)) {
+    return clonecore::Status::failure(mount_error(clonecore::ErrorCode::identity_mismatch,
+        ERROR_DEVICE_NOT_CONNECTED, L"一時ドライブ文字のVolume GUID確認",
+        L"ドライブ文字の割当先が変わりました。 / The drive letter now resolves to a different volume."));
+  }
+  return clonecore::success_status();
+}
+
 clonecore::Result<BootVolumeObservation> inspect_drive_root(
     const std::wstring& root,
     const std::wstring& expected_volume_name,
@@ -286,6 +301,8 @@ clonecore::Result<BootVolumeObservation> inspect_drive_root(
             L"一時システム領域のドライブ文字検証",
             L"一時割当先または期待Volume GUIDの形式が不正です"));
   }
+  const auto forward = verify_drive_volume(root, expected_volume_name);
+  if (!forward) return clonecore::Result<BootVolumeObservation>::failure(forward.error());
   const auto mount_points = query_mount_points(expected_volume_name);
   if (!mount_points) {
     return clonecore::Result<BootVolumeObservation>::failure(
@@ -430,6 +447,8 @@ class WindowsSystemVolumeMountApi final : public ISystemVolumeMountApi {
           L"一時ドライブ文字の解除前逆引き検証",
           L"期待Volume GUIDの唯一の割当先が計画したドライブ文字ではありません"));
     }
+    const auto forward = verify_drive_volume(temporary_root, expected_volume_name);
+    if (!forward) return forward;
     if (!DeleteVolumeMountPointW(temporary_root.c_str())) {
       return clonecore::Status::failure(clonecore::make_win32_error(
           clonecore::ErrorCode::io_failed,

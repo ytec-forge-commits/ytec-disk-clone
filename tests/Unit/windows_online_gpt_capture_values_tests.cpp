@@ -133,7 +133,14 @@ class ForeignSource final:public ytec::bootrepair::ICloneSourceWinReSnapshot {
  public:
   const std::array<ytec::bootrepair::WinReMetadataFile,3>& files() const noexcept override{return files_;}
   std::span<const std::byte> xml_snapshot() const noexcept override{return {};}
-  ytec::clonecore::Status revalidate() override{return ytec::clonecore::success_status();}
+  ytec::clonecore::Status revalidate() override {
+    ++checks;
+    if (available) return ytec::clonecore::success_status();
+    return ytec::clonecore::Status::failure({ytec::clonecore::ErrorCode::io_failed,
+        ERROR_INVALID_HANDLE, L"held source recovery file", L"synthetic unavailable handle"});
+  }
+  unsigned checks{};
+  bool available{true};
  private:
   std::array<ytec::bootrepair::WinReMetadataFile,3> files_{};
 };
@@ -142,6 +149,35 @@ class ForeignGuard final:public ytec::bootrepair::IWinReRegistrationTargetGuard 
   ytec::clonecore::Status revalidate_target() override{++calls;return ytec::clonecore::success_status();}
   unsigned calls{};
 };
+void test_only_the_original_live_recovery_owner_can_authorize_a_write() {
+  auto lease=std::make_shared<char>();
+  auto factory=ytec::vssrequester::make_callback_esp_delivery(
+      L"{11111111-1111-1111-1111-111111111111}", std::vector<std::byte>(512U),
+      std::vector<std::byte>(8U), 512U, lease, GetCurrentThreadId(),
+      []{return ytec::clonecore::success_status();});
+  check(factory.has_value(), "Synthetic ESP factory required");
+  auto delivery=factory.value()();
+  check(delivery.has_value(), "Held ESP required");
+  auto held=std::make_unique<ForeignSource>();
+  const auto original=held.get();
+  ytec::windowsapp::OnlineDirectGptOwnedCapture capture{
+      {},std::move(held),{},{},delivery.take_value()};
+  check(capture.revalidate_recovery_owner(original).has_value() && original->checks==1U,
+        "Writer must inspect the current source handles");
+  original->available=false;
+  const auto revoked=capture.revalidate_recovery_owner(original);
+  check(!revoked && revoked.error().native_code==ERROR_INVALID_HANDLE && original->checks==2U,
+        "An independently revoked source handle must stop a writer despite a live ESP");
+  auto previous=std::move(capture.held_recovery);
+  auto replacement=std::make_unique<ForeignSource>();
+  const auto other=replacement.get();
+  capture.held_recovery=std::move(replacement);
+  check(!capture.revalidate_recovery_owner(original) && other->checks==0U,
+        "Another healthy recovery owner cannot replace the original");
+  capture.held_recovery.reset();
+  check(!capture.revalidate_recovery_owner(nullptr), "Missing source recovery owner must refuse");
+}
+
 void test_owned_gpt_xml_foreign_epoch_refuses_before_target() {
   auto lease=std::make_shared<char>(static_cast<char>(0));
   auto factory=ytec::vssrequester::make_callback_esp_delivery(
@@ -200,6 +236,7 @@ int main() {
   try {
     test_same_set_recovery_mapping_and_foreign_volume_refusal();
     test_foreign_esp_delivery_refused_before_file_acquisition();
+    test_only_the_original_live_recovery_owner_can_authorize_a_write();
     test_owned_gpt_xml_foreign_epoch_refuses_before_target();
     test_owned_gpt_five_role_stage_foreign_epoch_refuses_before_target();
     std::cout << "PASS GPT capture values\n";

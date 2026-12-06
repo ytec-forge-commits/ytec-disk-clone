@@ -1,5 +1,6 @@
 #include "ytec/windowsapp/online_direct_clone.h"
 #include "ytec/windowsapp/online_direct_clone_operation.h"
+#include "ytec/bootrepair/winre_metadata_windows.h"
 #include "ytec/imageformat/tsumugi_physical_restore.h"
 #include "ytec/vssrequester/asr_bcd.h"
 
@@ -1422,6 +1423,75 @@ void test_copied_gpt_partitions_match_the_planned_identity_and_extent() {
   check(!matches(changed), "fractional sectors must be refused");
 }
 
+void test_copied_gpt_binds_the_three_boot_volumes() {
+  using namespace ytec;
+  const auto gpt = diskmodel::PartitionStyle::gpt;
+  const auto make_guid = [](unsigned value) {
+    clonecore::GptGuid id{};
+    id.bytes[0] = static_cast<std::byte>(value);
+    return id;
+  };
+  const clonecore::GptDisk plan{
+      .logical_sector_size = 512, .sector_count = 8192, .disk_guid = make_guid(1),
+      .partitions = {
+          {.type_guid = clonecore::gpt_type_efi_system(), .unique_guid = make_guid(2), .first_lba = 128, .last_lba = 255},
+          {.type_guid = clonecore::gpt_type_basic_data(), .unique_guid = make_guid(3), .first_lba = 512, .last_lba = 1023},
+          {.type_guid = clonecore::gpt_type_windows_recovery(), .unique_guid = make_guid(4), .first_lba = 2048, .last_lba = 2303}}};
+  const diskmodel::DiskInfo disk{
+      .disk_number = 7, .size_bytes = 8192 * 512, .logical_sector_size = 512,
+      .partition_style = gpt, .disk_identifier = L"{00000001-0000-0000-0000-000000000000}",
+      .offline = false, .read_only = false, .removable = false,
+      .partitions = {
+          {.offset_bytes = 128 * 512, .size_bytes = 128 * 512, .style = gpt,
+           .type = L"{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}", .identifier = L"{00000002-0000-0000-0000-000000000000}"},
+          {.offset_bytes = 512 * 512, .size_bytes = 512 * 512, .style = gpt,
+           .type = L"{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}", .identifier = L"{00000003-0000-0000-0000-000000000000}"},
+          {.offset_bytes = 2048 * 512, .size_bytes = 256 * 512, .style = gpt,
+           .type = L"{DE94BBA4-06D1-4D40-A16A-BFD50179D6AC}", .identifier = L"{00000004-0000-0000-0000-000000000000}"}}};
+  const std::vector<bootrepair::BootVolumeObservation> volumes{
+      {LR"(\\?\Volume{aaaaaaaa-0000-0000-0000-000000000001}\)", {7, 2048 * 512, 256 * 512, L"NTFS"}, {}},
+      {LR"(\\?\Volume{aaaaaaaa-0000-0000-0000-000000000002}\)", {7, 128 * 512, 128 * 512, L"FAT32"}, {}},
+      {LR"(\\?\Volume{aaaaaaaa-0000-0000-0000-000000000003}\)", {7, 512 * 512, 512 * 512, L"NTFS"}, {}}};
+  const auto resolve = [&](const auto& target, const auto& inventory) {
+    return windowsapp::resolve_online_direct_gpt_target_volumes(
+        plan, target, 128 * 512, 512 * 512, 2048 * 512, inventory);
+  };
+  const auto bound = resolve(disk, volumes);
+  check(bound && bound.value().esp.volume_name == volumes[1].volume_name &&
+        bound.value().windows.partition.identifier == disk.partitions[1].identifier &&
+        bound.value().recovery.volume_name == volumes[0].volume_name, "Bind the three planned roles across unordered volumes");
+  auto changed = volumes;
+  changed[1].location.disk_number = 8;
+  const auto missing = resolve(disk, changed);
+  check(!missing && missing.error().native_code == ERROR_NOT_FOUND,
+        "A volume on a different disk cannot satisfy a missing target role");
+  changed = volumes;
+  changed[0].location.extent_length += 512;
+  const auto wrong_extent = resolve(disk, changed);
+  check(!wrong_extent && wrong_extent.error().native_code == ERROR_INVALID_DATA,
+        "An inconsistent observed extent must fail immediately");
+  changed = volumes;
+  changed.push_back(volumes[2]);
+  check(!resolve(disk, changed), "Refuse two roots for the Windows extent");
+  changed = volumes;
+  changed[0].volume_name = changed[2].volume_name;
+  check(!resolve(disk, changed), "One root cannot supply two roles");
+  changed = volumes;
+  changed[1].volume_name = L"C:\\";
+  check(!resolve(disk, changed), "A drive alias is not a volume identity");
+  changed = volumes;
+  changed[1].location.file_system = L"NTFS";
+  check(!resolve(disk, changed), "Refuse the wrong filesystem on the ESP");
+  auto changed_disk = disk;
+  changed_disk.partitions[1].identifier = disk.partitions[2].identifier;
+  check(!resolve(changed_disk, volumes), "Refuse a partition identity changed after copy");
+  changed_disk = disk;
+  changed_disk.is_system_disk = true;
+  check(!resolve(changed_disk, volumes), "Never treat the running system as the target");
+  check(!windowsapp::resolve_online_direct_gpt_target_volumes(plan, disk, 128 * 512, 2048 * 512, 512 * 512, volumes),
+        "Windows and Recovery offsets are role specific");
+}
+
 void test_product_gpt_requires_same_set_capture_before_target() {
   DependencyState state;
   state.source_is_gpt_esp = true;
@@ -1435,6 +1505,31 @@ void test_product_gpt_requires_same_set_capture_before_target() {
         "Normal GPT must request the active VSS capture and reject a missing owner before target I/O");
 }
 
+void test_gpt_preparer_does_not_grant_a_writer_or_compete_with_a_trial() {
+  using Stage = ytec::clonecore::Result<std::unique_ptr<ytec::bootrepair::IWindowsEspBcdXmlStagedPair>>;
+  for (bool with_trial : {false, true}) {
+    DependencyState state;
+    state.source_is_gpt_esp = true;
+    auto deps = dependencies(state);
+    unsigned preparations = 0;
+    deps.prepare_gpt_boot_files = [&](const auto&, auto&, const auto&, auto&, const auto&, const auto&) {
+      ++preparations;
+      return Stage::success(nullptr);
+    };
+    if (with_trial) {
+      deps.synthetic_gpt_capture_trial = true;
+      deps.synthetic_gpt_post_copy_trial = [](const auto&, auto&, const auto&, const auto&, const auto&) {
+        return ytec::clonecore::success_status();
+      };
+    }
+    const auto result = ytec::windowsapp::execute_online_direct_clone(valid_gpt_esp_request(), deps);
+    check(!result && !preparations && !state.engine_calls && !state.offline_calls,
+          "A boot stage preparer cannot authorize the first GPT write");
+    if (with_trial) check(!state.vss_calls && result.error().native_code == ERROR_INVALID_PARAMETER,
+                          "Two different boot publishers must be refused before VSS");
+  }
+}
+
 void test_synthetic_copy_admission_alone_never_opens_product_gpt() {
   DependencyState state;
   state.source_is_gpt_esp = true;
@@ -1446,7 +1541,7 @@ void test_synthetic_copy_admission_alone_never_opens_product_gpt() {
     ++admissions;
     return ytec::clonecore::success_status();
   };
-  deps.synthetic_gpt_post_copy_trial = [&](const auto&, auto&, const auto&, const auto&) {
+  deps.synthetic_gpt_post_copy_trial = [&](const auto&, auto&, const auto&, const auto&, const auto&) {
     ++post_copy_calls;
     return ytec::clonecore::success_status();
   };
@@ -2155,6 +2250,8 @@ int main() {
        test_gpt_esp_has_no_live_physical_copy_route},
       {"copied_gpt_partitions_match_the_planned_identity_and_extent",
        test_copied_gpt_partitions_match_the_planned_identity_and_extent},
+      {"copied_gpt_binds_the_three_boot_volumes", test_copied_gpt_binds_the_three_boot_volumes},
+      {"gpt_boot_stage_preparer_admission", test_gpt_preparer_does_not_grant_a_writer_or_compete_with_a_trial},
       {"product_gpt_requires_same_set_capture_before_target",
        test_product_gpt_requires_same_set_capture_before_target},
       {"synthetic_copy_admission_alone_never_opens_product_gpt",

@@ -1990,7 +1990,8 @@ if(YTEC_BUILD_BCD_GRAPH_LIBFUZZER)
     ${PROJECT_SOURCE_DIR}/src/CloneCore/src/error.cpp)
   target_include_directories(ytec-bcd-graph-libfuzzer PRIVATE
     ${PROJECT_SOURCE_DIR}/src/BootRepair/include
-    ${PROJECT_SOURCE_DIR}/src/CloneCore/include)
+    ${PROJECT_SOURCE_DIR}/src/CloneCore/include
+    ${PROJECT_SOURCE_DIR}/src/DiskModel/include)
   target_link_libraries(ytec-bcd-graph-libfuzzer PRIVATE advapi32 ole32)
   ytec_configure_target(ytec-bcd-graph-libfuzzer)
   target_compile_definitions(ytec-bcd-graph-libfuzzer PRIVATE _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)

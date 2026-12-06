@@ -26,6 +26,14 @@ std::optional<std::wstring> bounded_string(const std::array<wchar_t, N>& value) 
 }
 }  // namespace
 
+clonecore::Status OnlineDirectGptOwnedCapture::revalidate_recovery_owner(
+    const bootrepair::ICloneSourceWinReSnapshot* expected) const {
+  if (!expected || held_recovery.get() != expected)
+    return clonecore::Status::failure({clonecore::ErrorCode::identity_mismatch, ERROR_INVALID_HANDLE,
+        L"GPT source owner", L"コピー元の回復ファイルの所有が変わりました。 / The source recovery owner changed."});
+  return held_recovery->revalidate();
+}
+
 clonecore::Result<OnlineDirectGptCaptureValues>
 build_online_direct_gpt_capture_values(
     const vssrequester::SnapshotCopyContext& context,

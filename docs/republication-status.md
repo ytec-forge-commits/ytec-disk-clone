@@ -1,5 +1,15 @@
 # 再公開の範囲 / Republication Scope
 
+## 2026-12-06 · R145–R149
+
+コピー先のEFIシステム区画（ESP）、Windows区画、Recovery区画を、計画した区画の識別子・範囲と実際のVolume GUIDで照合します。隔離VMでは、起動ファイルの更新途中で対象の識別を確認できなくなると追加の書込みが止まり、再マウント後に残ったファイルと処理記録を照合できることを確認しました。
+
+R148のWindows 10試験では、BCDBootがVolume GUIDで指定した書込み先を受理せず、製品はRecoveryに起動ファイルを作る前に停止しました。R149はこのVMで別途生成したBCDを読み取り、Windowsの起動・休止復帰に使う3項目のパス修正を確認しました。正しい入力の組を受理し、逆順や別区画を含む9通りを拒否しました。開発元のR149ビルドではCTest 160件が合格しました。通常のGPTクローンは引き続き最初の書込み前に停止します。
+
+The clone checks the target EFI system partition (ESP), Windows and Recovery against the planned partition identifiers and extents and their observed volume GUIDs. In isolated VM tests, losing target identity during a boot-file update stopped further writes. The remaining files and transaction records were checked after remounting the target.
+
+In the R148 Windows 10 test, BCDBoot rejected a destination specified by volume GUID. The product stopped before creating boot files on Recovery. R149 verified three Windows boot and resume path changes by reading BCD stores generated separately in the VM. It accepted the expected pair and rejected nine invalid cases, including reversed inputs and incorrect partitions. All 160 CTest cases passed in the R149 development build. The standard GPT clone still stops before its first write.
+
 ## 2026-12-06 · R144
 
 WindowsのGPTクローンでは、VSSで取得したコピー元の世代、対象ディスクの識別子、各区画の型・識別子・範囲を照合します。通常の操作は、対象への最初の書込み前に停止します。

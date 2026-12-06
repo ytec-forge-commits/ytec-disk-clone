@@ -72,7 +72,28 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,std::size_t size)
     if(strict_seeds() && size!=0U) std::abort(); return 0;
   }
   const unsigned profile=data[0]&7U, flags=data[1];
-  if(profile>6U){if(strict_seeds())std::abort();return 0;}
+  if(profile==7U){
+    // Disk, Windows, workspace GUIDs precede the two immutable hive images.
+    constexpr std::size_t header=64U;
+    if(size<header){if(strict_seeds())std::abort();return 0;}
+    std::uint32_t first_length{};
+    std::memcpy(&first_length,data+4,sizeof(first_length));
+    if(first_length>size-header){if(strict_seeds())std::abort();return 0;}
+    BcdGptPartitionReference windows{},workspace{};
+    std::memcpy(windows.disk_guid.data(),data+16,16);
+    std::memcpy(windows.partition_guid.data(),data+32,16);
+    workspace.disk_guid=windows.disk_guid;
+    std::memcpy(workspace.partition_guid.data(),data+48,16);
+    const auto payload=std::as_bytes(std::span(data+header,size-header));
+    const auto before=payload.first(first_length),after=payload.subspan(first_length);
+    const auto checked=validate_uefi_private_boot_path_normalization(before,after,windows,workspace);
+    if(strict_seeds())require(checked.has_value());
+    if(checked){
+      require(!validate_uefi_private_boot_path_normalization(after,before,windows,workspace));
+      require(!validate_uefi_private_boot_path_normalization(before,after,windows,windows));
+    }
+    return 0;
+  }
   auto b=binding(profile);
   WinReBcdStageRequest request{.windows_partition=b.windows_partition,
     .recovery_partition=b.recovery_partition,.firmware=b.firmware,

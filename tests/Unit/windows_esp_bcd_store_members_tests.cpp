@@ -203,6 +203,111 @@ void target_private_template_seed_requires_one_reviewed_gpt() {
   check(guard.calls==1,"Valid template seed must enter the target guard before I/O");
 }
 
+void recovery_workspace_requires_distinct_targets_and_live_guard() {
+  auto input=recovery_scratch_request();
+  const auto windows=request().directory.volume_name;
+  const auto& recovery=input.recovery.directory.volume_name;
+  Guard guard;
+  const auto verify=[&](const std::wstring& w,const std::wstring& r){
+    return bootrepair::verify_windows_recovery_boot_workspace(
+        input.recovery.target,input.reviewed_target,w,r,guard);
+  };
+  check(!verify(windows,windows),"An aliased root must refuse");
+  check(!verify(L"W:\\",recovery),"A drive letter cannot identify Windows");
+  check(!verify(windows,L"R:\\"),"A drive letter cannot identify Recovery");
+  input.recovery.target.is_system_disk=true;
+  check(!verify(windows,recovery),"The system disk cannot be the target");
+  input.recovery.target.is_system_disk=false;
+  auto& recovery_offset=input.reviewed_target.partitions[2].offset_bytes;
+  const auto saved=recovery_offset;
+  recovery_offset=input.reviewed_target.partitions[1].offset_bytes;
+  check(!verify(windows,recovery),"Recovery must be a dedicated extent");
+  recovery_offset=saved;
+  check(guard.calls==0,"Invalid scope must fail before inventory or guard access");
+  check(!verify(windows,recovery) && guard.calls==1,
+      "Loss of target ownership must refuse before opening either volume");
+}
+
+void recovery_writer_requires_source_content_and_owner_before_io() {
+  auto input=recovery_scratch_request();
+  const auto windows=request().directory.volume_name;
+  const auto recovery=input.recovery.directory.volume_name;
+  ytec::bootrepair::CloneSourceWinReSnapshotContent source;
+  Guard guard;
+  auto provision=[&] {
+    return bootrepair::provision_windows_recovery_boot_workspace(
+        input.recovery.target,input.reviewed_target,windows,recovery,source,guard);
+  };
+  check(!provision() && guard.calls==0,"Missing VSS evidence must refuse before touching the target");
+  source.snapshot_set_id=L"{9de9991e-09e3-483d-b822-a02770ae5532}";
+  for(auto& file:source.files){file.length=1;file.sha256[0]=std::byte{1};}
+  check(!provision() && guard.calls==1,"A lost owner must prevent acquiring a Recovery workspace");
+}
+
+void recovery_boot_root_requires_all_four_names_to_be_absent() {
+  const auto root=std::filesystem::current_path() /
+      (L"recovery-preflight-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
+  check(std::filesystem::create_directory(root),"Create unique synthetic Recovery root");
+  struct Cleanup {
+    std::filesystem::path root;
+    ~Cleanup(){std::error_code error;std::filesystem::remove(root,error);}
+  } cleanup{root};
+  clonecore::UniqueHandle dir(CreateFileW(root.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+  check(static_cast<bool>(dir),"Hold synthetic root for read-only inspection");
+  check(bootrepair::detail::verify_fresh_recovery_boot_root(dir.get()).has_value(),"Empty root must pass");
+  for(const auto leaf:{L"Recovery",L"efi",L"BOOT",L"bootmgr",L"BOOTMGR.EFI"}){
+    const auto object=root/leaf;
+    const bool directory=std::wstring_view(leaf)==L"efi";
+    if(directory)check(std::filesystem::create_directory(object),"Create collision directory");
+    else {
+      clonecore::UniqueHandle file(CreateFileW(object.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr));
+      check(static_cast<bool>(file),"Create fixture without replacing an existing object");
+      const char mark='R';DWORD written{};
+      check(WriteFile(file.get(),&mark,1,&written,nullptr) && written==1,"Write sentinel");
+    }
+    const auto proof=bootrepair::detail::verify_fresh_recovery_boot_root(dir.get());
+    if(std::wstring_view(leaf)==L"Recovery")check(proof.has_value(),"Unrelated Recovery data must pass");
+    else check(!proof && proof.error().native_code==ERROR_ALREADY_EXISTS,"Every BCDBoot collision must be refused");
+    if(directory)check(std::filesystem::is_directory(object),"Preserve the collision directory");
+    else {
+      clonecore::UniqueHandle file(CreateFileW(object.c_str(),GENERIC_READ,FILE_SHARE_READ,
+          nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+      char bytes[2]{};DWORD read{};
+      check(file && ReadFile(file.get(),bytes,sizeof(bytes),&read,nullptr) && read==1 && bytes[0]=='R',
+          "Inspection must preserve the sentinel contents");
+    }
+    check(std::filesystem::remove(object),"Remove only the fixture just created");
+  }
+  check(!bootrepair::detail::verify_fresh_recovery_boot_root(INVALID_HANDLE_VALUE),"Unknown root must refuse");
+
+  SECURITY_DESCRIPTOR descriptor{};
+  check(InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION), "Set up fixture ACL");
+  clonecore::UniqueHandle writer_root(CreateFileW(root.c_str(), FILE_ADD_SUBDIRECTORY | FILE_LIST_DIRECTORY,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  check(static_cast<bool>(writer_root), "Open the synthetic root for reservation");
+  const auto efi = root / L"EFI";
+  {
+    auto reserved = bootrepair::detail::create_private_recovery_efi(writer_root.get(), &descriptor);
+    check(reserved.has_value(), "Reserve exactly one new directory");
+    check(!bootrepair::detail::create_private_recovery_efi(writer_root.get(), &descriptor),
+        "A second owner cannot reserve the existing directory");
+    check(bootrepair::detail::verify_recovery_boot_names(dir.get(), reserved.value().get()).has_value(),
+        "Resolve the creator's exact EFI identity");
+    check(!bootrepair::detail::verify_recovery_boot_names(dir.get(), dir.get()),
+        "A different directory handle cannot claim the same EFI");
+    check(bootrepair::detail::verify_empty_recovery_efi(reserved.value().get()).has_value(),
+        "New reservation is empty");
+    check(std::filesystem::create_directory(efi / L"foreign"), "Create one unexpected child");
+    check(!bootrepair::detail::verify_empty_recovery_efi(reserved.value().get()),
+        "Existing contents prevent launch");
+    check(std::filesystem::remove(efi / L"foreign"), "Remove the exact fixture child");
+  }
+  check(std::filesystem::remove(efi), "Remove the empty fixture reservation");
+}
+
 void empty_log_has_a_stable_hashed_identity() {
   const auto directory = std::filesystem::current_path().wstring();
   wchar_t path[MAX_PATH]{};
@@ -419,6 +524,24 @@ class ForeignSource final : public bootrepair::ICloneSourceWinReSnapshot {
  private:
   std::array<bootrepair::WinReMetadataFile,3> files_{};
 };
+class ForeignBootStage final : public bootrepair::IWindowsEspBcdXmlStagedPair {
+ public:
+  const bootrepair::EspBcdXmlPreparation& preparation() const noexcept override { return plan; }
+  clonecore::Status revalidate() override { return clonecore::success_status(); }
+ private:
+  bootrepair::EspBcdXmlPreparation plan{};
+};
+
+void foreign_boot_stage_cannot_start_product_publication() {
+  ForeignSource source;
+  Guard guard;
+  const auto result = bootrepair::open_windows_target_recovery_boot_publication(
+      std::make_unique<ForeignBootStage>(), source, L"{da5c0011-1111-4111-8111-111111111111}",
+      {}, {}, guard);
+  check(!result && result.error().native_code == ERROR_INVALID_PARAMETER && guard.calls == 0,
+      "A self-reported stage cannot enter the native product publication");
+}
+
 void foreign_coherent_context_refuses_before_guard() {
   ForeignEditedStore stage;
   ForeignRecovery target;
@@ -445,10 +568,14 @@ int main() {
     target_private_template_seed_requires_one_reviewed_gpt();
     foreign_template_seed_cannot_run_bcdedit();
     foreign_template_bound_cannot_register_winre();
+    recovery_writer_requires_source_content_and_owner_before_io();
+    recovery_workspace_requires_distinct_targets_and_live_guard();
+    recovery_boot_root_requires_all_four_names_to_be_absent();
     empty_log_has_a_stable_hashed_identity();
     fresh_record_store_rejects_before_target_io();
     five_role_session_rejects_before_target_io();
     foreign_coherent_context_refuses_before_guard();
+    foreign_boot_stage_cannot_start_product_publication();
     std::cout << "Windows ESP BCD member hold: PASS\n";
     return 0;
   } catch (const std::exception& error) {

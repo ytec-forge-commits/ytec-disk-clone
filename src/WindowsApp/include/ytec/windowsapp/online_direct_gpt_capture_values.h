@@ -32,6 +32,9 @@ struct OnlineDirectGptOwnedCapture final {
   bootrepair::CloneSourceGptCoherence coherence;
   bootrepair::UefiClonedSourceBootGraph source_boot_graph;
   vssrequester::CallbackEspDelivery delivery;
+
+  [[nodiscard]] clonecore::Status revalidate_recovery_owner(
+      const bootrepair::ICloneSourceWinReSnapshot* expected) const;
 };
 
 [[nodiscard]] clonecore::Result<OnlineDirectGptOwnedCapture>

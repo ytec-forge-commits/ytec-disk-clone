@@ -18,6 +18,13 @@ struct WinReMetadataDirectoryBinding final {
   std::wstring relative_directory;
 };
 
+// Read-only observation at preparation time. A later writer must recheck before
+// launching BCDBoot. This does not reserve any name or grant write authority.
+[[nodiscard]] clonecore::Status verify_windows_recovery_boot_workspace(
+    const clonecore::StableDiskIdentity& target, const EspBcdXmlTargetBinding& layout,
+    const std::wstring& windows_volume, const std::wstring& recovery_volume,
+    IWinReRegistrationTargetGuard& guard);
+
 struct WindowsEspBcdStoreMembersRequest final {
   clonecore::StableDiskIdentity target;
   // Existing FAT32 ESP Volume GUID root and exact EFI\\Microsoft\\Boot parent.
@@ -42,6 +49,16 @@ class IWindowsEspBcdStoreMembers {
 open_windows_esp_bcd_store_members(
     const WindowsEspBcdStoreMembersRequest& request,
     IWinReRegistrationTargetGuard& guard);
+
+// Requires BCDBoot to address both reviewed volumes by stable identities.
+// A drive-letter-only backend refuses before opening the workspace for writes.
+// A successful call returns the four generated BCD members with their original handles held.
+// Any partial output remains on that target; an occupied workspace cannot be adopted or retried.
+[[nodiscard]] clonecore::Result<std::unique_ptr<IWindowsEspBcdStoreMembers>>
+provision_windows_recovery_boot_workspace(
+    const clonecore::StableDiskIdentity& target, const EspBcdXmlTargetBinding& layout,
+    const std::wstring& windows_volume, const std::wstring& recovery_volume,
+    const CloneSourceWinReSnapshotContent& source, IWinReRegistrationTargetGuard& guard);
 
 // Read-only hold of the four BCDBoot outputs on a separately owned FAT32 GPT
 // basic-data work disk. Only its FAT32 basic-data partition and an optional
@@ -431,7 +448,7 @@ prepare_windows_esp_bcd_xml_staged_pair(
     const CloneSourceSnapshotGuard& source_guard,
     IWinReRegistrationTargetGuard& target_guard);
 
-// Transfers a native five-role stage to exclusive publication handles while
+// Transfers the native BCD/LOG and one or two XML stages to publication handles while
 // the original live and staged handles are still retained and revalidated.
 // The source context, source guard dependencies and target guard must outlive
 // this object. Opening creates no journal and does not rename any live file.
@@ -446,6 +463,17 @@ class IWindowsEspBcdXmlOwnedPublication {
 [[nodiscard]] clonecore::Result<std::unique_ptr<IWindowsEspBcdXmlOwnedPublication>>
 open_windows_esp_bcd_xml_owned_publication(
     std::unique_ptr<IWindowsEspBcdXmlStagedPair> staged,
+    IWinReRegistrationTargetGuard& target_guard);
+
+// Product handoff for a BCD generated on the reviewed target's own Recovery
+// partition and edited privately on its ESP. The VSS owner and target mounts come from
+// the controller that holds the copy, independently of the staged object.
+[[nodiscard]] clonecore::Result<std::unique_ptr<IWindowsEspBcdXmlOwnedPublication>>
+open_windows_target_recovery_boot_publication(
+    std::unique_ptr<IWindowsEspBcdXmlStagedPair> staged,
+    ICloneSourceWinReSnapshot& source, std::wstring_view active_set,
+    const EspBcdXmlTargetBinding& target,
+    const std::array<std::wstring,3>& volume_names,
     IWinReRegistrationTargetGuard& target_guard);
 
 // Caller supplies a trusted operation plan and independently reviewed target

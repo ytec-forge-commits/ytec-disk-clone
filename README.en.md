@@ -4,7 +4,7 @@
 
 Operation manual: [Japanese](docs/operation-manual.md) | [English](docs/operation-manual.en.md)
 
-The December 6 development snapshot (R144) checks the VSS source and planned target partitions for Windows GPT clones. The standard operation stops before the first target write. See the [validation record](docs/republication-status.md) for the scope of the isolated VM copy, target-only boot and WinRE round-trip tests.
+The December 6 development snapshot (R149) checks the VSS source and planned target partitions for Windows GPT clones. The standard operation stops before the first target write. See the [validation record](docs/republication-status.md) for the scope of the isolated VM copy, boot configuration, target-only boot and WinRE round-trip tests.
 
 Y-TEC Tsumugi Drive is a Windows x64 native application for safety-first disk
 cloning, image creation and restore, and boot repair on Windows and Windows PE.

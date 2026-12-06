@@ -28,6 +28,7 @@ add_library(
     src/system_partition_creation_windows.cpp
     src/system_volume_mount.cpp
     src/reagentc_status.cpp
+    src/recovery_boot_process.cpp
     src/winre_diagnostic.cpp
     src/winre_metadata_transaction.cpp
     src/winre_metadata_record.cpp

@@ -641,6 +641,68 @@ clonecore::Status validate_copied_gpt_target_layout(
   return clonecore::success_status();
 }
 
+clonecore::Status publish_prepared_gpt_boot_files(
+    const OnlineDirectGptBootStagePreparer& prepare,
+    const vssrequester::SnapshotCopyContext& context,
+    OnlineDirectGptOwnedCapture& capture,
+    const bootrepair::CloneSourceSnapshotGuard& check_owner,
+    const clonecore::StableDiskIdentity& reviewed, const diskmodel::DiskInfo& disk,
+    const OnlineDirectGptTargetVolumes& volumes) {
+  const auto layout = bootrepair::build_esp_bcd_xml_target_binding(reviewed, disk,
+      {volumes.esp.partition.offset_bytes, volumes.windows.partition.offset_bytes,
+       volumes.recovery.partition.offset_bytes});
+  if (!layout) return clonecore::Status::failure(layout.error());
+  const auto source = capture.held_recovery.get();
+  if (!source) return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+      ERROR_INVALID_HANDLE, L"GPT source owner", L"コピー元の回復ファイルを照合できません。 / Missing source recovery owner."));
+  bootrepair::EspBcdXmlPublicationGuard target_guard([&] {
+    auto checked = check_owner();
+    return checked ? capture.revalidate_recovery_owner(source) : checked;
+  });
+  const bootrepair::CloneSourceSnapshotGuard source_guard = [&] { return target_guard.revalidate_target(); };
+  try {
+    const auto& content = capture.values.evidence.content;
+    if (context.snapshot_set_id != content.snapshot_set_id)
+      return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+          ERROR_INVALID_STATE, L"GPT source generation", L"コピー元の世代が変わりました。 / The source snapshot set changed."));
+    auto checked = bootrepair::verify_held_clone_source_winre_snapshot_content(content, *source);
+    if (!checked) return checked;
+    auto generated = bootrepair::provision_windows_recovery_boot_workspace(reviewed, layout.value(),
+        volumes.windows.volume_name, volumes.recovery.volume_name, content, target_guard);
+    if (!generated) return clonecore::Status::failure(generated.error());
+    auto staged = prepare(context, capture, source_guard, target_guard, reviewed, volumes);
+    if (!staged) return clonecore::Status::failure(staged.error());
+    checked = source_guard();
+    if (checked) checked = generated.value()->revalidate();
+    if (!checked) return checked;
+    auto publication = bootrepair::open_windows_target_recovery_boot_publication(
+        staged.take_value(), *source, context.snapshot_set_id, layout.value(),
+        {volumes.esp.volume_name, volumes.windows.volume_name, volumes.recovery.volume_name}, target_guard);
+    if (!publication) return clonecore::Status::failure(publication.error());
+    auto result = publication.value()->publish();
+    if (!result) return clonecore::Status::failure(result.error());
+    const auto& report = result.value();
+    if (report.outcome == bootrepair::EspBcdXmlOutcome::committed &&
+        report.prepared_record_verified && report.replacement_set_verified &&
+        report.terminal_record_verified && !report.primary_failure && !report.recovery_failure) {
+      return publication.value()->revalidate();
+    }
+    const bool restored = report.outcome == bootrepair::EspBcdXmlOutcome::rolled_back &&
+        report.original_set_verified && report.terminal_record_verified;
+    auto failure = report.recovery_failure.value_or(report.primary_failure.value_or(
+        direct_error(clonecore::ErrorCode::verification_failed, ERROR_INVALID_DATA, L"", L"")));
+    failure.operation = restored ? L"GPT boot publication rolled back" : L"GPT boot publication incomplete";
+    failure.message = (restored
+        ? L"以前の起動設定を復元しました。 / The previous boot files were restored. "
+        : L"起動設定を確定できません。 / Boot file publication is incomplete. ") + failure.message;
+    return clonecore::Status::failure(std::move(failure));
+  } catch (...) {
+    return clonecore::Status::failure(direct_error(clonecore::ErrorCode::internal_error,
+        ERROR_UNHANDLED_EXCEPTION, L"GPT boot publication incomplete",
+        L"起動設定の照合が中断されました。 / Boot file verification was interrupted."));
+  }
+}
+
 clonecore::Status validate_dependencies(
     const OnlineDirectCloneRequest& request,
     const OnlineDirectCloneDependencies& dependencies) {
@@ -666,6 +728,12 @@ clonecore::Status validate_dependencies(
         ERROR_INVALID_PARAMETER,
         L"オンライン直接クローン 要求",
         L"コピー元または転送チャンク寸法が不正です"));
+  }
+  if (dependencies.prepare_gpt_boot_files &&
+      (dependencies.synthetic_gpt_post_copy_trial || dependencies.synthetic_gpt_existing_target_trial)) {
+    return clonecore::Status::failure(direct_error(clonecore::ErrorCode::invalid_argument,
+        ERROR_INVALID_PARAMETER, L"GPT boot publication",
+        L"起動設定の確定処理が重複しています。 / Conflicting GPT boot publishers."));
   }
   if (!dependencies.reidentify_clone ||
       !dependencies.open_read_only_source ||
@@ -1971,6 +2039,67 @@ bool matches_online_direct_gpt_copy_plan(
   return true;
 }
 
+clonecore::Result<OnlineDirectGptTargetVolumes> resolve_online_direct_gpt_target_volumes(
+    const clonecore::GptDisk& plan, const diskmodel::DiskInfo& target,
+    std::uint64_t esp_offset, std::uint64_t windows_offset, std::uint64_t recovery_offset,
+    std::span<const bootrepair::BootVolumeObservation> volumes) {
+  using Result = clonecore::Result<OnlineDirectGptTargetVolumes>;
+  const auto mismatch = [] {
+    return Result::failure(direct_error(clonecore::ErrorCode::identity_mismatch, ERROR_INVALID_DATA,
+        L"GPT target volume binding",
+        L"コピー先区画とボリュームの対応を確認できません。 / Target partition and volume identities do not match."));
+  };
+  if (target.is_system_disk || target.offline != false || target.read_only != false ||
+      target.removable != false || !matches_online_direct_gpt_copy_plan(plan, target) ||
+      esp_offset == windows_offset || windows_offset == recovery_offset || esp_offset == recovery_offset) {
+    return mismatch();
+  }
+
+  OnlineDirectGptTargetVolumes bound;
+  struct Role {
+    std::uint64_t offset;
+    const clonecore::GptGuid& type;
+    const wchar_t* filesystem;
+    OnlineDirectGptTargetVolume& binding;
+  };
+  const std::array roles{
+      Role{esp_offset, clonecore::gpt_type_efi_system(), L"FAT32", bound.esp},
+      Role{windows_offset, clonecore::gpt_type_basic_data(), L"NTFS", bound.windows},
+      Role{recovery_offset, clonecore::gpt_type_windows_recovery(), L"NTFS", bound.recovery}};
+  bool missing = false;
+  for (const auto& role : roles) {
+    const auto planned = std::find_if(plan.partitions.begin(), plan.partitions.end(), [&](const auto& part) {
+      return part.first_lba * plan.logical_sector_size == role.offset && part.type_guid == role.type;
+    });
+    if (planned == plan.partitions.end()) return mismatch();
+    const auto partition = std::find_if(target.partitions.begin(), target.partitions.end(),
+        [&](const auto& part) { return part.offset_bytes == role.offset; });
+    if (partition == target.partitions.end()) return mismatch();
+    role.binding.partition = *partition;
+    for (const auto& volume : volumes) {
+      const auto& location = volume.location;
+      if (location.disk_number != target.disk_number || location.starting_offset != role.offset) continue;
+      if (!role.binding.volume_name.empty() || location.extent_length != partition->size_bytes ||
+          !equals_case_insensitive(location.file_system, role.filesystem) ||
+          !is_canonical_volume_guid_path(volume.volume_name) ||
+          equals_case_insensitive(volume.volume_name, LR"(\\?\Volume{00000000-0000-0000-0000-000000000000}\)")) {
+        return mismatch();
+      }
+      if (std::count_if(volumes.begin(), volumes.end(), [&](const auto& other) {
+            return equals_case_insensitive(other.volume_name, volume.volume_name);
+          }) != 1) return mismatch();
+      role.binding.volume_name = volume.volume_name;
+    }
+    if (role.binding.volume_name.empty()) missing = true;
+  }
+  if (missing) {
+    return Result::failure(direct_error(clonecore::ErrorCode::verification_failed, ERROR_NOT_FOUND,
+        L"GPT target volume arrival",
+        L"コピー先のボリュームがまだ列挙されていません。 / A target volume has not appeared."));
+  }
+  return Result::success(std::move(bound));
+}
+
 clonecore::Result<OnlineDirectCloneReport>
 execute_online_direct_clone(
     const OnlineDirectCloneRequest& request,
@@ -2689,7 +2818,7 @@ execute_online_direct_clone(
                 checked.error(), dependencies.set_physical_target_offline(
                     request.expected_target, request.confirmation, true)));
           }
-          if (dependencies.synthetic_gpt_post_copy_trial) {
+          if (dependencies.prepare_gpt_boot_files || dependencies.synthetic_gpt_post_copy_trial) {
             checked = dependencies.set_physical_target_offline(
                 request.expected_target, request.confirmation, false);
             if (!checked) {
@@ -2697,34 +2826,81 @@ execute_online_direct_clone(
                   checked.error(), dependencies.set_physical_target_offline(
                       request.expected_target, request.confirmation, true)));
             }
-            const auto online_target_layout=[&]()->clonecore::Status {
-              auto current=dependencies.reidentify_clone(
-                  request.expected_source,request.expected_target,
-                  request.confirmation);
-              if(!current)return clonecore::Status::failure(current.error());
-              auto safe=validate_observation(current.value());
-              if(!safe)return safe;
-              if (!planned_gpt || !matches_online_direct_gpt_copy_plan(*planned_gpt, current.value().target)) {
-                return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+            using Bindings = clonecore::Result<OnlineDirectGptTargetVolumes>;
+            const auto observe_target = [&]() -> clonecore::Result<diskmodel::DiskInfo> {
+              using Disk = clonecore::Result<diskmodel::DiskInfo>;
+              auto valid = snapshot_context.revalidate_snapshot_generation();
+              if (valid) valid = snapshot_context.revalidate_asr_evidence(snapshot_context);
+              if (valid) valid = owned_gpt_guard();
+              if (!valid) return Disk::failure(valid.error());
+              auto current = dependencies.reidentify_clone(request.expected_source, request.expected_target,
+                                                          request.confirmation);
+              if (!current) return Disk::failure(current.error());
+              valid = validate_observation(current.value());
+              if (!valid) return Disk::failure(valid.error());
+              auto& disk = current.value().target;
+              if (!planned_gpt || disk.disk_number != request.expected_target.disk_number ||
+                  disk.offline != false || disk.read_only != false || disk.removable != false ||
+                  disk.is_system_disk || !matches_online_direct_gpt_copy_plan(*planned_gpt, disk)) {
+                return Disk::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
                     ERROR_DEVICE_REINITIALIZATION_NEEDED, L"GPT copied target plan",
-                    L"コピー先のGUIDまたは区画構成が計画と異なります。 / Copied GPT identities or extents differ from the plan."));
+                    L"コピー先の構成または状態が変わりました。 / Copied target layout or state changed."));
+              }
+              return Disk::success(std::move(disk));
+            };
+            const auto read_volumes = [&](bool wait_for_arrival) -> Bindings {
+              for (unsigned attempt = 0;; ++attempt) {
+                const auto before = observe_target();
+                if (!before) return Bindings::failure(before.error());
+                const auto volumes = bootrepair::enumerate_windows_boot_volumes_read_only();
+                if (!volumes) return Bindings::failure(volumes.error());
+                const auto after = observe_target();
+                if (!after) return Bindings::failure(after.error());
+                const auto& source_volumes = owned_gpt->values.request.volumes;
+                auto bound = resolve_online_direct_gpt_target_volumes(*planned_gpt, after.value(),
+                    layout.value().esp_partition->disk_offset, source_volumes[0].partition_offset,
+                    source_volumes[1].partition_offset, volumes.value());
+                if (bound || !wait_for_arrival || bound.error().native_code != ERROR_NOT_FOUND ||
+                    attempt >= 120U) return bound;
+                Sleep(250);
+              }
+            };
+            const auto pinned = read_volumes(true);
+            const bootrepair::CloneSourceSnapshotGuard publication_guard = [&] {
+              if (clonecore::disk_operation_cancellation_requested(active_request.callbacks)) {
+                return clonecore::Status::failure(direct_error(clonecore::ErrorCode::cancelled, ERROR_CANCELLED,
+                    L"GPT boot publication", L"起動設定の確定を中止しました。 / Boot file publication cancelled."));
+              }
+              if (!pinned) return clonecore::Status::failure(pinned.error());
+              const auto current = read_volumes(false);
+              if (!current) return clonecore::Status::failure(current.error());
+              const auto& initial = pinned.value();
+              const auto& now = current.value();
+              if (!equals_case_insensitive(initial.esp.volume_name, now.esp.volume_name) ||
+                  !equals_case_insensitive(initial.windows.volume_name, now.windows.volume_name) ||
+                  !equals_case_insensitive(initial.recovery.volume_name, now.recovery.volume_name)) {
+                return clonecore::Status::failure(direct_error(clonecore::ErrorCode::identity_mismatch,
+                    ERROR_DEVICE_REINITIALIZATION_NEEDED, L"GPT target volume binding",
+                    L"コピー先のボリューム識別子が変わりました。 / A target volume identity changed."));
               }
               return clonecore::success_status();
             };
-            const bootrepair::CloneSourceSnapshotGuard publication_guard = [&] {
-              auto source_ok = owned_gpt_guard();
-              return source_ok ? online_target_layout() : source_ok;
-            };
-            checked=publication_guard();
+            checked = publication_guard();
             if(!checked){
               return clonecore::Status::failure(append_offline_failure(
                   checked.error(),dependencies.set_physical_target_offline(
                       request.expected_target,request.confirmation,true)));
             }
-            checked = dependencies.synthetic_gpt_post_copy_trial(
-                snapshot_context, *owned_gpt, publication_guard,
-                request.expected_target);
-            if(checked)checked=online_target_layout();
+            if (dependencies.prepare_gpt_boot_files) {
+              const auto disk = observe_target();
+              checked = disk ? publish_prepared_gpt_boot_files(dependencies.prepare_gpt_boot_files,
+                  snapshot_context, *owned_gpt, publication_guard, request.expected_target, disk.value(), pinned.value())
+                  : clonecore::Status::failure(disk.error());
+            } else {
+              checked = dependencies.synthetic_gpt_post_copy_trial(
+                  snapshot_context, *owned_gpt, publication_guard, request.expected_target, pinned.value());
+            }
+            if (checked) checked = publication_guard();
             const auto protected_offline = dependencies.set_physical_target_offline(
                 request.expected_target, request.confirmation, true);
             if (!checked) {
@@ -2739,7 +2915,7 @@ execute_online_direct_clone(
             if (!checked) return clonecore::Status::failure(checked.error());
             return clonecore::Status::failure(direct_error(
                 clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
-                L"GPT synthetic product post-copy diagnostic",
+                dependencies.prepare_gpt_boot_files ? L"GPT boot publication verified" : L"GPT synthetic product post-copy diagnostic",
                 L"合成VMの同一VSS世代後処理を試験しました。通常製品の完了権限は発行しません。 / Same-set synthetic post-copy trial finished; no product completion authority was issued."));
           }
           const auto protected_offline = dependencies.set_physical_target_offline(

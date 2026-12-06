@@ -2,6 +2,7 @@
 
 #include "ytec/bootrepair/esp_bcd_xml_record.h"
 
+#include <functional>
 #include <memory>
 
 namespace ytec::bootrepair {
@@ -11,10 +12,25 @@ enum class EspBcdXmlPosition : std::uint8_t { live, staged, backup };
 using EspBcdXmlSnapshot =
     std::array<std::array<std::optional<WinReMetadataFile>,3>,6>;
 
+// One live publication attempt. The first failed ownership check revokes
+// subsequent operations, including rollback through nested native handles.
+class EspBcdXmlPublicationGuard final : public IWinReRegistrationTargetGuard {
+ public:
+  explicit EspBcdXmlPublicationGuard(std::function<clonecore::Status()> check);
+  EspBcdXmlPublicationGuard(const EspBcdXmlPublicationGuard&) = delete;
+  EspBcdXmlPublicationGuard& operator=(const EspBcdXmlPublicationGuard&) = delete;
+  [[nodiscard]] clonecore::Status revalidate_target() override;
+
+ private:
+  std::function<clonecore::Status()> check_;
+  std::optional<clonecore::Error> failure_;
+};
+
 // Owns exact target objects throughout publication. Every observation must
 // reject foreign objects and verify held handle/content, volume, namespace and
 // native target binding. FAT file IDs may change on rename; the session must
 // establish continuity through held handles rather than trust matching bytes.
+// A successful move flushes the file and its owning volume before returning.
 // Failed moves may already have taken effect and require a fresh observation.
 class IEspBcdXmlSession {
  public:
