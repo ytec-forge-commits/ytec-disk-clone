@@ -1,12 +1,12 @@
 # ESP BCD/LOG + XML record parser fuzz
 
-The opt-in target instruments the production pure validator, 1024-byte record
+The opt-in target instruments the production pure validator, v1 and v2 record
 codec, journal parser and CRC. It performs no disk or VSS I/O and grants no
 record ownership, durability, rollback or publication authority.
 
-`generate_corpus.py` independently encodes three synthetic records and refuses
+`generate_corpus.py` independently encodes three synthetic seeds per version and refuses
 to replace differing files. The harness checks raw inputs, then repairs only
-CRC on exact 1024/2048-byte inputs to reach semantic validation. Every accepted
+CRC on exact single or double records (1024 bytes for v1, 1184 for v2) to reach semantic validation. Every accepted
 record must serialize back to the exact bytes, with durability false.
 
 ```powershell
@@ -24,7 +24,7 @@ try {
 } finally {
   Remove-Item Env:YTEC_ESP_BCD_XML_FUZZ_REQUIRE_VALID_SEED
 }
-& $fuzzer out/fuzz/esp-bcd-xml/corpus '-artifact_prefix=out/fuzz/esp-bcd-xml/artifacts/' -max_total_time=60 -max_len=2048 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
+& $fuzzer out/fuzz/esp-bcd-xml/corpus '-artifact_prefix=out/fuzz/esp-bcd-xml/artifacts/' -max_total_time=60 -max_len=2368 -timeout=10 -rss_limit_mb=1024 -print_final_stats=1
 if($LASTEXITCODE -ne 0) { throw 'Fuzz campaign failed' }
 ```
 

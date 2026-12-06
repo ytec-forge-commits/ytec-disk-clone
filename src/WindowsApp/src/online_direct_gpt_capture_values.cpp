@@ -26,6 +26,14 @@ std::optional<std::wstring> bounded_string(const std::array<wchar_t, N>& value) 
 }
 }  // namespace
 
+clonecore::Status OnlineDirectGptOwnedCapture::revalidate_recovery_owner(
+    const bootrepair::ICloneSourceWinReSnapshot* expected) const {
+  if (!expected || held_recovery.get() != expected)
+    return clonecore::Status::failure({clonecore::ErrorCode::identity_mismatch, ERROR_INVALID_HANDLE,
+        L"GPT source owner", L"コピー元の回復ファイルの所有が変わりました。 / The source recovery owner changed."});
+  return held_recovery->revalidate();
+}
+
 clonecore::Result<OnlineDirectGptCaptureValues>
 build_online_direct_gpt_capture_values(
     const vssrequester::SnapshotCopyContext& context,
@@ -79,6 +87,14 @@ build_online_direct_gpt_capture_values(
         part->disk_offset, part->length};
   }
   values.evidence.content.snapshot_set_id = context.snapshot_set_id;
+  if(native.recovery_xml){
+    if(role_offsets[0]==role_offsets[1] ||
+        source_winre.registered_path_kind!=bootrepair::WinReRegisteredPathKind::recovery_windows_re ||
+        !equal_path(*directory,L"\\Recovery\\WindowsRE"))return R::failure(mismatch());
+    values.request.recovery_xml=bootrepair::CloneWinReFileContent{
+        native.recovery_xml->length,native.recovery_xml->sha256};
+    values.evidence.content.recovery_xml=values.request.recovery_xml;
+  }
   for (std::size_t i = 0; i < native.files.size(); ++i)
     values.evidence.content.files[i] = {
         native.files[i].length, native.files[i].sha256};
@@ -160,15 +176,15 @@ open_online_direct_owned_gpt_capture(
   }
 }
 
-clonecore::Result<std::vector<std::byte>>
-prepare_online_direct_owned_gpt_xml(
+static clonecore::Result<bootrepair::PreparedWinReXmlDocuments>
+prepare_online_direct_gpt_documents(
     const vssrequester::SnapshotCopyContext& context,
     OnlineDirectGptOwnedCapture& source,
     const bootrepair::CloneSourceSnapshotGuard& source_guard,
     bootrepair::IWindowsEspBcdEditedStore& target_bcd,
     bootrepair::IWindowsWinReRecoveryInputs& target_recovery,
     bootrepair::IWinReRegistrationTargetGuard& target_guard) {
-  using R=clonecore::Result<std::vector<std::byte>>;
+  using R=clonecore::Result<bootrepair::PreparedWinReXmlDocuments>;
   if(!context.revalidate_snapshot_generation ||
       !context.revalidate_asr_evidence || !source_guard ||
       !source.held_recovery || context.snapshot_set_id.empty() ||
@@ -198,7 +214,7 @@ prepare_online_direct_owned_gpt_xml(
       source.values.request,source.values.evidence,
       *source.held_recovery,source.delivery.retained_bcd(),source_guard);
   if(!bound)return R::failure(bound.error());
-  auto prepared=bootrepair::prepare_windows_esp_bcd_xml_from_owned_snapshot(
+  auto prepared=bootrepair::prepare_windows_esp_bcd_xml_documents(
       target_bcd,*source.held_recovery,source.values.evidence.content,
       context.snapshot_set_id,source_guard,target_recovery,target_guard);
   if(!prepared)return R::failure(prepared.error());
@@ -206,6 +222,22 @@ prepare_online_direct_owned_gpt_xml(
   last=source.delivery.esp_reader().read(length-512U,512U);
   if(!last)return R::failure(last.error());
   return prepared;
+}
+
+clonecore::Result<std::vector<std::byte>>
+prepare_online_direct_owned_gpt_xml(
+    const vssrequester::SnapshotCopyContext& context,
+    OnlineDirectGptOwnedCapture& source,
+    const bootrepair::CloneSourceSnapshotGuard& source_guard,
+    bootrepair::IWindowsEspBcdEditedStore& target_bcd,
+    bootrepair::IWindowsWinReRecoveryInputs& target_recovery,
+    bootrepair::IWinReRegistrationTargetGuard& target_guard) {
+  using R=clonecore::Result<std::vector<std::byte>>;
+  if(source.values.evidence.content.recovery_xml)return R::failure(mismatch());
+  auto docs=prepare_online_direct_gpt_documents(
+      context,source,source_guard,target_bcd,target_recovery,target_guard);
+  if(!docs)return R::failure(docs.error());
+  return R::success(std::move(docs.value().windows_xml));
 }
 
 clonecore::Result<std::unique_ptr<bootrepair::IWindowsEspBcdXmlStagedPair>>
@@ -219,7 +251,7 @@ stage_online_direct_owned_gpt_bcd_xml(
   using R=clonecore::Result<std::unique_ptr<bootrepair::IWindowsEspBcdXmlStagedPair>>;
   if (!target_bcd || !target_recovery || !source.held_recovery)
     return R::failure(mismatch());
-  auto xml=prepare_online_direct_owned_gpt_xml(
+  auto xml=prepare_online_direct_gpt_documents(
       context,source,source_guard,*target_bcd,*target_recovery,target_guard);
   if(!xml)return R::failure(xml.error());
   auto staged=bootrepair::prepare_windows_esp_bcd_xml_staged_pair(
@@ -227,13 +259,23 @@ stage_online_direct_owned_gpt_bcd_xml(
       *source.held_recovery,source.values.evidence.content,
       context.snapshot_set_id,source_guard,target_guard);
   if(!staged)return R::failure(staged.error());
-  const auto& expected=staged.value()->preparation().staged_xml;
-  const auto digest=imageformat::sha256(
-      std::span<const std::byte>(xml.value().data(),xml.value().size()));
-  if(!digest)return R::failure(digest.error());
-  if(expected.identity.length!=xml.value().size() ||
-      expected.sha256!=digest.value())
-    return R::failure(mismatch());
+  const auto& plan=staged.value()->preparation();
+  const auto& docs=xml.value();
+  const auto verify=[](const bootrepair::WinReMetadataFile& staged_file,
+      const std::vector<std::byte>& bytes)->clonecore::Status {
+    auto digest=imageformat::sha256(bytes);
+    if(!digest)return clonecore::Status::failure(digest.error());
+    if(staged_file.identity.length!=bytes.size() || staged_file.sha256!=digest.value())
+      return clonecore::Status::failure(mismatch());
+    return clonecore::success_status();
+  };
+  if(plan.recovery_xml.has_value()!=docs.recovery_xml.has_value())return R::failure(mismatch());
+  auto checked=verify(plan.staged_xml,docs.windows_xml);
+  if(!checked)return R::failure(checked.error());
+  if(plan.recovery_xml){
+    checked=verify(plan.recovery_xml->staged,*docs.recovery_xml);
+    if(!checked)return R::failure(checked.error());
+  }
   auto proof=staged.value()->revalidate();
   if(!proof)return R::failure(proof.error());
   proof=context.revalidate_snapshot_generation();

@@ -4,7 +4,7 @@
 
 操作マニュアル: [日本語](docs/operation-manual.md) | [English](docs/operation-manual.en.md)
 
-2026年12月3日の開発版には、日英UI、VSSを使うクローン、BCD・WinREの回復設定に関する更新が含まれます。通常のGPTシステムクローンは対象への書込み前に停止します。試験済みの構成と残件は[公開範囲と検証結果](docs/republication-status.md)にまとめています。
+2026年12月6日の開発版（R149）では、WindowsのGPTクローンで、VSSから取得したコピー元と対象の区画計画を照合します。通常の操作は対象への最初の書込み前に停止します。隔離VMで確認したコピー、起動設定、Windowsの単独起動、WinREからの復帰の範囲は[公開範囲と検証結果](docs/republication-status.md)を参照してください。
 
 Windows上とWinPE上の両方で、ディスクのクローン、イメージ作成・復元、
 起動修復を安全側に行うWindows x64ネイティブアプリです。

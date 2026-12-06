@@ -1,8 +1,6 @@
 #pragma once
 
-#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#error ESP source observation belongs to the isolated VSS diagnostic target
-#endif
+#include "esp_capture_build.h"
 
 #include "esp_source_topology.h"
 #include "ytec/vssrequester/workflow.h"

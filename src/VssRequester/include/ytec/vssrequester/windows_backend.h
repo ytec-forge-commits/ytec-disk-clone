@@ -45,6 +45,7 @@ struct WindowsVssBackendOptions final {
   AsyncWaitOptions async_wait;
   SnapshotCopyCallback copy_snapshot_data;
   const clonecore::Logger* logger{};
+  bool capture_system_esp{};
 };
 
 // Process-wide COM security must be fixed before another COM client causes

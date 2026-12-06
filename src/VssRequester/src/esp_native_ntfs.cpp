@@ -13,7 +13,7 @@ namespace {
 
 constexpr std::wstring_view global_root = LR"(\\?\GLOBALROOT)";
 constexpr std::wstring_view shadow_prefix = LR"(\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy)";
-constexpr std::array<std::uint64_t, 3> file_limits{64ULL << 10, 32ULL << 30, 64ULL << 20};
+constexpr std::array<std::uint64_t, 4> file_limits{64ULL << 10, 32ULL << 30, 64ULL << 20, 64ULL << 10};
 constexpr std::size_t hash_chunk = 1U << 20;
 using Kind = EspNativeFileResources::HandleKind;
 
@@ -184,7 +184,13 @@ DWORD EspNtfsInputs::hold_file(std::size_t index, const Volume& volume,
   path += directory;
   path += name;
   auto& node = files_[index].emplace(handles_, path, memory);
-  if (const auto error = open_node(node, false); error != ERROR_SUCCESS) return error;
+  if (const auto error = open_node(node, false); error != ERROR_SUCCESS) {
+    if(index!=3U || error!=ERROR_FILE_NOT_FOUND)return error;
+    // Some registered Recovery partitions contain only WIM and SDI. Their
+    // already-held shadow directory identifies the missing fixed leaf.
+    files_[index].reset();
+    return ERROR_SUCCESS;
+  }
   stage_ = EspNtfsStage::stamp;
   if (const auto error = observe(node, false, node.stamp); error != ERROR_SUCCESS) return error;
   if (node.stamp.serial != volume.serial || node.stamp.length > file_limits[index])
@@ -263,6 +269,10 @@ DWORD EspNtfsInputs::acquire() {
       error != ERROR_SUCCESS) return error;
   if (const auto error = hold_file(2, volume, recovery->directory, LR"(\boot.sdi)", hash);
       error != ERROR_SUCCESS) return error;
+  if(separate && equal_ntfs_path(recovery->directory,winre_recovery_directory)){
+    if(const auto error=hold_file(3,volume,recovery->directory,LR"(\ReAgent.xml)",hash);
+        error!=ERROR_SUCCESS)return error;
+  }
   if (const auto error = hash.close(); error != ERROR_SUCCESS) return error;
   stage_ = EspNtfsStage::final_check;
   if (const auto error = revalidate(); error != ERROR_SUCCESS) return error;
@@ -307,6 +317,11 @@ EspNtfsInputs::evidence() const noexcept {
             [](std::byte value){return value==std::byte{};})) return std::nullopt;
     result.files[i]={files_[i]->stamp.length,digests_[i]};
   }
+  if(files_[3]){
+    if(files_[3]->stamp.length==0U || std::ranges::all_of(digests_[3],
+        [](std::byte value){return value==std::byte{};}))return std::nullopt;
+    result.recovery_xml=Evidence::File{files_[3]->stamp.length,digests_[3]};
+  }
   return result;
 }
 
@@ -326,8 +341,12 @@ DWORD EspNtfsInputs::revalidate() const noexcept {
     if (const auto error = observe(*ancestor, true, actual); error != ERROR_SUCCESS) return error;
     if (actual != ancestor->stamp) return ERROR_FILE_INVALID;
   }
-  for (const auto& file : files_) {
-    if (!file) return ERROR_INVALID_STATE;
+  for (std::size_t i=0;i<files_.size();++i) {
+    const auto& file=files_[i];
+    if (!file) {
+      if(i==3U)continue;
+      return ERROR_INVALID_STATE;
+    }
     Stamp actual;
     if (const auto error = observe(*file, false, actual); error != ERROR_SUCCESS) return error;
     if (actual != file->stamp) return ERROR_FILE_INVALID;

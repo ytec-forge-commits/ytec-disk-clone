@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <set>
 #include <utility>
 
 namespace ytec::clonecore {
@@ -522,27 +523,38 @@ Status validate_fat32_boot_sector(
   return success_status();
 }
 
-Result<OfflineGptClonePlan> build_offline_gpt_clone_plan(
+static Result<OfflineGptClonePlan> plan_gpt_clone(
     const ISourceDiskReader& source,
-    const ITargetDiskWriter& target,
+    std::uint64_t target_size,
+    std::uint32_t target_sector_size,
     INtfsUsedRangeProvider& used_range_provider,
     IGuidGenerator& guid_generator) {
-  const auto source_gpt_result = parse_gpt(source);
+  auto source_gpt_result = parse_gpt(source);
   if (!source_gpt_result) {
     return Result<OfflineGptClonePlan>::failure(source_gpt_result.error());
   }
-  const auto target_gpt_result = make_gpt_write_plan(
+  auto target_gpt_result = make_gpt_write_plan(
       source_gpt_result.value(),
-      target.size_bytes(),
-      target.logical_sector_size(),
-      guid_generator);
+      target_size, target_sector_size, guid_generator);
   if (!target_gpt_result) {
     return Result<OfflineGptClonePlan>::failure(target_gpt_result.error());
   }
 
   OfflineGptClonePlan plan;
-  plan.source_gpt = source_gpt_result.value();
-  plan.target_gpt = target_gpt_result.value();
+  plan.source_gpt = source_gpt_result.take_value();
+  plan.target_gpt = target_gpt_result.take_value();
+  std::set<std::array<std::byte, 16>> source_ids{plan.source_gpt.disk_guid.bytes};
+  for (const auto& partition : plan.source_gpt.partitions) {
+    source_ids.insert(partition.unique_guid.bytes);
+  }
+  const auto& planned_target = plan.target_gpt.target_disk;
+  if (source_ids.contains(planned_target.disk_guid.bytes) ||
+      std::any_of(planned_target.partitions.begin(), planned_target.partitions.end(),
+          [&](const auto& p) { return source_ids.contains(p.unique_guid.bytes); })) {
+    return Result<OfflineGptClonePlan>::failure(clone_error(
+        ErrorCode::identity_mismatch, ERROR_INVALID_DATA, L"GPT clone GUID separation",
+        L"コピー先の新しいGUIDがコピー元と重複しています。 / A new target GUID duplicates a source GUID."));
+  }
   for (const auto& partition : plan.source_gpt.partitions) {
     const auto partition_range_result = partition_byte_range(
         partition, plan.source_gpt.logical_sector_size);
@@ -633,12 +645,21 @@ Result<OfflineGptClonePlan> build_offline_gpt_clone_plan(
   return Result<OfflineGptClonePlan>::success(std::move(plan));
 }
 
-Result<OfflineGptCloneReport> execute_offline_gpt_clone(
-    const OfflineGptCloneRequest& request,
+Result<OfflineGptClonePlan> build_offline_gpt_clone_plan(
     const ISourceDiskReader& source,
-    ITargetDiskWriter& target,
+    const ITargetDiskWriter& target,
     INtfsUsedRangeProvider& used_range_provider,
     IGuidGenerator& guid_generator) {
+  return plan_gpt_clone(source, target.size_bytes(), target.logical_sector_size(),
+                        used_range_provider, guid_generator);
+}
+
+Result<OfflineGptCloneReport> execute_gpt_clone_with_target_opener(
+    const OfflineGptCloneRequest& request,
+    const ISourceDiskReader& source,
+    INtfsUsedRangeProvider& used_range_provider,
+    IGuidGenerator& guid_generator,
+    const PlannedGptTargetOpener& open_target) {
   const Status identity_status = validate_clone_identities(
       request.expected_source,
       request.observed_source,
@@ -651,12 +672,10 @@ Result<OfflineGptCloneReport> execute_offline_gpt_clone(
   if (request.maximum_chunk_bytes == 0 ||
       request.maximum_chunk_bytes > 16U * 1024U * 1024U ||
       request.observed_source.size_bytes != source.size_bytes() ||
-      request.observed_target.size_bytes != target.size_bytes() ||
+      !open_target ||
       request.observed_source.logical_sector_size !=
           source.logical_sector_size() ||
-      request.observed_target.logical_sector_size !=
-          target.logical_sector_size() ||
-      target.size_bytes() < 2U * kTargetMetadataInvalidationBytes) {
+      request.observed_target.size_bytes < 2U * kTargetMetadataInvalidationBytes) {
     return Result<OfflineGptCloneReport>::failure(clone_error(
         ErrorCode::identity_mismatch,
         ERROR_INVALID_DATA,
@@ -664,7 +683,7 @@ Result<OfflineGptCloneReport> execute_offline_gpt_clone(
         L"識別情報とI/O対象の寸法が一致しません"));
   }
   if (source.logical_sector_size() != 512 ||
-      target.logical_sector_size() != 512) {
+      request.observed_target.logical_sector_size != 512) {
     return Result<OfflineGptCloneReport>::failure(clone_error(
         ErrorCode::unsupported_layout,
         ERROR_NOT_SUPPORTED,
@@ -684,8 +703,9 @@ Result<OfflineGptCloneReport> execute_offline_gpt_clone(
         cancelled_status(L"GPTクローン計画").error());
   }
 
-  const auto plan_result = build_offline_gpt_clone_plan(
-      source, target, used_range_provider, guid_generator);
+  const auto plan_result = plan_gpt_clone(
+      source, request.observed_target.size_bytes, request.observed_target.logical_sector_size,
+      used_range_provider, guid_generator);
   if (!plan_result) {
     return Result<OfflineGptCloneReport>::failure(plan_result.error());
   }
@@ -708,6 +728,18 @@ Result<OfflineGptCloneReport> execute_offline_gpt_clone(
       }
     }
   }
+  if (disk_operation_cancellation_requested(request.callbacks)) {
+    return Result<OfflineGptCloneReport>::failure(cancelled_status(L"GPTコピー先の再確認前").error());
+  }
+  const auto opened = open_target(plan.target_gpt.target_disk);
+  if (!opened) return Result<OfflineGptCloneReport>::failure(opened.error());
+  if (!opened.value() || opened.value()->size_bytes() != request.observed_target.size_bytes ||
+      opened.value()->logical_sector_size() != request.observed_target.logical_sector_size) {
+    return Result<OfflineGptCloneReport>::failure(clone_error(
+        ErrorCode::identity_mismatch, ERROR_INVALID_DATA, L"GPT clone target geometry",
+        L"開いたコピー先の寸法が計画と異なります。 / The opened target geometry differs from the plan."));
+  }
+  auto& target = *opened.value();
   progress.total_read_bytes = total_copy_bytes;
   progress.total_write_bytes = total_copy_bytes;
   progress.total_verify_bytes = total_copy_bytes;
@@ -872,6 +904,22 @@ Result<OfflineGptCloneReport> execute_offline_gpt_clone(
       std::nullopt,
       false);
   return Result<OfflineGptCloneReport>::success(std::move(report));
+}
+
+Result<OfflineGptCloneReport> execute_offline_gpt_clone(
+    const OfflineGptCloneRequest& request,
+    const ISourceDiskReader& source,
+    ITargetDiskWriter& target,
+    INtfsUsedRangeProvider& used_range_provider,
+    IGuidGenerator& guid_generator) {
+  if (request.observed_target.size_bytes != target.size_bytes() ||
+      request.observed_target.logical_sector_size != target.logical_sector_size()) {
+    return Result<OfflineGptCloneReport>::failure(clone_error(
+        ErrorCode::identity_mismatch, ERROR_INVALID_DATA, L"GPT clone target geometry",
+        L"コピー先の寸法が一致しません。 / The target geometry does not match."));
+  }
+  return execute_gpt_clone_with_target_opener(request, source, used_range_provider,
+      guid_generator, [&](const GptDisk&) { return Result<ITargetDiskWriter*>::success(&target); });
 }
 
 }  // namespace ytec::clonecore

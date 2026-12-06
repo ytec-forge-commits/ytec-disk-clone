@@ -748,21 +748,24 @@ inspect_windows_startup_data_backing() noexcept {
         return clonecore::Result<StartupDataBackingObservation>::failure(
             data_safe.error());
       }
-      // query_single_disk_number_for_local_path validates the candidate's
+      // The local volume mapping validates the candidate's
       // parent, so use a non-created child name to include data itself.
       mapping_candidate += L"\\.tsumugi-read-only-backing-observation";
     }
-    auto disk_number =
-        diskmodel::query_single_disk_number_for_local_path(mapping_candidate);
-    if (!disk_number) {
+    auto backing =
+        diskmodel::query_single_volume_backing_for_local_path(mapping_candidate);
+    if (!backing) {
       return clonecore::Result<StartupDataBackingObservation>::failure(
-          disk_number.error());
+          backing.error());
     }
     return clonecore::Result<StartupDataBackingObservation>::success({
         .application_directory = application_path,
         .data_directory = data_path,
-        .disk_number = disk_number.value(),
+        .disk_number = backing.value().extent.disk_number,
         .data_directory_exists = data_exists,
+        .volume_name = std::move(backing.value().volume_name),
+        .extent_offset_bytes = backing.value().extent.offset_bytes,
+        .extent_length_bytes = backing.value().extent.length_bytes,
     });
   } catch (const std::bad_alloc&) {
     return clonecore::Result<StartupDataBackingObservation>::failure({

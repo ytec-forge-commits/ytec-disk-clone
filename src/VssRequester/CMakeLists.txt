@@ -12,6 +12,15 @@ add_library(
     src/online_tsumugi_backup.cpp
     src/diff_area_monitor.cpp
     src/windows_diff_area_observer.cpp
+    src/esp_native_acquisition.cpp
+    src/esp_native_ntfs.cpp
+    src/esp_source_observation.cpp
+    src/esp_captured_bcd.cpp
+    src/esp_loaded_bcd.cpp
+    src/esp_file_ledger.cpp
+    src/esp_native_files.cpp
+    src/esp_winre_registration.cpp
+    src/esp_bcd_tree.cpp
     src/windows_backend.cpp
 )
 
@@ -29,11 +38,13 @@ target_link_libraries(
     ytec::clone_core
     ytec::image_format
   PRIVATE
+    ytec::boot_repair
     Ole32
     OleAut32
     VssApi
 )
 
+target_compile_definitions(VssRequester PRIVATE YTEC_VSS_ESP_CLONE_SOURCE)
 ytec_configure_target(VssRequester)
 
 # Legacy dcimg VSS bridge retained for regression tests only. Current Windows

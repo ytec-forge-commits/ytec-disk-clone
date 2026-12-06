@@ -1,7 +1,5 @@
 #pragma once
-#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#error Diagnostic target only; not a product source capability
-#endif
+#include "esp_capture_build.h"
 #include "ytec/vssrequester/callback_esp_reader.h"
 #include <atomic>
 #include <array>

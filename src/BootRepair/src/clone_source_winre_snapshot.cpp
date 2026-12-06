@@ -49,25 +49,45 @@ std::optional<std::uint32_t> mbr_signature(std::wstring_view value) {
   }
   return result?std::optional(result):std::nullopt;
 }
+bool valid_content(const CloneWinReFileContent& file,std::uint64_t limit) {
+  return file.length!=0U && file.length<=limit &&
+      std::ranges::any_of(file.sha256,[](std::byte b){return b!=std::byte{};});
+}
 }
 clonecore::Status validate_clone_source_winre_snapshot_content(const CloneSourceWinReSnapshotContent& source) {
   if(!nonzero_guid(source.snapshot_set_id))return clonecore::Status::failure(unavailable());
   constexpr std::array<std::uint64_t,3> limits{65536U,32ULL*1024U*1024U*1024U,64ULL*1024U*1024U};
   for(std::size_t i=0;i<source.files.size();++i) {
     const auto& file=source.files[i];
-    if(file.length==0U || file.length>limits[i] ||
-        std::all_of(file.sha256.begin(),file.sha256.end(),[](auto b){return b==std::byte{};}))
+    if(!valid_content(file,limits[i]))
       return clonecore::Status::failure(unavailable());
   }
+  if(source.recovery_xml && !valid_content(*source.recovery_xml,limits[0]))
+    return clonecore::Status::failure(unavailable());
   return clonecore::success_status();
 }
 clonecore::Status verify_clone_source_winre_snapshot_content(
     const CloneSourceWinReSnapshotContent& source,
-    const std::array<WinReMetadataFile, 3>& target) {
+    const std::array<WinReMetadataFile, 3>& target,const WinReMetadataFile* recovery_xml) {
   const auto valid=validate_clone_source_winre_snapshot_content(source);if(!valid)return valid;
   for(std::size_t i=0;i<source.files.size();++i)
     if(source.files[i].length!=target[i].identity.length || source.files[i].sha256!=target[i].sha256)
       return clonecore::Status::failure(unavailable());
+  if(source.recovery_xml.has_value()!=(recovery_xml!=nullptr) ||
+      (recovery_xml && (source.recovery_xml->length!=recovery_xml->identity.length ||
+          source.recovery_xml->sha256!=recovery_xml->sha256)))
+    return clonecore::Status::failure(unavailable());
+  return clonecore::success_status();
+}
+clonecore::Status verify_held_clone_source_winre_snapshot_content(
+    const CloneSourceWinReSnapshotContent& source,const ICloneSourceWinReSnapshot& held) {
+  const auto* recovery=held.recovery_xml();
+  auto result=verify_clone_source_winre_snapshot_content(
+      source,held.files(),recovery?&recovery->file:nullptr);
+  if(!result)return result;
+  if(!detail::matches_snapshot_xml(held.xml_snapshot(),source.files[0]) ||
+      (recovery && !detail::matches_snapshot_xml(recovery->bytes,*source.recovery_xml)))
+    return clonecore::Status::failure(unavailable());
   return clonecore::success_status();
 }
 clonecore::Result<CloneSourceWinReSnapshotPlan>
@@ -111,6 +131,13 @@ build_clone_source_winre_snapshot_plan(const CloneSourceWinReSnapshotRequest& r)
   plan.paths={a.snapshot_device_path+L"\\Windows\\System32\\Recovery\\ReAgent.xml",
       b.snapshot_device_path+location.location_path+L"\\Winre.wim",
       b.snapshot_device_path+location.location_path+L"\\boot.sdi"};
+  if(r.recovery_xml){
+    if(r.reviewed_source.partition_style!=diskmodel::PartitionStyle::gpt ||
+        offsets[0]==offsets[1] || !valid_content(*r.recovery_xml,65536U) ||
+        *r.source.registered_path_kind!=WinReRegisteredPathKind::recovery_windows_re)
+      return R::failure(unavailable());
+    plan.recovery_xml_path=b.snapshot_device_path+L"\\Recovery\\WindowsRE\\ReAgent.xml";
+  }
   return R::success(std::move(plan));
 }
 namespace {
@@ -162,6 +189,9 @@ class SourceSnapshot final:public ICloneSourceWinReSnapshot {
       CloneSourceSnapshotGuard guard):guard_(std::move(guard)),request_(std::move(request)),plan_(std::move(plan)) {}
   const std::array<WinReMetadataFile,3>& files() const noexcept override {return observed_;}
   std::span<const std::byte> xml_snapshot() const noexcept override {return xml_;}
+  const CloneSourceRecoveryXml* recovery_xml() const noexcept override {
+    return recovery_xml_?&*recovery_xml_:nullptr;
+  }
   Status acquire() {
     for(std::size_t role=0;role<2U;++role) {
       auto proof=guard_();if(!proof)return proof;
@@ -171,11 +201,11 @@ class SourceSnapshot final:public ICloneSourceWinReSnapshot {
       if(!volumes_[role])return Status::failure(os_error());
       proof=verify_volume(role);if(!proof)return proof;
     }
-    constexpr std::array<std::uint64_t,3> limits{65536ULL,32ULL*1024U*1024U*1024U,64ULL*1024U*1024U};
-    for(std::size_t i=0;i<3U;++i) {
+    constexpr std::array<std::uint64_t,4> limits{65536ULL,32ULL*1024U*1024U*1024U,64ULL*1024U*1024U,65536ULL};
+    for(std::size_t i=0;i<file_count();++i) {
       auto proof=guard_();if(!proof)return proof;
       const std::size_t role=i==0U?0U:1U;
-      const auto& path=plan_.paths[i];
+      const auto& path=file_path(i);
       const auto& root=request_.volumes[role].snapshot_device_path;
       std::vector<std::wstring> parents{root+L"\\"};
       const auto last=path.find_last_of(L'\\');
@@ -214,14 +244,27 @@ class SourceSnapshot final:public ICloneSourceWinReSnapshot {
       const auto after=detail::metadata_file_identity(handles_[i].get());
       if(!after)return Status::failure(after.error());
       if(!equivalent_bcd_store_file_identity(before.value(),after.value()))return Status::failure(unavailable());
-      observed_[i]={after.value(),digest.value()};
-      if(i==0U) {
-        xml_.resize(static_cast<std::size_t>(after.value().length));
+      WinReMetadataFile observed{after.value(),digest.value()};
+      if(i==3U){
+        if(observed.identity.length!=request_.recovery_xml->length ||
+            observed.sha256!=request_.recovery_xml->sha256)return Status::failure(unavailable());
+        for(const auto& prior:observed_)
+          if(observed.identity.volume_serial_number==prior.identity.volume_serial_number &&
+              observed.identity.file_id==prior.identity.file_id)return Status::failure(unavailable());
+        recovery_xml_.emplace().file=observed;
+      }else observed_[i]=observed;
+      if(i==0U || i==3U) {
+        auto& bytes_out=i==0U?xml_:recovery_xml_->bytes;
+        bytes_out.resize(static_cast<std::size_t>(after.value().length));
         LARGE_INTEGER start{};DWORD bytes{};
         if(!SetFilePointerEx(handles_[i].get(),start,nullptr,FILE_BEGIN) ||
-            !ReadFile(handles_[i].get(),xml_.data(),static_cast<DWORD>(xml_.size()),&bytes,nullptr))
+            !ReadFile(handles_[i].get(),bytes_out.data(),static_cast<DWORD>(bytes_out.size()),&bytes,nullptr))
           return Status::failure(os_error());
-        if(bytes!=xml_.size())return Status::failure(unavailable());
+        if(bytes!=bytes_out.size() ||
+            !detail::matches_snapshot_xml(bytes_out,{observed.identity.length,observed.sha256}))
+          return Status::failure(unavailable());
+      }
+      if(i==0U){
         const auto binding=inspect_winre_xml_binding(xml_);
         if(!binding)return Status::failure(binding.error());
         const auto& expected=plan_.expected_location;
@@ -238,17 +281,22 @@ class SourceSnapshot final:public ICloneSourceWinReSnapshot {
     auto proof=guard_();if(!proof)return proof;
     for(std::size_t i=0;i<2U;++i){proof=verify_volume(i);if(!proof)return proof;}
     for(const auto& directory:directories_){proof=verify_directory(directory);if(!proof)return proof;}
-    for(std::size_t i=0;i<3U;++i) {
+    for(std::size_t i=0;i<file_count();++i) {
       const auto identity=detail::metadata_file_identity(handles_[i].get());
       if(!identity)return Status::failure(identity.error());
-      if(!equivalent_bcd_store_file_identity(identity.value(),observed_[i].identity))return Status::failure(unavailable());
+      const auto& reviewed=i==3U?recovery_xml_->file:observed_[i];
+      if(!equivalent_bcd_store_file_identity(identity.value(),reviewed.identity))return Status::failure(unavailable());
       const auto path=final_nt_path(handles_[i].get());if(!path)return Status::failure(path.error());
       constexpr std::wstring_view global=L"\\\\?\\GLOBALROOT";
-      if(!equal(path.value(),plan_.paths[i].substr(global.size())))return Status::failure(unavailable());
+      if(!equal(path.value(),file_path(i).substr(global.size())))return Status::failure(unavailable());
     }
     return guard_();
   }
  private:
+  std::size_t file_count() const {return plan_.recovery_xml_path?4U:3U;}
+  const std::wstring& file_path(std::size_t i) const {
+    return i==3U?*plan_.recovery_xml_path:plan_.paths[i];
+  }
   Status verify_volume(std::size_t role) {
     GET_LENGTH_INFORMATION length{};DWORD bytes{};
     if(!DeviceIoControl(volumes_[role].get(),IOCTL_DISK_GET_LENGTH_INFO,nullptr,0U,
@@ -263,10 +311,11 @@ class SourceSnapshot final:public ICloneSourceWinReSnapshot {
   CloneSourceWinReSnapshotPlan plan_;
   std::array<UniqueHandle,2> volumes_;
   std::vector<SourceDirectory> directories_;
-  std::array<UniqueHandle,3> handles_;
+  std::array<UniqueHandle,4> handles_;
   std::array<WinReMetadataFile,3> observed_;
   std::array<std::uint64_t,2> serials_{};
   std::vector<std::byte> xml_;
+  std::optional<CloneSourceRecoveryXml> recovery_xml_;
 };
 
 class RegisteredSourceSnapshot final:public ICloneSourceRegisteredWinReSnapshot {

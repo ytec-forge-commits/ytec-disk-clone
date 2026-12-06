@@ -5,6 +5,7 @@ add_library(
     src/automatic_repair_windows.cpp
     src/bcdboot.cpp
     src/bcd_store_set.cpp
+    src/esp_bcd_xml_preparation.cpp
     src/esp_bcd_xml_record.cpp
     src/esp_bcd_xml_transaction.cpp
     src/bcd_device.cpp
@@ -27,6 +28,7 @@ add_library(
     src/system_partition_creation_windows.cpp
     src/system_volume_mount.cpp
     src/reagentc_status.cpp
+    src/recovery_boot_process.cpp
     src/winre_diagnostic.cpp
     src/winre_metadata_transaction.cpp
     src/winre_metadata_record.cpp

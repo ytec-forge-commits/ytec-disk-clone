@@ -6,11 +6,12 @@
 #error The isolated VM trial requires the full ESP and NTFS diagnostic capture
 #endif
 
-#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
+#if defined(YTEC_VSS_ESP_CLONE_SOURCE) || defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC)
+#include "esp_capture_build.h"
 #include "asr_esp_internal.h"
 #include "esp_native_acquisition.h"
 #include "esp_source_observation.h"
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
 #include "esp_native_ntfs.h"
 #endif
 #endif
@@ -532,8 +533,8 @@ class WindowsVssBackend::Impl final {
     return clonecore::success_status();
   }
 
-#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-  struct OwnedEspDiagnosticCapture final {
+#if defined(YTEC_VSS_ESP_CLONE_SOURCE) || defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC)
+  struct OwnedEspCapture final {
     std::vector<std::byte> esp, bcd;
     esp_native_acquisition::EspNtfsEvidence ntfs;
     detail::EspSourceObservation source;
@@ -541,8 +542,8 @@ class WindowsVssBackend::Impl final {
     bool locked_log_uncompared{};
   };
 
-  clonecore::Status diagnose_owned_esp_source(
-      OwnedEspDiagnosticCapture* output = nullptr) {
+  clonecore::Status capture_owned_esp_source(
+      OwnedEspCapture* output = nullptr) {
     try {
       const auto pinned_set = snapshot_set_id;
       const auto pinned_mappings = verified_mappings;
@@ -557,15 +558,14 @@ class WindowsVssBackend::Impl final {
       const auto middle_generation = revalidate_snapshot_generation(pinned_set, pinned_mappings);
       if (!middle_generation) return middle_generation;
       esp_native_acquisition::Control read_control;
-      // Kept inside this diagnostic owner until the outer VSS/GPT checks finish.
-      // No product copy callback receives these bytes.
+      // Release the retained values only after both VSS and source geometry are revalidated.
       std::vector<std::byte> held_esp;
       std::vector<std::byte> held_bcd;
       constexpr std::size_t max_diagnostic_esp = 100U << 20;
       if (before.value().esp.partition.length <= max_diagnostic_esp) {
         held_esp.resize(static_cast<std::size_t>(before.value().esp.partition.length));
       }
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
       struct EpochCheck {
         const Impl& owner;
         const VSS_ID& set;
@@ -638,7 +638,7 @@ class WindowsVssBackend::Impl final {
             L"観測中にGPT配置が変化しました。 / The GPT geometry changed during observation.");
       }
       const auto finished = revalidate_snapshot_generation(pinned_set, pinned_mappings);
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
       if (finished && (!captured.ntfs_inputs || !captured.winre_registration)) {
         return fail(clonecore::ErrorCode::verification_failed, E_UNEXPECTED, L"VSS ESP NTFS inputs",
             L"同世代の回復入力記録がありません。 / The same-generation recovery input receipt is missing.");
@@ -661,8 +661,8 @@ class WindowsVssBackend::Impl final {
       if (finished) log_info(L"ESP_DIAGNOSTIC_CAPTURE_EXPORTED");
       if (finished) log_info(L"ESP_DIAGNOSTIC_BCD_EXPORTED");
       if (finished && output) {
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
-        OwnedEspDiagnosticCapture next;
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
+        OwnedEspCapture next;
         next.source = before.value();
         next.asr_alias = alias;
         next.ntfs = held_ntfs_evidence;
@@ -1467,21 +1467,24 @@ clonecore::Status WindowsVssBackend::copy_snapshot_data(
     }
   }
 
-#ifdef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#ifdef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
-  Impl::OwnedEspDiagnosticCapture captured;
-  const auto observed = impl_->diagnose_owned_esp_source(&captured);
-#else
-  const auto observed = impl_->diagnose_owned_esp_source();
-#endif
+#if defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC) && !defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL)
+  const auto observed = impl_->capture_owned_esp_source();
   if (!observed) return observed;
-#ifndef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
-  // This isolated target performs a read-only capture and never enters a writer callback.
   impl_->step = Impl::Step::data_copied;
   return clonecore::success_status();
+#else
+#if defined(YTEC_VSS_ESP_CLONE_SOURCE) || defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL)
+  std::optional<Impl::OwnedEspCapture> captured;
+#ifdef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
+  constexpr bool capture_requested = true;
+#else
+  const bool capture_requested = impl_->options.capture_system_esp;
 #endif
+  if (capture_requested) {
+    const auto observed = impl_->capture_owned_esp_source(&captured.emplace());
+    if (!observed) return observed;
+  }
 #endif
-#if !defined(YTEC_VSS_ESP_SOURCE_DIAGNOSTIC) || defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL)
   // The capability borrows this same-thread callback scope. An escaped copy
   // first checks the weak lease, before ever dereferencing the backend.
   auto callback_lease=std::make_shared<char>();
@@ -1505,37 +1508,39 @@ clonecore::Status WindowsVssBackend::copy_snapshot_data(
               std::optional<AsrBcdSnapshotEvidence>{{guid_to_string(impl_->snapshot_set_id),
                   impl_->asr_metadata,impl_->asr_after_prepare,impl_->asr_after_snapshot}},
       };
-#ifdef YTEC_VSS_ESP_PRODUCT_VM_TRIAL
-  // The source geometry and ASR alias are independently pinned by this
-  // requester, not reconstructed from callback-supplied value records.
-  const auto esp_epoch = [this, revalidate_generation,
-      source=captured.source, alias=captured.asr_alias,
-      pinned_set, pinned_mappings]() -> clonecore::Status {
-    const auto active = revalidate_generation();
-    if (!active) return active;
-    const auto described = detail::describe_latched_asr_esp(
-        guid_to_string(pinned_set), pinned_mappings, impl_->asr_metadata,
-        impl_->asr_after_prepare, impl_->asr_after_snapshot);
-    if (!described) return clonecore::Status::failure(described.error());
-    if (!equals_case_insensitive(described.value().volume_device_path, alias))
-      return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
-          L"VSS ESP trial ASR alias",
-          L"EFIのASR参照が変わりました。 / ESP ASR alias changed.");
-    const auto current = detail::observe_esp_source(alias, pinned_mappings);
-    if (!current) return clonecore::Status::failure(current.error());
-    if (current.value() != source)
-      return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
-          L"VSS ESP trial source geometry",
-          L"EFIコピー元の構成が変わりました。 / ESP source geometry changed.");
-    return revalidate_generation();
-  };
-  auto owned = make_callback_esp_delivery(context.snapshot_set_id,
-      std::move(captured.esp), std::move(captured.bcd),
-      captured.source.logical_sector, weak_lease, owner_thread, esp_epoch,
-      captured.locked_log_uncompared);
-  if (!owned) return clonecore::Status::failure(owned.error());
-  context.acquire_owned_esp = owned.take_value();
-  context.owned_esp_ntfs_evidence = captured.ntfs;
+#if defined(YTEC_VSS_ESP_CLONE_SOURCE) || defined(YTEC_VSS_ESP_PRODUCT_VM_TRIAL)
+  if (captured) {
+    // The source geometry and ASR alias are independently pinned by this
+    // requester, not reconstructed from callback-supplied value records.
+    const auto esp_epoch = [this, revalidate_generation,
+        source=captured->source, alias=captured->asr_alias,
+        pinned_set, pinned_mappings]() -> clonecore::Status {
+      const auto active = revalidate_generation();
+      if (!active) return active;
+      const auto described = detail::describe_latched_asr_esp(
+          guid_to_string(pinned_set), pinned_mappings, impl_->asr_metadata,
+          impl_->asr_after_prepare, impl_->asr_after_snapshot);
+      if (!described) return clonecore::Status::failure(described.error());
+      if (!equals_case_insensitive(described.value().volume_device_path, alias))
+        return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
+            L"VSS ESP ASR alias",
+            L"EFIのASR参照が変わりました。 / ESP ASR alias changed.");
+      const auto current = detail::observe_esp_source(alias, pinned_mappings);
+      if (!current) return clonecore::Status::failure(current.error());
+      if (current.value() != source)
+        return fail(clonecore::ErrorCode::identity_mismatch, E_INVALIDARG,
+            L"VSS ESP source geometry",
+            L"EFIコピー元の構成が変わりました。 / ESP source geometry changed.");
+      return revalidate_generation();
+    };
+    auto owned = make_callback_esp_delivery(context.snapshot_set_id,
+        std::move(captured->esp), std::move(captured->bcd),
+        captured->source.logical_sector, weak_lease, owner_thread, esp_epoch,
+        captured->locked_log_uncompared);
+    if (!owned) return clonecore::Status::failure(owned.error());
+    context.acquire_owned_esp = owned.take_value();
+    context.owned_esp_ntfs_evidence = captured->ntfs;
+  }
 #endif
   context.revalidate_asr_evidence=[revalidate_generation,
       pinned_set_text=context.snapshot_set_id,pinned_asr=context.asr_bcd,

@@ -1,5 +1,29 @@
 # 再公開の範囲 / Republication Scope
 
+## 2026-12-06 · R145–R149
+
+コピー先のEFIシステム区画（ESP）、Windows区画、Recovery区画を、計画した区画の識別子・範囲と実際のVolume GUIDで照合します。隔離VMでは、起動ファイルの更新途中で対象の識別を確認できなくなると追加の書込みが止まり、再マウント後に残ったファイルと処理記録を照合できることを確認しました。
+
+R148のWindows 10試験では、BCDBootがVolume GUIDで指定した書込み先を受理せず、製品はRecoveryに起動ファイルを作る前に停止しました。R149はこのVMで別途生成したBCDを読み取り、Windowsの起動・休止復帰に使う3項目のパス修正を確認しました。正しい入力の組を受理し、逆順や別区画を含む9通りを拒否しました。開発元のR149ビルドではCTest 160件が合格しました。通常のGPTクローンは引き続き最初の書込み前に停止します。
+
+The clone checks the target EFI system partition (ESP), Windows and Recovery against the planned partition identifiers and extents and their observed volume GUIDs. In isolated VM tests, losing target identity during a boot-file update stopped further writes. The remaining files and transaction records were checked after remounting the target.
+
+In the R148 Windows 10 test, BCDBoot rejected a destination specified by volume GUID. The product stopped before creating boot files on Recovery. R149 verified three Windows boot and resume path changes by reading BCD stores generated separately in the VM. It accepted the expected pair and rejected nine invalid cases, including reversed inputs and incorrect partitions. All 160 CTest cases passed in the R149 development build. The standard GPT clone still stops before its first write.
+
+## 2026-12-06 · R144
+
+WindowsのGPTクローンでは、VSSで取得したコピー元の世代、対象ディスクの識別子、各区画の型・識別子・範囲を照合します。通常の操作は、対象への最初の書込み前に停止します。
+
+- R144の隔離VM試験では、40 GiBの合成ディスクから48 GiBの仮想ディスクへ4区画をコピーし、BCDと関連ログの4ファイル、およびWindows側・Recovery側の回復設定XMLを確定しました。両XMLを対象から読み戻し、試験後にコピー元と対象の親ディスクを照合しました。
+- コピー先だけでのWindows起動、WinREへの移行、Windowsへの復帰はR138で確認しました。R144の開発元Windowsビルドで非物理CTest 160件が合格し、関連5件はMSVC静的解析ビルドとAddressSanitizerビルドの両方で合格しました。
+- 代表実機での受入試験、通常操作からのGPT書込み、正式バイナリの配布は引き続き準備中です。
+
+The Windows GPT clone checks the VSS source generation, target disk identity and each planned partition’s type, identity and extent. The standard operation stops before the first target write.
+
+- In the R144 isolated VM trial, four partitions were copied from a 40 GiB synthetic source to a 48 GiB virtual target. The trial committed four BCD store/log files and the recovery configuration XML on both Windows and Recovery. Both XML files were read back from the target, and the source and the target’s parent disk were checked after the trial.
+- Target-only Windows boot, entry into WinRE and return to Windows were tested at R138. All 160 nonphysical CTest cases passed in the R144 development Windows build. Five related tests also passed in each of the MSVC static-analysis and AddressSanitizer builds.
+- Representative hardware acceptance, writes through the standard GPT operation and official binary distribution remain pending.
+
 ## 2026-12-03 · `1.0.0-internal-beta-20261203`
 
 このブランチでは、開発中のソース、合成テスト、日英の操作手順を公開します。開発元でこの版のWindows全体ビルドと非物理CTest 160件が通過しました。

@@ -441,6 +441,7 @@ struct BackingProof final {
   bool from_handle{true};
   ytec::operationcore::Sha256Digest identity{digest(0x90U)};
   int calls{};
+  std::function<void()> during_probe;
 
   ytec::clonecore::Result<
       ytec::operationcore::WindowsResumeDataBackingProof>
@@ -448,6 +449,9 @@ struct BackingProof final {
       const std::wstring& data_directory,
       const std::optional<ytec::operationcore::ResumeSlotRecord>&) {
     ++calls;
+    if (during_probe) {
+      during_probe();
+    }
     check(data_directory.ends_with(L"\\app\\data"),
           "Proof must receive only the EXE-adjacent data directory");
     return ytec::clonecore::Result<
@@ -1278,6 +1282,258 @@ image_commit_request(
   };
 }
 
+constexpr DWORD kWriterStoppedBeforePublish = 73;
+
+int run_interrupted_writer(const bool replace) {
+  using namespace ytec::operationcore;
+  const auto app = std::filesystem::current_path() / L"app";
+  const auto executable = (app / L"TsumugiDrive.exe").wstring();
+  const std::vector<std::byte> marker{std::byte{0x4d}, std::byte{0x5a}, std::byte{}, std::byte{}};
+  check(std::filesystem::file_size(executable) == marker.size() && read_bytes(executable) == marker,
+        "The child writer requires the parent test's synthetic executable");
+  const auto stage = app / L"data" / L"active.checkpoint.new";
+  check(!std::filesystem::exists(stage), "The child writer requires an empty staging name");
+  BackingProof proof;
+  proof.during_probe = [&]() {
+    if (GetFileAttributesW(stage.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      // The native writer has flushed and read back its stage. Leave without
+      // unwinding any automatic handle or running the writer's error cleanup.
+      ExitProcess(kWriterStoppedBeforePublish);
+    }
+  };
+  auto writer = make_windows_resume_slot_platform({
+      .executable_path = executable,
+      .prove_data_backing_separation = std::ref(proof),
+  });
+  check(writer.has_value(), "The child writer must open the fixture");
+  const auto first = record(parsed_checkpoint(1U, 1024U, 1U));
+  if (replace) {
+    const auto next = record(parsed_checkpoint(2U, 2048U, 2U));
+    static_cast<void>(writer.value()->replace_fixed_slot(first.checkpoint.record_hash, next));
+  } else {
+    static_cast<void>(writer.value()->create_fixed_slot(first));
+  }
+  return 1;
+}
+
+void test_writer_exit_preserves_unpublished_slot() {
+  std::wstring binary(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(nullptr, binary.data(), static_cast<DWORD>(binary.size()));
+  check(length && length < binary.size(), "Resolve the child test binary");
+  binary.resize(length);
+  for (const bool replace : {false, true}) {
+    TemporaryDirectory temporary;
+    BackingProof proof;
+    auto reader = make_platform(temporary, proof);
+    std::vector<std::byte> previous;
+    if (replace) {
+      check(reader->create_fixed_slot(record(parsed_checkpoint(1U, 1024U, 1U))).has_value(),
+            "Create the preceding active generation");
+      previous = read_bytes(temporary.checkpoint());
+    }
+    std::wstring command = L"\"" + binary +
+        (replace ? L"\" --interrupt-replace" : L"\" --interrupt-create");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    check(CreateProcessW(binary.c_str(), command.data(), nullptr, nullptr, FALSE,
+                         CREATE_NO_WINDOW, nullptr, temporary.root().c_str(), &startup, &process),
+          "Start a child writer in the synthetic fixture");
+    ytec::clonecore::UniqueHandle child(process.hProcess);
+    ytec::clonecore::UniqueHandle thread(process.hThread);
+    const auto wait = WaitForSingleObject(child.get(), 30000U);
+    if (wait != WAIT_OBJECT_0) {
+      TerminateProcess(child.get(), 1U);
+      WaitForSingleObject(child.get(), 5000U);
+      throw TestFailure("The synthetic writer did not reach the interruption point");
+    }
+    DWORD code{};
+    check(GetExitCodeProcess(child.get(), &code) && code == kWriterStoppedBeforePublish,
+          "Interrupt the writer after flush and before publication");
+    const auto staged = read_bytes(temporary.stage());
+    check(!staged.empty() && !reader->observe_fixed_slot() &&
+              !reader->inspect_persistent_pe_exact_image_create(),
+          "A different process must preserve the interrupted writer's stage");
+    check(read_bytes(temporary.stage()) == staged &&
+              (replace ? read_bytes(temporary.checkpoint()) == previous
+                       : !std::filesystem::exists(temporary.checkpoint())),
+          "Reading the abandoned update must preserve both fixed names");
+  }
+}
+
+void test_unpublished_stage_blocks_startup() {
+  using namespace ytec::operationcore;
+  TemporaryDirectory temporary;
+  BackingProof proof;
+  const OperationPlan plan{
+      .operation_id = operation_id(0x10U),
+      .kind = OperationKind::image_restore,
+      .environment = OperationEnvironment::windows,
+      .target = target_identity(),
+      .expected_work_bytes = 8192U,
+      .immutable_payload_hash = digest(0x20U),
+  };
+  const std::vector<std::byte> torn{std::byte{0x59}};
+  auto platform = make_platform(temporary, proof);
+  SingleResumeSlot slot(*platform);
+  check(slot.guard_new_operation_start(plan).has_value(), "The same plan may start with a clean slot");
+  write_bytes(temporary.stage(), torn);
+  check(!slot.guard_new_operation_start(plan), "A stage alone is not an empty slot");
+  check(!platform->inspect_persistent_pe_exact_image_create(),
+        "PE must preserve an interrupted create even without an active name");
+  check(read_bytes(temporary.stage()) == torn &&
+            GetFileAttributesW(temporary.checkpoint().c_str()) == INVALID_FILE_ATTRIBUTES,
+        "Inspecting a torn stage must preserve the directory contents");
+}
+
+void test_interrupted_replace_and_replayed_generation() {
+  using namespace ytec::operationcore;
+  TemporaryDirectory temporary;
+  BackingProof proof;
+  const auto first = record(parsed_checkpoint(1U, 1024U, 1U));
+  const auto next = record(parsed_checkpoint(2U, 2048U, 2U));
+  const auto first_review = make_resume_slot_binding(first);
+  const auto next_review = make_resume_slot_binding(next);
+  check(first_review && next_review, "Both independent operation reviews must bind");
+  std::vector<std::byte> previous;
+  {
+    auto platform = make_platform(temporary, proof);
+    SingleResumeSlot owner(*platform);
+    check(owner.create(first).has_value(), "Synthetic initial slot");
+    previous = read_bytes(temporary.checkpoint());
+    check(owner.replace(first_review.value(), next.checkpoint) &&
+              owner.open_bound(next_review.value()),
+          "Owner must confirm the latest fixed-slot generation");
+  }
+  // Model both complete files left before publication. The expected generation
+  // above comes from the issuing operation, independently of both names.
+  check(MoveFileW(temporary.checkpoint().c_str(), temporary.stage().c_str()) != FALSE,
+        "Place the verified second envelope under the staging name");
+  write_bytes(temporary.checkpoint(), previous);
+  const auto staged = read_bytes(temporary.stage());
+  auto restarted = make_platform(temporary, proof);
+  SingleResumeSlot slot(*restarted);
+  check(!slot.inspect() && !slot.open_bound(first_review.value()) &&
+            !slot.open_bound(next_review.value()) && !slot.discard(first_review.value()),
+        "An unresolved replacement cannot select or discard either valid generation");
+  check(read_bytes(temporary.checkpoint()) == previous && read_bytes(temporary.stage()) == staged,
+        "Both complete generations must be preserved");
+
+  // A restored medium may also contain just its previous, valid fixed slot.
+  check(MoveFileW(temporary.stage().c_str(), (temporary.root() + L"\\saved-next").c_str()) != FALSE,
+        "Set up the older medium image");
+  const auto old = slot.inspect();
+  check(old && old.value() && old.value()->checkpoint.checkpoint.revision == 1U &&
+            !slot.open_bound(next_review.value()) && !slot.discard(next_review.value()),
+        "Valid older bytes can be inspected but must not satisfy the retained current binding");
+  check(read_bytes(temporary.checkpoint()) == previous, "A stale generation must survive refusal");
+}
+
+void test_publication_during_observation() {
+  using namespace ytec::operationcore;
+  for (const bool pe : {false, true}) {
+    for (const bool previously_active : {false, true}) {
+      TemporaryDirectory temporary;
+      BackingProof writer_proof;
+      auto writer = make_platform(temporary, writer_proof);
+      const auto first = record(parsed_checkpoint(1U, 1024U, 1U));
+      const auto next = record(parsed_checkpoint(2U, 2048U, 2U));
+      if (previously_active) {
+        check(writer->create_fixed_slot(first).has_value(), "Set up the previous generation");
+      }
+
+      bool published = false;
+      BackingProof reader_proof;
+      reader_proof.during_probe = [&]() {
+        published = previously_active
+            ? writer->replace_fixed_slot(first.checkpoint.record_hash, next).has_value()
+            : writer->create_fixed_slot(first).has_value();
+      };
+      auto reader = make_platform(temporary, reader_proof);
+      const bool accepted = pe
+          ? reader->inspect_persistent_pe_exact_image_create().has_value()
+          : reader->observe_fixed_slot().has_value();
+      check(published && !accepted,
+            "A complete publication during observation must invalidate the earlier view");
+      SingleResumeSlot slot(*writer);
+      const auto reviewed = make_resume_slot_binding(previously_active ? next : first);
+      check(reviewed && slot.open_bound(reviewed.value()),
+            "A fresh read must see the committed publication");
+    }
+  }
+}
+
+void test_stage_during_discard_reproof() {
+  TemporaryDirectory temporary;
+  BackingProof writer_proof;
+  const auto fixture = create_image_commit_fixture(temporary, writer_proof);
+  const auto original = read_bytes(temporary.checkpoint());
+  const std::vector<std::byte> stage{std::byte{0x51}};
+
+  BackingProof proof;
+  proof.during_probe = [&]() {
+    if (proof.calls == 2) {
+      // The discard has opened its checkpoint and both owned outputs.
+      write_bytes(temporary.stage(), stage);
+    }
+  };
+  auto reader = make_platform(temporary, proof);
+  auto result = reader->discard_fixed_slot_and_owned_partial(fixture.binding);
+  check(!result && proof.calls == 2 && read_bytes(temporary.stage()) == stage &&
+            read_bytes(temporary.checkpoint()) == original &&
+            read_bytes(temporary.partial()) == fixture.image_marker &&
+            read_bytes(temporary.journal()) == fixture.journal_marker,
+        "A stage created during the final discard proof must preserve all owned files");
+}
+
+void test_pe_stage_during_publication_or_retirement() {
+  enum class Point { before_publish, after_publish, after_journal_retirement };
+  for (const Point point : {Point::before_publish, Point::after_publish, Point::after_journal_retirement}) {
+    TemporaryDirectory temporary;
+    BackingProof proof;
+    const auto fixture = create_image_commit_fixture(temporary, proof);
+    const bool journal_retired = point == Point::after_journal_retirement;
+    if (journal_retired) {
+      check(MoveFileW(temporary.partial().c_str(), temporary.final_image().c_str()) &&
+                DeleteFileW(temporary.journal().c_str()),
+            "Set up an already published image with only its checkpoint remaining");
+    }
+    const auto original = read_bytes(temporary.checkpoint());
+    auto platform = make_platform(temporary, proof);
+    int reproofs{}, verifications{};
+    auto request = image_commit_request(temporary, fixture, reproofs, verifications);
+    const std::vector<std::byte> partial_update{std::byte{0x59}, std::byte{0x54}};
+    if (point != Point::before_publish) {
+      request.verify_published_image = [&, verify = request.verify_published_image](const std::wstring& path) {
+        write_bytes(temporary.stage(), partial_update);
+        return verify(path);
+      };
+    } else {
+      request.reprove_before_publish = [&]() {
+        ++reproofs;
+        write_bytes(temporary.stage(), partial_update);
+        return ytec::clonecore::success_status();
+      };
+    }
+    const auto commit = platform->commit_persistent_pe_exact_image_create(request);
+    check(!commit && reproofs == (journal_retired ? 0 : 1),
+          "An unresolved update must interrupt the commit");
+    if (point != Point::before_publish) {
+      check(verifications == 1 && read_bytes(temporary.final_image()) == fixture.image_marker,
+            "An update after publication must preserve the verified final image");
+    } else {
+      check(verifications == 0 && read_bytes(temporary.partial()) == fixture.image_marker &&
+                !std::filesystem::exists(temporary.final_image()),
+            "An update before publication must preserve the partial name");
+    }
+    check(read_bytes(temporary.checkpoint()) == original &&
+              read_bytes(temporary.stage()) == partial_update &&
+              (journal_retired ? !std::filesystem::exists(temporary.journal())
+                               : read_bytes(temporary.journal()) == fixture.journal_marker),
+          "Ambiguous publication state must retain all recovery evidence");
+  }
+}
+
 void test_image_commit_publishes_absent_final_then_retires_exact_set() {
   TemporaryDirectory temporary;
   BackingProof proof;
@@ -1431,8 +1687,28 @@ void test_image_post_publish_relinked_final_fails_closed() {
 
 }  // namespace
 
-int main() {
+int wmain(int argc, wchar_t* argv[]) {
+  if (argc == 2) {
+    const std::wstring mode = argv[1];
+    if (mode == L"--interrupt-create" || mode == L"--interrupt-replace") {
+      try {
+        return run_interrupted_writer(mode == L"--interrupt-replace");
+      } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+      }
+    }
+    return 1;
+  }
+  if (argc != 1) {
+    return 1;
+  }
   const std::vector<std::pair<std::string, std::function<void()>>> tests{
+      {"writer_exit_preserves_unpublished_slot", test_writer_exit_preserves_unpublished_slot},
+      {"unpublished_stage_blocks_startup", test_unpublished_stage_blocks_startup},
+      {"interrupted_replace_and_replayed_generation", test_interrupted_replace_and_replayed_generation},
+      {"publication_during_observation", test_publication_during_observation},
+      {"stage_during_discard_reproof", test_stage_during_discard_reproof},
+      {"pe_stage_during_publication_or_retirement", test_pe_stage_during_publication_or_retirement},
       {"restart_create_replace_and_discard",
        test_restart_create_replace_and_discard},
       {"maximum_v2_checkpoint_envelope_survives_restart_and_replace",

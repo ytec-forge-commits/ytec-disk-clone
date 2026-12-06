@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+namespace ytec::bootrepair { class IWindowsEspBcdXmlStagedPair; }
+
 namespace ytec::windowsapp {
 
 struct OnlineDirectGptOwnedCapture;
@@ -177,6 +179,29 @@ make_online_direct_composite_reader(
 open_locked_file_system_volume_with_windows_apis(
     const OnlineDirectLockedVolumeOpenRequest& request);
 
+// Compare an engine-generated GPT to the online inventory before boot metadata
+// publication. The disk identity itself is checked separately by the controller.
+[[nodiscard]] bool matches_online_direct_gpt_copy_plan(
+    const clonecore::GptDisk& plan, const diskmodel::DiskInfo& observed);
+
+struct OnlineDirectGptTargetVolume final {
+  diskmodel::PartitionInfo partition;
+  std::wstring volume_name;
+};
+
+struct OnlineDirectGptTargetVolumes final {
+  OnlineDirectGptTargetVolume esp;
+  OnlineDirectGptTargetVolume windows;
+  OnlineDirectGptTargetVolume recovery;
+};
+
+// For exact clones with a dedicated recovery partition. Offsets come from
+// the retained ESP and the Windows and Recovery mappings of the same VSS set.
+[[nodiscard]] clonecore::Result<OnlineDirectGptTargetVolumes> resolve_online_direct_gpt_target_volumes(
+    const clonecore::GptDisk& plan, const diskmodel::DiskInfo& target,
+    std::uint64_t esp_offset, std::uint64_t windows_offset, std::uint64_t recovery_offset,
+    std::span<const bootrepair::BootVolumeObservation> volumes);
+
 struct OnlineDirectCloneEngineReport final {
   std::uint64_t copied_data_bytes{};
   std::uint32_t copied_partition_count{};
@@ -196,6 +221,7 @@ struct OnlineDirectCloneEngineContext final {
   clonecore::ITargetDiskWriter* target{};
   clonecore::INtfsUsedRangeProvider* snapshot_bitmap_provider{};
   std::span<const std::uint32_t> connected_mbr_signatures;
+  clonecore::PlannedGptTargetOpener open_planned_gpt_target;
 };
 
 struct OnlineDirectCloneReport final {
@@ -309,10 +335,18 @@ using OnlineDirectSourceWinReSnapshotOpener = std::function<clonecore::Result<
     const bootrepair::CloneWinReSnapshotVolume&,
     bootrepair::CloneSourceSnapshotGuard)>;
 
+// Stage the private ESP/XML files from the generated Recovery BCD and logs.
+// The controller owns BCDBoot, its four held outputs, the VSS owner and publication.
+using OnlineDirectGptBootStagePreparer = std::function<clonecore::Result<
+    std::unique_ptr<bootrepair::IWindowsEspBcdXmlStagedPair>>(
+    const vssrequester::SnapshotCopyContext&, OnlineDirectGptOwnedCapture&,
+    const bootrepair::CloneSourceSnapshotGuard&, bootrepair::IWinReRegistrationTargetGuard&,
+    const clonecore::StableDiskIdentity&, const OnlineDirectGptTargetVolumes&)>;
+
 struct OnlineDirectCloneDependencies final {
   // Opt-in synthetic VM capture trial. Without the separate exact-disk copy
   // admission below, even a successful capture returns before target writes.
-  // The shipping adapter leaves this false until finalization is complete.
+  // The normal Windows adapter always leaves this trial disabled.
   bool synthetic_gpt_capture_trial{};
   // Isolated synthetic VM only. The shipping adapter never supplies this
   // callback. A trial must bind the exact reviewed source and empty target
@@ -328,7 +362,8 @@ struct OnlineDirectCloneDependencies final {
       const vssrequester::SnapshotCopyContext&,
       OnlineDirectGptOwnedCapture&,
       const bootrepair::CloneSourceSnapshotGuard&,
-      const clonecore::StableDiskIdentity&)>
+      const clonecore::StableDiskIdentity&,
+      const OnlineDirectGptTargetVolumes&)>
       synthetic_gpt_post_copy_trial;
   // Isolated VM diagnostic for a previously copied, independently reviewed
   // GPT target. Runs under a new active source VSS owner before any clone
@@ -358,6 +393,7 @@ struct OnlineDirectCloneDependencies final {
   OnlineDirectSourceWinReInspector inspect_source_winre;
   OnlineDirectSourceWinReSnapshotOpener open_source_winre_snapshot;
   OnlineDirectBootFinalizer finalize_target_boot;
+  OnlineDirectGptBootStagePreparer prepare_gpt_boot_files;
   vssrequester::WindowsVssDiffAreaOperationMonitorFactory
       make_diff_area_monitor;
 };
@@ -376,7 +412,8 @@ make_online_direct_clone_windows_dependencies();
 [[nodiscard]] clonecore::Result<OnlineDirectCloneReport>
 execute_online_direct_clone(
     const OnlineDirectCloneRequest& request,
-    const OnlineDirectCloneDependencies& dependencies);
+    const OnlineDirectCloneDependencies& dependencies,
+    const std::function<clonecore::Status()>& recheck_operation_slot = {});
 
 // Product adapter. It performs no UAC request and never writes to the source.
 [[nodiscard]] clonecore::Result<OnlineDirectCloneReport>

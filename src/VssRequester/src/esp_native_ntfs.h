@@ -83,12 +83,12 @@ class EspNtfsInputs final {
   std::wstring_view recovery_directory_{};
   bool ready_{};
   EspNtfsStage stage_{};
-  std::array<EspFileDigest, 3> digests_{};
+  std::array<EspFileDigest, 4> digests_{};
   std::shared_ptr<XmlBytes> xml_;
   // Windows root plus three ancestors, and dedicated recovery root plus two.
   std::array<std::optional<Volume>, 2> volumes_;
   std::array<std::optional<Node>, 7> ancestors_;
-  std::array<std::optional<Node>, 3> files_;
+  std::array<std::optional<Node>, 4> files_;
 };
 
 }

@@ -24,10 +24,19 @@ bool exercise(std::span<const std::byte> bytes) {
   if(journal){
     accepted=true;
     auto encoded=serialize_esp_bcd_xml_record(journal.value());
-    const auto terminal=bytes.last(kEspBcdXmlRecordBytes);
-    if(journal.value().durability_verified || !encoded ||
-        !std::equal(encoded.value().begin(),encoded.value().end(),terminal.begin(),terminal.end()))
+    if(journal.value().durability_verified || !encoded || encoded.value().size()>bytes.size())
       std::abort();
+    const auto terminal=bytes.last(encoded.value().size());
+    if(!std::ranges::equal(encoded.value(),terminal))
+      std::abort();
+    auto head=serialize_esp_bcd_xml_record(
+        {journal.value().preparation,EspBcdXmlRecordState::prepared,false});
+    if(!head)std::abort();
+    auto bound=parse_bound_esp_bcd_xml_journal(bytes,head.value());
+    if(!bound || bound.value().state!=journal.value().state || bound.value().durability_verified)
+      std::abort();
+    head.value()[16U]^=std::byte{1};
+    if(parse_bound_esp_bcd_xml_journal(bytes,head.value()))std::abort();
   }
   return accepted;
 }
@@ -43,18 +52,19 @@ bool require_valid_seed() {
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,std::size_t size) {
-  if(size>2U*kEspBcdXmlRecordBytes)return 0;
+  if(size>2U*kEspBcdDualXmlRecordBytes)return 0;
   const auto bytes=std::as_bytes(std::span(data,size));
   const bool accepted=exercise(bytes);
   if(size!=0U && require_valid_seed() && !accepted)std::abort();
-  if(size==kEspBcdXmlRecordBytes || size==2U*kEspBcdXmlRecordBytes){
-    std::array<std::byte,2U*kEspBcdXmlRecordBytes> repaired{};
+  for(const auto width:{kEspBcdXmlRecordBytes,kEspBcdDualXmlRecordBytes}){
+    if(size!=width && size!=2U*width)continue;
+    std::array<std::byte,2U*kEspBcdDualXmlRecordBytes> repaired{};
     std::copy(bytes.begin(),bytes.end(),repaired.begin());
-    for(std::size_t base=0;base<size;base+=kEspBcdXmlRecordBytes){
+    for(std::size_t base=0;base<size;base+=width){
       const auto checksum=ytec::clonecore::crc32(
-          std::span(repaired).subspan(base,kEspBcdXmlRecordBytes-4U));
+          std::span(repaired).subspan(base,width-4U));
       for(unsigned i=0;i<4U;++i)
-        repaired[base+kEspBcdXmlRecordBytes-4U+i]=
+        repaired[base+width-4U+i]=
             std::byte{static_cast<unsigned char>(checksum>>(i*8U))};
     }
     static_cast<void>(exercise(std::span(repaired).first(size)));

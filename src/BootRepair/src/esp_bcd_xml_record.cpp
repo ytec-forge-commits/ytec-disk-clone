@@ -13,9 +13,9 @@ constexpr std::array<std::byte,8> magic{
 constexpr std::size_t target_start=64U;
 constexpr std::size_t file_start=216U;
 constexpr std::size_t file_bytes=80U;
-constexpr std::size_t reserved_start=file_start+10U*file_bytes;
-constexpr std::size_t checksum_offset=kEspBcdXmlRecordBytes-4U;
-static_assert(reserved_start==1016U && checksum_offset==1020U);
+constexpr std::size_t recovery_start=file_start+10U*file_bytes;
+static_assert(recovery_start+8U==kEspBcdXmlRecordBytes);
+static_assert(recovery_start+2U*file_bytes+8U==kEspBcdDualXmlRecordBytes);
 
 clonecore::Error invalid(){return {
     .code=clonecore::ErrorCode::invalid_data,
@@ -65,9 +65,10 @@ serialize_esp_bcd_xml_record(const EspBcdXmlRecord& record) {
   if(state>2U)return R::failure(invalid());
   const auto valid=validate_esp_bcd_xml_preparation(record.preparation);
   if(!valid)return R::failure(valid.error());
-  EspBcdXmlRecordBytes out{};
+  const auto& recovery=record.preparation.recovery_xml;
+  EspBcdXmlRecordBytes out(recovery?kEspBcdDualXmlRecordBytes:kEspBcdXmlRecordBytes);
   std::copy(magic.begin(),magic.end(),out.begin());
-  put<std::uint32_t>(out,8U,1U);
+  put<std::uint32_t>(out,8U,recovery?2U:1U);
   put<std::uint32_t>(out,12U,static_cast<std::uint32_t>(out.size()));
   std::copy(record.preparation.transaction_id.begin(),
       record.preparation.transaction_id.end(),out.begin()+16U);
@@ -99,6 +100,11 @@ serialize_esp_bcd_xml_record(const EspBcdXmlRecord& record) {
   put(out,40U,staged_mask);
   put_file(out,file_start+8U*file_bytes,record.preparation.prior_xml);
   put_file(out,file_start+9U*file_bytes,record.preparation.staged_xml);
+  if(recovery){
+    put_file(out,recovery_start,recovery->prior);
+    put_file(out,recovery_start+file_bytes,recovery->staged);
+  }
+  const auto checksum_offset=out.size()-4U;
   put(out,checksum_offset,clonecore::crc32(std::span(out).first(checksum_offset)));
   return R::success(std::move(out));
 }
@@ -106,13 +112,15 @@ serialize_esp_bcd_xml_record(const EspBcdXmlRecord& record) {
 clonecore::Result<EspBcdXmlRecord>
 parse_esp_bcd_xml_record(std::span<const std::byte> in) {
   using R=clonecore::Result<EspBcdXmlRecord>;
-  if(in.size()!=kEspBcdXmlRecordBytes ||
-      !std::equal(magic.begin(),magic.end(),in.begin()) ||
-      get<std::uint32_t>(in,8U)!=1U ||
-      get<std::uint32_t>(in,12U)!=kEspBcdXmlRecordBytes ||
+  const bool dual_xml=in.size()==kEspBcdDualXmlRecordBytes;
+  if(!dual_xml && in.size()!=kEspBcdXmlRecordBytes)return R::failure(invalid());
+  const auto checksum_offset=in.size()-4U;
+  if(!std::equal(magic.begin(),magic.end(),in.begin()) ||
+      get<std::uint32_t>(in,8U)!=(dual_xml?2U:1U) ||
+      get<std::uint32_t>(in,12U)!=in.size() ||
       get<std::uint32_t>(in,checksum_offset)!=clonecore::crc32(in.first(checksum_offset)) ||
       !zero(in.subspan(44U,target_start-44U)) ||
-      !zero(in.subspan(reserved_start,checksum_offset-reserved_start)))
+      !zero(in.subspan(checksum_offset-4U,4U)))
     return R::failure(invalid());
   const auto state=get<std::uint32_t>(in,32U);
   const auto prior_mask=get<std::uint32_t>(in,36U);
@@ -144,6 +152,8 @@ parse_esp_bcd_xml_record(std::span<const std::byte> in) {
   }
   record.preparation.prior_xml=get_file(in,file_start+8U*file_bytes);
   record.preparation.staged_xml=get_file(in,file_start+9U*file_bytes);
+  if(dual_xml)record.preparation.recovery_xml=EspRecoveryXmlReplacement{
+      get_file(in,recovery_start),get_file(in,recovery_start+file_bytes)};
   const auto valid=validate_esp_bcd_xml_preparation(record.preparation);
   if(!valid)return R::failure(valid.error());
   return R::success(std::move(record));
@@ -152,19 +162,31 @@ parse_esp_bcd_xml_record(std::span<const std::byte> in) {
 clonecore::Result<EspBcdXmlRecord>
 parse_esp_bcd_xml_journal(std::span<const std::byte> in) {
   using R=clonecore::Result<EspBcdXmlRecord>;
-  if(in.size()!=kEspBcdXmlRecordBytes && in.size()!=2U*kEspBcdXmlRecordBytes)
+  if(in.size()<16U)return R::failure(invalid());
+  const auto width=get<std::uint32_t>(in,12U);
+  if((width!=kEspBcdXmlRecordBytes && width!=kEspBcdDualXmlRecordBytes) ||
+      (in.size()!=width && in.size()!=2U*width))
     return R::failure(invalid());
-  const auto head=in.first(kEspBcdXmlRecordBytes);
+  const auto head=in.first(width);
   auto prepared=parse_esp_bcd_xml_record(head);
   if(!prepared || prepared.value().state!=EspBcdXmlRecordState::prepared)
     return R::failure(prepared?invalid():prepared.error());
-  if(in.size()==kEspBcdXmlRecordBytes)return prepared;
-  const auto tail=in.subspan(kEspBcdXmlRecordBytes);
+  if(in.size()==width)return prepared;
+  const auto tail=in.subspan(width);
   auto terminal=parse_esp_bcd_xml_record(tail);
   if(!terminal || terminal.value().state==EspBcdXmlRecordState::prepared ||
       !std::equal(head.begin(),head.begin()+32U,tail.begin()) ||
-      !std::equal(head.begin()+36U,head.begin()+checksum_offset,tail.begin()+36U))
+      !std::equal(head.begin()+36U,head.end()-4,tail.begin()+36U))
     return R::failure(terminal?invalid():terminal.error());
   return terminal;
+}
+clonecore::Result<EspBcdXmlRecord> parse_bound_esp_bcd_xml_journal(
+    std::span<const std::byte> journal, std::span<const std::byte> expected_prepared) {
+  auto parsed=parse_esp_bcd_xml_journal(journal);
+  if(!parsed)return parsed;
+  const auto width=get<std::uint32_t>(journal,12U);
+  if(!std::ranges::equal(journal.first(width),expected_prepared))
+    return clonecore::Result<EspBcdXmlRecord>::failure(invalid());
+  return parsed;
 }
 }  // namespace ytec::bootrepair

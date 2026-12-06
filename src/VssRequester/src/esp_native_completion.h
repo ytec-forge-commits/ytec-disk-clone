@@ -1,7 +1,5 @@
 #pragma once
-#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#error Diagnostic target only
-#endif
+#include "esp_capture_build.h"
 #include <Windows.h>
 namespace esp_native_io::detail {
 enum class Completion {waiting,terminal,park};

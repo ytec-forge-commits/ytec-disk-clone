@@ -130,6 +130,53 @@ bool identity_matches(
       expected, observed, L"Resume Slot data backing separation"));
 }
 
+// Resolve reviewed identities before comparing disk numbers. Windows can
+// reassign a number between review and startup, even to another reviewed disk.
+std::optional<std::vector<std::uint32_t>> sample_resume_slot_disk_numbers(
+    std::span<const clonecore::StableDiskIdentity> protected_identities,
+    const clonecore::StableDiskIdentity& backing,
+    const diskmodel::InventoryReport& inventory) {
+  if (!inventory.issues.empty()) {
+    return std::nullopt;
+  }
+  std::vector<clonecore::StableDiskIdentity> observed;
+  observed.reserve(inventory.disks.size());
+  for (const auto& disk : inventory.disks) {
+    auto identity = diskmodel::make_stable_disk_identity(disk, disk.is_system_disk);
+    if (!identity || disk.disk_number == MAXDWORD) {
+      return std::nullopt;
+    }
+    observed.push_back(identity.take_value());
+  }
+
+  std::vector<std::uint32_t> numbers;
+  const auto append_unique_disk = [&](const clonecore::StableDiskIdentity& expected) {
+    const auto match = std::find_if(observed.begin(), observed.end(), [&](const auto& disk) {
+      return disk.is_system_disk == expected.is_system_disk && identity_matches(expected, disk);
+    });
+    if (match == observed.end() ||
+        std::find(numbers.begin(), numbers.end(), match->disk_number) != numbers.end()) {
+      return false;
+    }
+    for (const auto& disk : observed) {
+      if (&disk != &*match && clonecore::disk_identities_may_alias(*match, disk)) {
+        return false;
+      }
+    }
+    numbers.push_back(match->disk_number);
+    return true;
+  };
+  for (const auto& expected : protected_identities) {
+    if (!append_unique_disk(expected)) {
+      return std::nullopt;
+    }
+  }
+  if (!append_unique_disk(backing)) {
+    return std::nullopt;
+  }
+  return numbers;
+}
+
 bool checked_add_bounded(
     std::size_t& current,
     const std::size_t addition,
@@ -269,10 +316,32 @@ clonecore::Status require_path_absent(
   return clonecore::success_status();
 }
 
+clonecore::Result<clonecore::StableDiskIdentity> opened_backing_identity(
+    const diskmodel::InventoryReport& inventory, const std::uint32_t disk_number) {
+  const diskmodel::DiskInfo* found = nullptr;
+  for (const auto& disk : inventory.disks) {
+    if (disk.disk_number == disk_number) {
+      if (found) {
+        return clonecore::Result<clonecore::StableDiskIdentity>::failure(product_error(
+            clonecore::ErrorCode::identity_mismatch, ERROR_DUP_NAME,
+            L"Resume Slot data backing inventory", L"保存先ディスク番号が重複しています"));
+      }
+      found = &disk;
+    }
+  }
+  if (!found) {
+    return clonecore::Result<clonecore::StableDiskIdentity>::failure(product_error(
+        clonecore::ErrorCode::identity_mismatch, ERROR_DEVICE_NOT_CONNECTED,
+        L"Resume Slot data backing inventory", L"保存先ディスクを再識別できません"));
+  }
+  return diskmodel::make_stable_disk_identity(*found, found->is_system_disk);
+}
+
 clonecore::Result<operationcore::WindowsResumeDataBackingProof>
 prove_current_data_backing(
-    const std::span<const clonecore::StableDiskIdentity>
-        protected_identities) {
+    const StartupDataBackingObservation& reviewed_path,
+    const std::span<const clonecore::StableDiskIdentity> protected_identities,
+    const clonecore::StableDiskIdentity* const expected_storage = nullptr) {
   auto before = inspect_windows_startup_data_backing();
   if (!before) {
     return clonecore::Result<
@@ -295,18 +364,24 @@ prove_current_data_backing(
         operationcore::WindowsResumeDataBackingProof>::failure(
         inventory.error());
   }
+  // Startup/discard with no operation identities need only an opened backing.
+  // A claim of physical separation also requires a second fresh inventory.
+  std::optional<diskmodel::InventoryReport> reobserved;
+  if (!protected_identities.empty()) {
+    auto current = provider->enumerate();
+    if (!current) {
+      return clonecore::Result<operationcore::WindowsResumeDataBackingProof>::failure(
+          current.error());
+    }
+    reobserved = current.take_value();
+  }
   auto after = inspect_windows_startup_data_backing();
   if (!after) {
     return clonecore::Result<
         operationcore::WindowsResumeDataBackingProof>::failure(
         after.error());
   }
-  if (before.value().application_directory !=
-          after.value().application_directory ||
-      before.value().data_directory != after.value().data_directory ||
-      before.value().disk_number != after.value().disk_number ||
-      before.value().data_directory_exists !=
-          after.value().data_directory_exists) {
+  if (before.value() != reviewed_path || before.value() != after.value()) {
     return clonecore::Result<
         operationcore::WindowsResumeDataBackingProof>::failure(
         product_error(
@@ -316,27 +391,24 @@ prove_current_data_backing(
             L"opened path観測中にEXE／data保存先が変化しました"));
   }
 
-  const auto found = std::find_if(
-      inventory.value().disks.begin(),
-      inventory.value().disks.end(),
-      [&](const diskmodel::DiskInfo& disk) {
-        return disk.disk_number == before.value().disk_number;
-      });
-  if (found == inventory.value().disks.end()) {
-    return clonecore::Result<
-        operationcore::WindowsResumeDataBackingProof>::failure(
-        product_error(
-            clonecore::ErrorCode::identity_mismatch,
-            ERROR_DEVICE_NOT_CONNECTED,
-            L"Resume Slot data backing inventory",
-            L"opened pathの物理ディスクを列挙結果で再識別できません"));
-  }
-  auto backing = diskmodel::make_stable_disk_identity(
-      *found, found->is_system_disk);
+  auto backing = opened_backing_identity(inventory.value(), before.value().disk_number);
   if (!backing) {
     return clonecore::Result<
         operationcore::WindowsResumeDataBackingProof>::failure(
         backing.error());
+  }
+  if (reobserved) {
+    auto current = opened_backing_identity(*reobserved, after.value().disk_number);
+    if (!current) {
+      return clonecore::Result<operationcore::WindowsResumeDataBackingProof>::failure(
+          current.error());
+    }
+    if (backing.value().is_system_disk != current.value().is_system_disk ||
+        !identity_matches(backing.value(), current.value())) {
+      return clonecore::Result<operationcore::WindowsResumeDataBackingProof>::failure(
+          product_error(clonecore::ErrorCode::identity_mismatch, ERROR_DEVICE_NOT_CONNECTED,
+              L"Resume Slot data backing再観測", L"観測中に保存先の物理識別が変化しました"));
+    }
   }
   auto backing_hash = hash_backing_identity(backing.value());
   if (!backing_hash) {
@@ -345,25 +417,9 @@ prove_current_data_backing(
         backing_hash.error());
   }
 
-  bool separated = !protected_identities.empty();
-  for (const auto& expected : protected_identities) {
-    bool current_identity_found = false;
-    for (const auto& disk : inventory.value().disks) {
-      auto current = diskmodel::make_stable_disk_identity(
-          disk, disk.is_system_disk);
-      if (!current || !identity_matches(expected, current.value())) {
-        continue;
-      }
-      current_identity_found = true;
-      if (identity_matches(current.value(), backing.value())) {
-        separated = false;
-      }
-      break;
-    }
-    if (!current_identity_found) {
-      separated = false;
-    }
-  }
+  const bool separated = reobserved && has_independent_resume_slot_backing(
+      protected_identities, expected_storage ? *expected_storage : backing.value(),
+      before.value(), inventory.value(), after.value(), *reobserved);
   return clonecore::Result<
       operationcore::WindowsResumeDataBackingProof>::success({
       .backing_storage_identity_hash = backing_hash.take_value(),
@@ -412,10 +468,7 @@ class AbsentWindowsResumeSlotPlatform final
           before.error());
     }
     const auto same = [&](const StartupDataBackingObservation& value) {
-      return value.application_directory == reviewed_.application_directory &&
-          value.data_directory == reviewed_.data_directory &&
-          value.disk_number == reviewed_.disk_number &&
-          !value.data_directory_exists;
+      return !value.data_directory_exists && value == reviewed_;
     };
     if (!same(before.value())) {
       return clonecore::Result<
@@ -544,12 +597,12 @@ make_product_slot_platform(
   }
   try {
     return operationcore::make_current_executable_windows_resume_slot_platform(
-        [protected_identities =
+        [reviewed_path = backing.take_value(), protected_identities =
              std::vector<clonecore::StableDiskIdentity>(
                  protected_identities.begin(), protected_identities.end())](
             const std::wstring&,
             const std::optional<operationcore::ResumeSlotRecord>&) {
-          return prove_current_data_backing(protected_identities);
+          return prove_current_data_backing(reviewed_path, protected_identities);
         });
   } catch (const std::bad_alloc&) {
     return clonecore::Result<std::unique_ptr<
@@ -920,6 +973,52 @@ clonecore::Status discard_current_windows_resume_slot(
   }
   return discard_bound_windows_resume_slot(
       reviewed_binding, *platform.value());
+}
+
+bool has_independent_resume_slot_backing(
+    std::span<const clonecore::StableDiskIdentity> protected_identities,
+    const clonecore::StableDiskIdentity& backing,
+    const StartupDataBackingObservation& first_path,
+    const diskmodel::InventoryReport& first_inventory,
+    const StartupDataBackingObservation& last_path,
+    const diskmodel::InventoryReport& last_inventory) {
+  if (protected_identities.empty() || first_path != last_path ||
+      !first_path.data_directory_exists || first_path.application_directory.empty() ||
+      first_path.data_directory.empty() || first_path.volume_name.empty() ||
+      first_path.extent_length_bytes == 0U ||
+      first_path.extent_offset_bytes > backing.size_bytes ||
+      first_path.extent_length_bytes > backing.size_bytes - first_path.extent_offset_bytes) {
+    return false;
+  }
+  const auto first = sample_resume_slot_disk_numbers(
+      protected_identities, backing, first_inventory);
+  if (!first || first->back() != first_path.disk_number) {
+    return false;
+  }
+  const auto last = sample_resume_slot_disk_numbers(
+      protected_identities, backing, last_inventory);
+  return last && *first == *last;
+}
+
+clonecore::Status inspect_current_windows_boot_recovery_storage(
+    const clonecore::StableDiskIdentity& source,
+    const clonecore::StableDiskIdentity& target,
+    const clonecore::StableDiskIdentity& storage) {
+  auto path = inspect_windows_startup_data_backing();
+  if (!path) {
+    return clonecore::Status::failure(path.error());
+  }
+  const std::array protected_disks{source, target};
+  const auto proof = prove_current_data_backing(path.value(), protected_disks, &storage);
+  if (!proof) {
+    return clonecore::Status::failure(proof.error());
+  }
+  if (!proof.value().separated_from_source || target.is_system_disk) {
+    return clonecore::Status::failure(product_error(
+        clonecore::ErrorCode::unsupported_layout, ERROR_NOT_SUPPORTED,
+        L"Resume Slot data backing", L"復旧記録と元・先ディスクの物理分離を確認できません"));
+  }
+  return clonecore::success_status();
 }
 
 }  // namespace ytec::windowsapp

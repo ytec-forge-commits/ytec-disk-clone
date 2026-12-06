@@ -3930,7 +3930,35 @@ if ([regex]::Matches($driverProcessText, '\bCreateProcessW\s*\(').Count -ne 1 -o
     $driverProcessText -match 'L"/(?:Online|ForceUnsigned|Recurse)') {
     $failures += 'Owned driver adapter must contain one fixed offline launcher without shell, forced termination or bulk/unsigned options'
 }
+$recoveryBootProcessPath = [IO.Path]::GetFullPath((Join-Path $sourceRoot 'BootRepair\src\recovery_boot_process.cpp'))
+$recoveryBootProcess = Get-Content -LiteralPath $recoveryBootProcessPath -Raw
+$recoveryBootRequired = @(
+    'executable\s*!=\s*pinned_', 'JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE', 'ActiveProcessLimit\s*=\s*1\b',
+    'PROC_THREAD_ATTRIBUTE_JOB_LIST', 'EXTENDED_STARTUPINFO_PRESENT', 'before_\(\)', 'check_\(\)',
+    'job\.reset\(\)', 'WaitForSingleObject\(process,\s*INFINITE\)', 'GetExitCodeProcess\('
+)
+foreach ($pattern in $recoveryBootRequired) {
+    if ($recoveryBootProcess -notmatch $pattern) { $failures += "Recovery BCDBoot launcher is missing its required guard: $pattern" }
+}
+if ([regex]::Matches($recoveryBootProcess, '\bCreateProcessW\s*\(').Count -ne 1 -or
+    $recoveryBootProcess -notmatch 'CreateProcessW\(executable\.c_str\(\),\s*command\.data\(\),\s*nullptr,\s*nullptr,\s*FALSE,' -or
+    $recoveryBootProcess -match '\b(?:ShellExecute\w*|TerminateProcess|CreateProcessAsUser\w*)\s*\(') {
+    $failures += 'Recovery BCDBoot requires a single pinned executable, no inherited handles, and a supervised Windows job'
+}
+# This Recovery writer must reject a drive-letter-only command before it can
+# reserve the EFI directory or request a writable volume.
+$recoveryWorkspaceText = Get-Content -LiteralPath $auditedWinReMetadataSessionPath -Raw
+$provisioning = [regex]::Match($recoveryWorkspaceText, '(?ms)^[^\r\n]*\bprovision_windows_recovery_boot_workspace\(.*?^\}').Value
+$admission = $provisioning.IndexOf('if(!build_bcdboot_arguments(command))', [StringComparison]::Ordinal)
+$writableRoots = $provisioning.IndexOf('guard,true)', [StringComparison]::Ordinal)
+$reserveEfi = $provisioning.IndexOf('create_private_recovery_efi(', [StringComparison]::Ordinal)
+if ($provisioning -notmatch 'BcdBootRequest\s+command\{windows_volume\+L"Windows",recovery_volume,' -or
+    $admission -lt 0 -or $writableRoots -le $admission -or $reserveEfi -le $writableRoots -or
+    $recoveryWorkspaceText -match '\b(?:GetLogicalDrives|SetVolumeMountPointW|DeleteVolumeMountPointW|TemporarySystemVolumeMount)\b') {
+    $failures += 'Recovery boot generation must bind fixed volume names and refuse before target writes'
+}
 $allowedCreateProcessPaths = @(
+    $recoveryBootProcessPath
     $auditedDriverProcessPath
     [IO.Path]::GetFullPath(
         (Join-Path $sourceRoot 'BootRepair\src\bcdboot.cpp'))

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "ytec/diskmodel/disk_inventory.h"
 #include "ytec/operationcore/resume_slot.h"
+#include "ytec/windowsapp/startup_data_policy.h"
 #include "ytec/windowsapp/restore_resume_product.h"
 
 #include <cstdint>
@@ -61,6 +63,23 @@ inspect_windows_resume_slot(operationcore::IResumeSlotPlatform& platform);
 [[nodiscard]] clonecore::Status discard_bound_windows_resume_slot(
     const operationcore::ResumeSlotBinding& reviewed_binding,
     operationcore::IResumeSlotPlatform& platform);
+
+// Read-only evidence for the fixed slot, with role identities supplied by the
+// original review and fresh path and inventory observations at either end.
+[[nodiscard]] bool has_independent_resume_slot_backing(
+    std::span<const clonecore::StableDiskIdentity> protected_identities,
+    const clonecore::StableDiskIdentity& backing,
+    const StartupDataBackingObservation& first_path,
+    const diskmodel::InventoryReport& first_inventory,
+    const StartupDataBackingObservation& last_path,
+    const diskmodel::InventoryReport& last_inventory);
+
+// Reopen the current EXE-adjacent slot and compare its physical backing to
+// three independently reviewed roles. Success is a read-only observation.
+[[nodiscard]] clonecore::Status inspect_current_windows_boot_recovery_storage(
+    const clonecore::StableDiskIdentity& source,
+    const clonecore::StableDiskIdentity& target,
+    const clonecore::StableDiskIdentity& storage);
 
 // Production wrappers use exactly the current EXE-adjacent data slot.  The
 // protected identities are used only to report truthful backing separation;

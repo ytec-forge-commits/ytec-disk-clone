@@ -1,4 +1,5 @@
 #include "ytec/bootrepair/clone_source_ntfs_bcd_snapshot.h"
+#include "windows_metadata_primitives.h"
 #include <algorithm>
 #include <bcrypt.h>
 #include <cstring>
@@ -69,6 +70,14 @@ std::optional<std::array<std::byte,32>> sha256(std::span<const std::byte> bytes)
   return digest;
 }
 }
+
+bool detail::matches_snapshot_xml(
+    std::span<const std::byte> xml, const CloneWinReFileContent& evidence) {
+  if (xml.size() != evidence.length) return false;
+  const auto digest = sha256(xml);
+  return digest && *digest == evidence.sha256;
+}
+
 clonecore::Result<CloneSourceNtfsBcdSnapshotPlan>
 build_clone_source_ntfs_bcd_snapshot_plan(
     const CloneSourceWinReSnapshotRequest& recovery,const CloneWinReSnapshotVolume& system) {
@@ -184,7 +193,7 @@ bind_clone_source_gpt_snapshot_evidence(
     const CloneSourceGptSnapshotEvidence& evidence,
     const std::array<WinReMetadataFile,3>& held_files,
     std::span<const std::byte> held_xml,
-    std::span<const std::byte> retained_esp_bcd) {
+    std::span<const std::byte> retained_esp_bcd,const CloneSourceRecoveryXml* recovery_xml) {
   using R=clonecore::Result<CloneSourceGptCoherence>;
   const auto reject=[](){return R::failure({.code=clonecore::ErrorCode::verification_failed,
       .native_code=ERROR_INVALID_DATA,.operation=L"Source GPT recovery coherence",
@@ -202,11 +211,13 @@ bind_clone_source_gpt_snapshot_evidence(
       evidence.disk_id!=*disk || evidence.esp_partition_id!=*esp ||
       evidence.windows_partition_id!=*windows ||
       evidence.recovery_partition_id!=*recovery)return reject();
-  const auto contents=verify_clone_source_winre_snapshot_content(evidence.content,held_files);
+  if(request.recovery_xml!=evidence.content.recovery_xml)return reject();
+  const auto contents=verify_clone_source_winre_snapshot_content(
+      evidence.content,held_files,recovery_xml?&recovery_xml->file:nullptr);
   if(!contents)return R::failure(contents.error());
-  if(held_xml.size()!=evidence.content.files[0].length)return reject();
-  const auto digest=sha256(held_xml);
-  if(!digest || *digest!=evidence.content.files[0].sha256)return reject();
+  if(recovery_xml && !detail::matches_snapshot_xml(recovery_xml->bytes,*request.recovery_xml))
+    return reject();
+  if(!detail::matches_snapshot_xml(held_xml,evidence.content.files[0]))return reject();
   const auto binding=inspect_enabled_source_winre_registration(
       held_xml,retained_esp_bcd,plan.value().registration);
   if(!binding)return R::failure(binding.error());
@@ -231,7 +242,7 @@ bind_owned_clone_source_gpt_snapshot_evidence(
     auto checked=owner_guard();if(!checked)return R::failure(checked.error());
     checked=held_ntfs.revalidate();if(!checked)return R::failure(checked.error());
     auto bound=bind_clone_source_gpt_snapshot_evidence(request,evidence,
-        held_ntfs.files(),held_ntfs.xml_snapshot(),retained_esp_bcd);
+        held_ntfs.files(),held_ntfs.xml_snapshot(),retained_esp_bcd,held_ntfs.recovery_xml());
     if(!bound)return bound;
     checked=held_ntfs.revalidate();if(!checked)return R::failure(checked.error());
     checked=owner_guard();if(!checked)return R::failure(checked.error());

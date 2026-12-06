@@ -102,6 +102,26 @@ build_esp_bcd_xml_target_binding(
     const WinReBcdStagePlan& stage,
     const EspBcdXmlTargetBinding& target);
 
+struct PreparedWinReXmlDocuments final {
+  std::vector<std::byte> windows_xml;
+  std::optional<std::vector<std::byte>> recovery_xml;
+};
+
+// Both XML objects, when present, must belong to the same source generation.
+// Each retains its own settings and must register the same target BCD graph.
+[[nodiscard]] clonecore::Result<PreparedWinReXmlDocuments>
+prepare_uefi_bcd_xml_documents(
+    std::span<const std::byte> prepared_bcd,
+    const WinReBcdStagePlan& stage,
+    const EspBcdXmlTargetBinding& target,
+    const CloneSourceWinReSnapshotContent& source_content,
+    std::wstring_view active_snapshot_set_id,
+    std::span<const std::byte> source_xml,
+    std::span<const std::byte> target_prior_xml,
+    const std::array<WinReMetadataFile,3>& target_recovery_inputs,
+    const CloneSourceRecoveryXml* source_recovery,
+    const CloneSourceRecoveryXml* target_recovery);
+
 // Pure, bounded transition from one caller-owned VSS set to the target GPT
 // BCD/XML pair. The caller must retain and revalidate the active source epoch,
 // all three source and target file handles, target roles and sealed BCD before
@@ -129,6 +149,11 @@ reviewed_target_identity_sha256(const clonecore::StableDiskIdentity& target);
 [[nodiscard]] clonecore::Status validate_bcd_store_member_set(
     const BcdStoreMemberSet& files);
 
+struct EspRecoveryXmlReplacement final {
+  WinReMetadataFile prior;
+  WinReMetadataFile staged;
+};
+
 struct EspBcdXmlPreparation final {
   std::array<std::byte,16> transaction_id{};
   EspBcdXmlTargetBinding target;
@@ -136,6 +161,8 @@ struct EspBcdXmlPreparation final {
   BcdStoreMemberSet staged_bcd{};
   WinReMetadataFile prior_xml;
   WinReMetadataFile staged_xml;
+  // Present for a second ReAgent.xml on a distinct GPT Recovery partition.
+  std::optional<EspRecoveryXmlReplacement> recovery_xml;
 };
 
 // Pure preflight for distinct old/staged BCD and XML objects. LOG presence may

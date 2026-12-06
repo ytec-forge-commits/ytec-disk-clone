@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <new>
 #include <optional>
 #include <span>
@@ -530,6 +531,47 @@ class HiveParser final {
       result.push_back(BcdHiveObject{.guid = std::move(guid), .type = value.value()});
     }
     return ObjectsResult::success(std::move(result));
+  }
+
+  using Elements = std::map<std::wstring,BcdHiveElement>;
+
+  clonecore::Result<Elements> read_object_elements(std::wstring_view guid) const {
+    using R=clonecore::Result<Elements>;
+    const auto objects=find_subkey(root_cell_,L"Objects");
+    if(!objects)return R::failure(objects.error());
+    const auto object=find_subkey(objects.value(),guid);
+    if(!object)return R::failure(object.error());
+    const auto folder=find_subkey(object.value(),L"Elements",true);
+    if(!folder)return R::failure(folder.error());
+    Elements result;
+    if(folder.value()==kNoCell)return R::success(std::move(result));
+    const auto parent=parse_key(folder.value());
+    if(!parent)return R::failure(parent.error());
+    const auto count=parent.value().subkey_count;
+    if(count>64U || parent.value().value_count!=0U)
+      return invalid_hive<Elements>(L"BCD element directory exceeds the supported profile");
+    std::vector<std::uint32_t> visited,keys;
+    if(count){
+      const auto listed=collect_subkeys(parent.value().subkey_list,0,visited,keys,count);
+      if(!listed)return R::failure(listed.error());
+    }
+    if(keys.size()!=count)return invalid_hive<Elements>(L"BCD element count mismatch");
+    for(const auto offset:keys){
+      auto node=parse_key(offset);
+      if(!node)return R::failure(node.error());
+      auto& key=node.value().name;
+      if(key.size()!=8U || node.value().subkey_count!=0U || node.value().value_count!=1U ||
+          !std::all_of(key.begin(),key.end(),[](wchar_t c){
+            return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')||(c>=L'A'&&c<=L'F');}))
+        return invalid_hive<Elements>(L"Unexpected BCD element key");
+      std::transform(key.begin(),key.end(),key.begin(),[](wchar_t c){
+        return c>=L'A'&&c<=L'F'?static_cast<wchar_t>(c+32):c;});
+      auto value=find_value(offset,L"Element");
+      if(!value)return R::failure(value.error());
+      if(!result.emplace(key,BcdHiveElement{value.value().type,std::move(value.value().data)}).second)
+        return invalid_hive<Elements>(L"Duplicate BCD element");
+    }
+    return R::success(std::move(result));
   }
 
   clonecore::Result<BcdHiveElement> read_bcd_element(
@@ -1291,42 +1333,12 @@ clonecore::Result<UefiWindowsRebindPlan> build_uefi_windows_rebind_plan(
   return build_uefi_rebind_plan_impl(snapshot,request,request.target_windows,false);
 }
 
-clonecore::Result<UefiTargetRecoveryScratchPlan>
-build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
-    const UefiTargetRecoveryScratchRequest& request) {
-  using R=clonecore::Result<UefiTargetRecoveryScratchPlan>;
-  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,
-      ERROR_INVALID_DATA,L"UEFI target Recovery scratch BCD",
-      L"対象Recoveryの作業BCDを三つのGPT区画へ一意に結べません。 / Target Recovery scratch BCD could not be bound to the three reviewed GPT roles.");
-  const auto valid_partition=[](const BcdGptPartitionReference& part){
-    return validate_bcd_partition_reference(BcdDeviceReference{.partition=part},part)
-        .has_value();};
-  const auto native_volume=[](std::wstring_view name){
-    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
-    if(!name.starts_with(prefix)||name.size()<=prefix.size()||
-        name.size()>prefix.size()+10U||name[prefix.size()]==L'0')return false;
-    std::uint64_t number{};
-    for(auto ch:name.substr(prefix.size())){
-      if(ch<L'0'||ch>L'9')return false;
-      number=number*10U+static_cast<unsigned>(ch-L'0');
-    }
-    return number<=MAXDWORD;
-  };
-  const auto& recovery=request.target_recovery;
-  const auto& windows=request.target_windows;
-  const auto& esp=request.target_esp;
-  if(!valid_partition(recovery)||!valid_partition(windows)||!valid_partition(esp)||
-      recovery.disk_guid!=windows.disk_guid||windows.disk_guid!=esp.disk_guid||
-      recovery.partition_guid==windows.partition_guid||
-      recovery.partition_guid==esp.partition_guid||
-      windows.partition_guid==esp.partition_guid||
-      !native_volume(request.target_recovery_native_volume)||
-      !native_volume(request.target_windows_native_volume)||
-      !native_volume(request.target_esp_native_volume)||
-      request.target_recovery_native_volume==request.target_windows_native_volume||
-      request.target_recovery_native_volume==request.target_esp_native_volume||
-      request.target_windows_native_volume==request.target_esp_native_volume)
-    return R::failure(invalid);
+static clonecore::Result<UefiClonedSourceBootGraph> inspect_recovery_workspace_graph(
+    std::span<const std::byte> snapshot,const BcdGptPartitionReference& recovery,
+    const BcdGptPartitionReference& windows) {
+  using R=clonecore::Result<UefiClonedSourceBootGraph>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,ERROR_INVALID_DATA,
+      L"UEFI Recovery workspace",L"回復区画の起動ファイルを照合できません。 / Invalid Recovery workspace boot graph.");
   const auto profile=inspect_uefi_rebind_profile_impl(snapshot,recovery,windows,true);
   if(!profile)return R::failure(profile.error());
   HiveParser parser(snapshot);
@@ -1363,6 +1375,47 @@ build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
     if(!ch||ch.value()!=(i<path.size()?static_cast<std::uint16_t>(path[i]):0U))
       return R::failure(invalid);
   }
+  return profile;
+}
+
+clonecore::Result<UefiTargetRecoveryScratchPlan>
+build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
+    const UefiTargetRecoveryScratchRequest& request) {
+  using R=clonecore::Result<UefiTargetRecoveryScratchPlan>;
+  const auto invalid=hive_error(clonecore::ErrorCode::verification_failed,
+      ERROR_INVALID_DATA,L"UEFI target Recovery scratch BCD",
+      L"対象Recoveryの作業BCDを三つのGPT区画へ一意に結べません。 / Target Recovery scratch BCD could not be bound to the three reviewed GPT roles.");
+  const auto valid_partition=[](const BcdGptPartitionReference& part){
+    return validate_bcd_partition_reference(BcdDeviceReference{.partition=part},part)
+        .has_value();};
+  const auto native_volume=[](std::wstring_view name){
+    constexpr std::wstring_view prefix=L"\\Device\\HarddiskVolume";
+    if(!name.starts_with(prefix)||name.size()<=prefix.size()||
+        name.size()>prefix.size()+10U||name[prefix.size()]==L'0')return false;
+    std::uint64_t number{};
+    for(auto ch:name.substr(prefix.size())){
+      if(ch<L'0'||ch>L'9')return false;
+      number=number*10U+static_cast<unsigned>(ch-L'0');
+    }
+    return number<=MAXDWORD;
+  };
+  const auto& recovery=request.target_recovery;
+  const auto& windows=request.target_windows;
+  const auto& esp=request.target_esp;
+  if(!valid_partition(recovery)||!valid_partition(windows)||!valid_partition(esp)||
+      recovery.disk_guid!=windows.disk_guid||windows.disk_guid!=esp.disk_guid||
+      recovery.partition_guid==windows.partition_guid||
+      recovery.partition_guid==esp.partition_guid||
+      windows.partition_guid==esp.partition_guid||
+      !native_volume(request.target_recovery_native_volume)||
+      !native_volume(request.target_windows_native_volume)||
+      !native_volume(request.target_esp_native_volume)||
+      request.target_recovery_native_volume==request.target_windows_native_volume||
+      request.target_recovery_native_volume==request.target_esp_native_volume||
+      request.target_windows_native_volume==request.target_esp_native_volume)
+    return R::failure(invalid);
+  const auto profile=inspect_recovery_workspace_graph(snapshot,recovery,windows);
+  if(!profile)return R::failure(profile.error());
   UefiTargetRecoveryScratchPlan plan;
   plan.windows_loader_guid=profile.value().windows_loader_guid;
   plan.resume_loader_guid=profile.value().resume_loader_guid;
@@ -1376,6 +1429,158 @@ build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
   plan.command_tails.push_back({L"/displayorder",plan.windows_loader_guid});
   plan.command_tails.push_back({L"/default",plan.windows_loader_guid});
   return R::success(std::move(plan));
+}
+
+namespace {
+bool matches_boot_strings(const BcdHiveElement& element,DWORD type,
+    std::initializer_list<std::wstring_view> expected) {
+  if(element.registry_type!=type)return false;
+  std::size_t at=0;
+  for(const auto value:expected){
+    for(const auto c:value){
+      const auto ch=read_u16(element.bytes,at);
+      if(!ch || towupper(static_cast<wchar_t>(ch.value()))!=towupper(c))return false;
+      at+=2U;
+    }
+    const auto end=read_u16(element.bytes,at);
+    if(!end || end.value()!=0U)return false;
+    at+=2U;
+  }
+  if(type==REG_MULTI_SZ){
+    const auto end=read_u16(element.bytes,at);
+    if(!end || end.value()!=0U)return false;
+    at+=2U;
+  }
+  return at==element.bytes.size();
+}
+
+constexpr std::wstring_view manager_id=L"{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+constexpr std::wstring_view tester_id=L"{b2721d73-1db4-4c62-bf78-c548a880142d}";
+constexpr std::wstring_view global_id=L"{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}";
+constexpr std::wstring_view loader_settings_id=L"{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}";
+constexpr std::wstring_view resume_settings=L"{1afa9c49-16ab-4a5c-901b-212802da9460}";
+constexpr std::wstring_view bad_memory=L"{5189b25c-5558-4bf2-bca4-289b11bd29e2}";
+constexpr std::wstring_view debugger=L"{4636856e-540f-4170-a130-a84776f4c654}";
+constexpr std::wstring_view ems=L"{0ce4991b-e6b3-4b16-b23c-5e0d9250e5d9}";
+constexpr std::wstring_view hypervisor=L"{7ff607e0-4395-11db-b0de-0800200c9a66}";
+
+struct PrivateBootObject {
+  std::wstring_view guid;
+  std::uint32_t type;
+  // Eight-digit element names observed for this fresh Windows UEFI profile.
+  std::wstring_view elements;
+};
+
+bool known_element_encoding(std::wstring_view id,const BcdHiveElement& element) {
+  const auto type=element.registry_type;
+  const auto& bytes=element.bytes;
+  switch(id[1]){
+    case L'1': return type==REG_BINARY; // Parsed as a partition by the graph checks.
+    case L'2':
+    case L'3': {
+      if(type!=REG_SZ || bytes.size()<4U || bytes.size()%2U!=0U)return false;
+      const auto count=bytes.size()/2U;
+      for(std::size_t i=0;i<count;++i){
+        const auto code=read_u16(bytes,i*2U);
+        if(!code)return false;
+        if(code.value()==0U){
+          if(i+1U==count)return true;
+          // BCDBoot can add a second terminator to an EFI application path.
+          return id==L"12000002" && i+2U==count &&
+              bytes[bytes.size()-2U]==std::byte{} && bytes.back()==std::byte{};
+        }
+      }
+      return false;
+    }
+    case L'4': return type==REG_MULTI_SZ; // The expected GUID list is checked separately.
+    case L'5': return type==REG_BINARY && bytes.size()==8U;
+    case L'6': return type==REG_BINARY && bytes.size()==1U &&
+        (bytes.front()==std::byte{} || bytes.front()==std::byte{1});
+    case L'7': return type==REG_BINARY && !bytes.empty() && bytes.size()%8U==0U;
+    default: return false;
+  }
+}
+
+bool known_inheritance(const BcdHiveElement& value,std::wstring_view object,
+    const UefiClonedSourceBootGraph& graph,const std::vector<BcdHiveObject>& objects) {
+  const auto links=[&](std::initializer_list<std::wstring_view> expected){
+    return matches_boot_strings(value,REG_MULTI_SZ,expected) &&
+        std::all_of(expected.begin(),expected.end(),[&](auto id){
+          return std::any_of(objects.begin(),objects.end(),[&](const auto& item){return item.guid==id;});
+        });
+  };
+  if(object==graph.windows_loader_guid)return links({loader_settings_id});
+  if(object==*graph.resume_loader_guid)return links({resume_settings});
+  if(object==global_id)return links({debugger,ems,bad_memory});
+  if(object==loader_settings_id)return links({global_id,hypervisor});
+  return links({global_id});
+}
+}  // namespace
+
+clonecore::Status validate_uefi_private_boot_path_normalization(
+    std::span<const std::byte> generated,std::span<const std::byte> normalized,
+    const BcdGptPartitionReference& windows,const BcdGptPartitionReference& workspace) {
+  using clonecore::Status;
+  const auto reject=[] {return Status::failure(hive_error(clonecore::ErrorCode::verification_failed,
+      ERROR_INVALID_DATA,L"UEFI private Windows path verification",
+      L"起動設定のパスまたは参照先が一致しません。 / Unexpected boot path or object reference."));};
+  if(generated.size()>16U*1024U*1024U)return reject();
+  const auto graph=inspect_recovery_workspace_graph(normalized,workspace,windows);
+  if(!graph)return Status::failure(graph.error());
+  if(!graph.value().resume_loader_guid)return reject();
+  const auto& loader=graph.value().windows_loader_guid;
+  const auto& resume=*graph.value().resume_loader_guid;
+  const std::array<PrivateBootObject,11> shapes{{
+      {manager_id,0x10100002,L"11000001 12000002 12000004 12000005 14000006 23000003 23000006 24000001 24000010 25000004"},
+      {tester_id,0x10200005,L"11000001 12000002 12000004 12000005 14000006 1600000b"},
+      {loader,0x10200003,L"11000001 12000002 12000004 12000005 14000006 16000060 17000077 21000001 22000002 23000003 25000020 250000c2"},
+      {resume,0x10200004,L"11000001 12000002 12000004 12000005 14000006 16000060 17000077 21000001 22000002 25000008"},
+      {global_id,0x20100000,L"14000006"}, {loader_settings_id,0x20200003,L"14000006"},
+      {resume_settings,0x20200004,L"14000006"}, {bad_memory,0x20100000,L""},
+      {debugger,0x20100000,L"15000011"}, {ems,0x20100000,L"16000020"},
+      {hypervisor,0x20200003,L"250000f3 250000f4 250000f5"}
+  }};
+  HiveParser original(generated),edited(normalized);
+  auto status=original.validate();if(!status)return status;
+  status=edited.validate();if(!status)return status;
+  const auto before=original.read_bcd_objects(),after=edited.read_bcd_objects();
+  if(!before||!after||before.value().size()!=after.value().size()||
+      before.value().size()>shapes.size())return reject();
+  // Dynamic application IDs cannot borrow a well-known settings or tool GUID.
+  for(const auto id:{std::wstring_view(loader),std::wstring_view(resume)}){
+    if(std::count_if(shapes.begin(),shapes.end(),[&](const auto& entry){return entry.guid==id;})!=1)
+      return reject();
+  }
+  for(const auto& object:after.value()){
+    const auto shape=std::find_if(shapes.begin(),shapes.end(),[&](const auto& item){
+      return item.guid==object.guid;});
+    if(shape==shapes.end()||shape->type!=object.type||
+        std::none_of(before.value().begin(),before.value().end(),[&](const auto& prior){
+          return prior.guid==object.guid&&prior.type==object.type;}))return reject();
+    const auto old=original.read_object_elements(object.guid),now=edited.read_object_elements(object.guid);
+    if(!old||!now||old.value().size()!=now.value().size())return reject();
+    if(object.guid==manager_id && (!now.value().contains(L"23000006")||
+        !now.value().contains(L"24000010")))return reject();
+    for(const auto& [id,value]:now.value()){
+      const auto prior=old.value().find(id);
+      if(prior==old.value().end() || shape->elements.find(id)==std::wstring_view::npos ||
+          !known_element_encoding(id,value))return reject();
+      // The normalized paths and their GPT devices were checked by the workspace graph reader.
+      std::wstring_view original_path;
+      if(object.guid==loader && id==L"12000002")original_path=L"\\.ytec-image\\Windows\\System32\\winload.efi";
+      if(object.guid==loader && id==L"22000002")original_path=L"\\.ytec-image\\Windows";
+      if(object.guid==resume && id==L"12000002")original_path=L"\\.ytec-image\\Windows\\System32\\winresume.efi";
+      if(!original_path.empty()){
+        if(!matches_boot_strings(prior->second,REG_SZ,{original_path}))return reject();
+        continue;
+      }
+      if(prior->second.registry_type!=value.registry_type||prior->second.bytes!=value.bytes)return reject();
+      if(object.guid==manager_id && id==L"23000006" && !matches_boot_strings(value,REG_SZ,{resume}))return reject();
+      if(object.guid==manager_id && id==L"24000010" && !matches_boot_strings(value,REG_MULTI_SZ,{tester_id}))return reject();
+      if(id==L"14000006" && !known_inheritance(value,object.guid,graph.value(),after.value()))return reject();
+    }
+  }
+  return clonecore::success_status();
 }
 
 clonecore::Result<UefiPrivateTemplatePlan> build_uefi_private_template_plan(

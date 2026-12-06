@@ -1,7 +1,5 @@
 #pragma once
-#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#error Diagnostic target only
-#endif
+#include "esp_capture_build.h"
 // Diagnostic-only allocation domain. No product authority.
 #include <array>
 #include <algorithm>

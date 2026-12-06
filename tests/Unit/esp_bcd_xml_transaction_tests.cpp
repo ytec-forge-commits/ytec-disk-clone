@@ -1,5 +1,6 @@
 #include "ytec/bootrepair/esp_bcd_xml_transaction.h"
 
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 
@@ -49,11 +50,18 @@ struct Session final:bootrepair::IEspBcdXmlSession {
   unsigned corrupt_xml_after_move_once{};
   bool corrupt_xml_on_first_flush{};
   unsigned move_count{};
+  std::function<void()> on_observe;
   explicit Session(const bootrepair::EspBcdXmlPreparation& p) {
     for(std::size_t i=0;i<4U;++i){items[i][0]=p.prior_bcd[i];items[i][1]=p.staged_bcd[i];}
     items[4][0]=p.prior_xml;items[4][1]=p.staged_xml;
+    if(p.recovery_xml){
+      check(items.size()==6U,"Observe Recovery XML as its own transaction role");
+      items.at(5)[0]=p.recovery_xml->prior;
+      items.at(5)[1]=p.recovery_xml->staged;
+    }
   }
   clonecore::Result<bootrepair::EspBcdXmlSnapshot> observe() override {
+    if (on_observe) on_observe();
     return clonecore::Result<bootrepair::EspBcdXmlSnapshot>::success(items);
   }
   clonecore::Status move_no_replace(bootrepair::EspBcdXmlRole role,
@@ -86,9 +94,11 @@ struct Session final:bootrepair::IEspBcdXmlSession {
 };
 struct Records final:bootrepair::IEspBcdXmlRecordStore {
   std::optional<bootrepair::EspBcdXmlRecord> current;
+  std::function<void()> on_prepare;
   clonecore::Status create_prepared(const bootrepair::EspBcdXmlPreparation& p) override {
     if(current)return clonecore::Status::failure({.code=clonecore::ErrorCode::invalid_data});
     current=bootrepair::EspBcdXmlRecord{p,bootrepair::EspBcdXmlRecordState::prepared,true};
+    if (on_prepare) on_prepare();
     return clonecore::success_status();
   }
   clonecore::Result<std::optional<bootrepair::EspBcdXmlRecord>> read() override {
@@ -101,7 +111,12 @@ struct Records final:bootrepair::IEspBcdXmlRecordStore {
   }
 };
 struct Guard final:bootrepair::IWinReRegistrationTargetGuard {
-  clonecore::Status revalidate_target() override {return clonecore::success_status();}
+  std::function<bool()> lose_owner;
+  clonecore::Status revalidate_target() override {
+    if (lose_owner && lose_owner())
+      return clonecore::Status::failure({.code=clonecore::ErrorCode::identity_mismatch});
+    return clonecore::success_status();
+  }
 };
 void commits_optional_log_changes_as_one_set() {
   auto p=preparation();Session session(p);Records records;Guard guard;
@@ -163,19 +178,89 @@ void drift_during_preparation_flush_never_creates_record() {
   check(!result.has_value() && !records.current && session.move_count==0U,
       "A drift during preflight flush must refuse before durable preparation and moves");
 }
-void prepared_record_restarts_at_every_move_boundary() {
+void prepared_record_preserves_duplicate_fat_names() {
+  auto plan=preparation();
+  Session session(plan);Records records;Guard guard;
+  session.items[0][2]=session.items[0][0];
+  records.current=bootrepair::EspBcdXmlRecord{
+      plan,bootrepair::EspBcdXmlRecordState::prepared,true};
+  auto result=bootrepair::recover_esp_bcd_xml_set(plan,session,records,guard);
+  check(result && result.value().outcome==bootrepair::EspBcdXmlOutcome::recovery_incomplete &&
+      !result.value().terminal_record_verified && session.move_count==0U && records.current &&
+      records.current->state==bootrepair::EspBcdXmlRecordState::prepared,
+      "The original BCD under both live and backup names must never authorize rollback");
+}
+void prepared_record_refuses_out_of_order_states() {
+  auto plan=preparation();
+  plan.recovery_xml=bootrepair::EspRecoveryXmlReplacement{file(11,1024,73),file(12,1536,73)};
+  // Two partially renamed rows, or one installed XML after untouched rows,
+  // cannot be produced by the ordered publication or its reverse rollback.
+  for(const bool both_retired:{false,true}){
+    Session session(plan);
+    auto& windows=session.items[4];
+    auto& recovery=session.items[5];
+    recovery[2]=recovery[0];
+    recovery[0].reset();
+    if(both_retired){
+      for(std::size_t i=0;i<4U;++i){
+        auto& row=session.items[i];
+        row[2]=row[0];row[0]=row[1];row[1].reset();
+      }
+      windows[2]=windows[0];
+      windows[0].reset();
+    }else{
+      recovery[0]=recovery[1];
+      recovery[1].reset();
+    }
+    Records records;
+    records.current=bootrepair::EspBcdXmlRecord{plan,bootrepair::EspBcdXmlRecordState::prepared,true};
+    Guard guard;
+    const auto report=bootrepair::recover_esp_bcd_xml_set(plan,session,records,guard);
+    check(report && report.value().outcome==bootrepair::EspBcdXmlOutcome::recovery_incomplete &&
+        report.value().recovery_failure && !report.value().terminal_record_verified &&
+        records.current->state==bootrepair::EspBcdXmlRecordState::prepared && session.move_count==0U,
+        "An out-of-order prepared state must refuse before the first recovery move");
+  }
+}
+
+void prepared_record_restarts_at_every_move_boundary(bool dual_xml,bool neutral_log=false) {
   using Role=bootrepair::EspBcdXmlRole;
   using Position=bootrepair::EspBcdXmlPosition;
   struct Move final {Role role;Position from;Position to;bootrepair::WinReMetadataFile file;};
-  const auto p=preparation();
-  const std::array<Move,7> moves{{
+  auto p=preparation();
+  std::vector<Move> moves{
       {Role::bcd,Position::live,Position::backup,*p.prior_bcd[0]},
       {Role::bcd,Position::staged,Position::live,*p.staged_bcd[0]},
       {Role::log,Position::live,Position::backup,*p.prior_bcd[1]},
       {Role::log1,Position::live,Position::backup,*p.prior_bcd[2]},
       {Role::log2,Position::staged,Position::live,*p.staged_bcd[3]},
       {Role::xml,Position::live,Position::backup,p.prior_xml},
-      {Role::xml,Position::staged,Position::live,p.staged_xml}}};
+      {Role::xml,Position::staged,Position::live,p.staged_xml}};
+  if(neutral_log){
+    p.prior_bcd[1].reset();
+    std::erase_if(moves,[](const Move& move){return move.role==Role::log;});
+  }
+  if(dual_xml){
+    p.recovery_xml=bootrepair::EspRecoveryXmlReplacement{file(11,1024,73),file(12,1536,73)};
+    const auto recovery_role=Role::recovery_xml;
+    moves.push_back({recovery_role,Position::live,Position::backup,p.recovery_xml->prior});
+    moves.push_back({recovery_role,Position::staged,Position::live,p.recovery_xml->staged});
+    Session session(p);Records records;Guard guard;
+    const auto published=bootrepair::publish_esp_bcd_xml_set(p,session,records,guard);
+    check(published && published.value().outcome==bootrepair::EspBcdXmlOutcome::committed &&
+        session.items.at(5)[0] && session.items.at(5)[0]->sha256==p.recovery_xml->staged.sha256 &&
+        session.items.at(5)[2] && session.items.at(5)[2]->sha256==p.recovery_xml->prior.sha256,
+        "Durable commit must include both independently prepared XML files");
+    Session foreign(p);Records empty;
+    foreign.items.at(5)[1]->sha256[0]^=std::byte{1};
+    check(!bootrepair::publish_esp_bcd_xml_set(p,foreign,empty,guard) &&
+        !empty.current && foreign.move_count==0U,"Foreign Recovery XML refuses before any move");
+    session.items.at(5)[0]->identity.file_id[0]^=std::byte{1};
+    const auto replacement=bootrepair::recover_esp_bcd_xml_set(p,session,records,guard);
+    check(replacement && replacement.value().outcome==bootrepair::EspBcdXmlOutcome::recovery_incomplete &&
+        !replacement.value().terminal_record_verified,
+        "A different NTFS file ID with identical contents must not prove a committed record");
+  }
   for(std::size_t prefix=0;prefix<=moves.size();++prefix){
     Session session(p);Records records;Guard guard;
     const auto initial=session.items;
@@ -184,6 +269,21 @@ void prepared_record_restarts_at_every_move_boundary() {
     for(std::size_t i=0;i<prefix;++i)
       check(session.move_no_replace(moves[i].role,moves[i].from,moves[i].to,
           moves[i].file).has_value(),"Synthetic interrupted move must be valid");
+    // Inject an ambiguous failure at every reverse rename and retry from
+    // the surviving namespace. Count actual moves to catch duplicate writes.
+    for(std::size_t distance=1;distance<=prefix;++distance){
+      auto retry=session;
+      auto pending=records;
+      retry.fail_after_move_once=static_cast<unsigned>(prefix+distance);
+      auto interrupted=bootrepair::recover_esp_bcd_xml_set(p,retry,pending,guard);
+      check(interrupted && interrupted.value().outcome==bootrepair::EspBcdXmlOutcome::recovery_incomplete &&
+          pending.current->state==bootrepair::EspBcdXmlRecordState::prepared,
+          "An interrupted rollback must leave its prepared record");
+      auto finished=bootrepair::recover_esp_bcd_xml_set(p,retry,pending,guard);
+      check(finished && finished.value().outcome==bootrepair::EspBcdXmlOutcome::rolled_back &&
+          finished.value().original_set_verified && retry.move_count==2U*prefix,
+          "Retry must perform only the remaining reverse renames");
+    }
     auto result=bootrepair::recover_esp_bcd_xml_set(p,session,records,guard);
     check(result.has_value() &&
         result.value().outcome==bootrepair::EspBcdXmlOutcome::rolled_back &&
@@ -197,12 +297,65 @@ void prepared_record_restarts_at_every_move_boundary() {
             "Prepared recovery must restore every original object");
   }
 }
+void ownership_loss_at_publication_boundaries() {
+  using State = bootrepair::EspBcdXmlRecordState;
+  using Outcome = bootrepair::EspBcdXmlOutcome;
+  auto plan = preparation();
+  plan.recovery_xml = bootrepair::EspRecoveryXmlReplacement{file(11,1024,73), file(12,1536,73)};
+  for (unsigned stop : {0U, 1U, 5U, 8U}) {
+    Session session(plan);
+    Records records;
+    Guard guard;
+    bool lost = false;
+    guard.lose_owner = [&] {
+      if (!lost && records.current && session.move_count == stop) {
+        lost = true;
+        return true;
+      }
+      return false;
+    };
+    const auto result = bootrepair::publish_esp_bcd_xml_set(plan, session, records, guard);
+    check(lost && result && result.value().outcome == Outcome::recovery_incomplete &&
+          !result.value().terminal_record_verified && records.current->state == State::prepared &&
+          session.move_count == stop,
+          "Losing the owner even once must preserve the exact move boundary and prepared journal");
+  }
+  Session terminal(plan);
+  Records records;
+  Guard guard;
+  bool lost = false;
+  terminal.on_observe = [&] { lost = records.current && records.current->state == State::committed; };
+  guard.lose_owner = [&] { return lost; };
+  const auto finished = bootrepair::publish_esp_bcd_xml_set(plan, terminal, records, guard);
+  check(lost && finished && records.current->state == State::committed &&
+        finished.value().outcome == Outcome::recovery_incomplete &&
+        !finished.value().terminal_record_verified && !finished.value().replacement_set_verified,
+        "Loss during the last file readback preserves COMMITTED without certifying completion");
+}
+void changed_recovery_xml_after_prepared_prevents_first_rename() {
+  auto plan = preparation();
+  plan.recovery_xml = bootrepair::EspRecoveryXmlReplacement{file(11,1024,73), file(12,1536,73)};
+  Session session(plan);
+  Records records;
+  Guard guard;
+  records.on_prepare = [&] { session.items[5][0]->sha256[0] ^= std::byte{1}; };
+  const auto result = bootrepair::publish_esp_bcd_xml_set(plan, session, records, guard);
+  check(result && result.value().prepared_record_verified &&
+        result.value().outcome == bootrepair::EspBcdXmlOutcome::recovery_incomplete &&
+        records.current->state == bootrepair::EspBcdXmlRecordState::prepared && session.move_count == 0,
+        "Recheck every original after PREPARED and before the first live rename");
+}
 } // namespace
 int main(){
-  try{commits_optional_log_changes_as_one_set();ambiguous_move_failure_rolls_back_all_five_roles();
+  try{ownership_loss_at_publication_boundaries();changed_recovery_xml_after_prepared_prevents_first_rename();
+    commits_optional_log_changes_as_one_set();ambiguous_move_failure_rolls_back_all_five_roles();
     invalid_record_state_never_proves_rollback();foreign_xml_after_first_move_stops_next_move();
     drift_during_preparation_flush_never_creates_record();
-    prepared_record_restarts_at_every_move_boundary();
+    prepared_record_preserves_duplicate_fat_names();
+    prepared_record_refuses_out_of_order_states();
+    prepared_record_restarts_at_every_move_boundary(false);
+    prepared_record_restarts_at_every_move_boundary(true);
+    prepared_record_restarts_at_every_move_boundary(true,true);
     std::cout<<"ESP BCD XML transaction: PASS\n";return 0;}
   catch(const std::exception& e){std::cerr<<"ESP BCD XML transaction: FAIL: "<<e.what()<<'\n';return 1;}
 }

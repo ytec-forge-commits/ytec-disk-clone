@@ -94,6 +94,14 @@ void test_snapshot_plan_gpt_high_offset_and_windows_fallback() {
       gpt.value().expected_location.partition_offset==4363124736ULL &&
       gpt.value().expected_location.location_guid==L"{11223344-5566-7788-99AA-BBCCDDEEFF00}",
       "GPT XML must use source disk GUID and full 64-bit offset");
+  check(!gpt.value().recovery_xml_path,"Legacy request keeps its three inputs");
+  r.recovery_xml=bootrepair::CloneWinReFileContent{1024,{std::byte{1}}};
+  const auto dual=bootrepair::build_clone_source_winre_snapshot_plan(r);
+  check(dual && dual.value().recovery_xml_path==
+      r.volumes[1].snapshot_device_path+L"\\Recovery\\WindowsRE\\ReAgent.xml",
+      "Extra XML is obtained only from the reviewed recovery snapshot root");
+  r.recovery_xml->length=65537;
+  check(!bootrepair::build_clone_source_winre_snapshot_plan(r),"Oversized recovery XML refuses");
   r=snapshot_request();r.source.registered_partition_offset=1048576;
   r.source.registered_path_kind=bootrepair::WinReRegisteredPathKind::windows_system32_recovery;
   r.volumes[1]=r.volumes[0];
@@ -101,6 +109,9 @@ void test_snapshot_plan_gpt_high_offset_and_windows_fallback() {
   check(fallback.has_value() && fallback.value().paths[1]==
       L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy7\\Windows\\System32\\Recovery\\Winre.wim",
       "Windows fallback must stay inside the same exact snapshot generation");
+  r.recovery_xml=bootrepair::CloneWinReFileContent{1024,{std::byte{1}}};
+  check(!bootrepair::build_clone_source_winre_snapshot_plan(r),
+      "A separate Recovery XML must not alias a Windows-only registration");
 }
 void test_snapshot_plan_rejects_foreign_and_ambiguous_inputs_before_guard() {
   for(unsigned mode=0;mode<25U;++mode) {

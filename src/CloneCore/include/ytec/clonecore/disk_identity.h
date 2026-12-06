@@ -26,6 +26,10 @@ struct TargetConfirmation final {
 [[nodiscard]] std::wstring make_target_confirmation_token(
     const StableDiskIdentity& identity);
 
+// Compare identities from the same inventory, where disk numbers are current.
+[[nodiscard]] bool disk_identities_may_alias(
+    const StableDiskIdentity& left, const StableDiskIdentity& right) noexcept;
+
 [[nodiscard]] Status validate_stable_identity(
     const StableDiskIdentity& expected,
     const StableDiskIdentity& observed,

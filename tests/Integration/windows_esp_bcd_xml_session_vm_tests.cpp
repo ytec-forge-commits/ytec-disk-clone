@@ -46,7 +46,12 @@ diskmodel::PhysicalVolumeExtent extent_of(const std::wstring& root){
 class Guard final:public bootrepair::IWinReRegistrationTargetGuard {
  public:
   clonecore::StableDiskIdentity expected;
+  bool reject_once{};
   clonecore::Status revalidate_target() override {
+    if(reject_once){
+      reject_once=false;
+      return clonecore::Status::failure({clonecore::ErrorCode::identity_mismatch,ERROR_DEVICE_NOT_CONNECTED});
+    }
     auto inventory=diskmodel::make_windows_disk_inventory_provider();
     auto found=diskmodel::reidentify_read_only_physical_disk(expected,*inventory);
     if(!found)return clonecore::Status::failure(found.error());
@@ -324,6 +329,12 @@ void trial(std::wstring esp_root,std::wstring xml_root,bool existing_only,
     std::cout<<"PASS_NATIVE_FIVE_ROLE_ROLLBACK_AFTER_XML\n";
     return;
   }
+  guard.reject_once=true;
+  check(!session.value()->observe() && !session.value()->observe(),
+      "A transient ownership loss permanently revokes this native session");
+  session.value().reset();
+  session=bootrepair::open_windows_esp_bcd_xml_session(plan,guard.expected,bindings,guard);
+  check(static_cast<bool>(session),"Fresh pre-publication target session required");
   check(!session.value()->move_no_replace(bootrepair::EspBcdXmlRole::bcd,
       bootrepair::EspBcdXmlPosition::live,bootrepair::EspBcdXmlPosition::staged,
       *plan.prior_bcd[0]),"Occupied stage must refuse without replacing BCD");
@@ -340,6 +351,12 @@ void trial(std::wstring esp_root,std::wstring xml_root,bool existing_only,
   auto record=bootrepair::open_windows_esp_bcd_xml_record_store(
       plan,guard.expected,bindings[0],guard);
   check(static_cast<bool>(record),"Fresh fixed-plan ESP record store required");
+  guard.reject_once=true;
+  check(!record.value()->read() && !record.value()->read(),
+      "A transient ownership loss permanently revokes this native record store");
+  record.value().reset();
+  record=bootrepair::open_windows_esp_bcd_xml_record_store(plan,guard.expected,bindings[0],guard);
+  check(static_cast<bool>(record),"Fresh record store required before publication");
   auto report=bootrepair::publish_esp_bcd_xml_set(plan,*session.value(),*record.value(),guard);
   check(report && report.value().outcome==bootrepair::EspBcdXmlOutcome::committed &&
       report.value().terminal_record_verified && report.value().replacement_set_verified,

@@ -345,14 +345,14 @@ Result<PhysicalVolumeExtent> decode_single_physical_volume_extent(
       .length_bytes = static_cast<std::uint64_t>(extent.ExtentLength.QuadPart)});
 }
 
-Result<std::uint32_t> query_single_disk_number_for_local_path(
+Result<LocalVolumeBacking> query_single_volume_backing_for_local_path(
     const std::wstring& candidate_path) {
   const std::filesystem::path path(candidate_path);
   const std::filesystem::path parent = path.parent_path();
   const std::wstring root_name = path.root_name().wstring();
   if (!path.is_absolute() || parent.empty() || root_name.size() != 2U ||
       root_name[1] != L':' || path.root_directory().empty()) {
-    return Result<std::uint32_t>::failure(mapping_error(
+    return Result<LocalVolumeBacking>::failure(mapping_error(
         ErrorCode::invalid_argument,
         ERROR_INVALID_PARAMETER,
         L"ローカルパスの物理ディスク対応",
@@ -377,14 +377,14 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
   };
   auto verified = verify_directory(current);
   if (!verified) {
-    return Result<std::uint32_t>::failure(verified.error());
+    return Result<LocalVolumeBacking>::failure(verified.error());
   }
   for (const auto& component : parent.relative_path()) {
     if (component == L".") {
       continue;
     }
     if (component == L"..") {
-      return Result<std::uint32_t>::failure(mapping_error(
+      return Result<LocalVolumeBacking>::failure(mapping_error(
           ErrorCode::invalid_argument,
           ERROR_INVALID_NAME,
           L"ローカルパスのフォルダー検証",
@@ -393,7 +393,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
     current /= component;
     verified = verify_directory(current);
     if (!verified) {
-      return Result<std::uint32_t>::failure(verified.error());
+      return Result<LocalVolumeBacking>::failure(verified.error());
     }
   }
 
@@ -402,7 +402,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
           parent.c_str(),
           volume_root.data(),
           static_cast<DWORD>(volume_root.size()))) {
-    return Result<std::uint32_t>::failure(clonecore::make_win32_error(
+    return Result<LocalVolumeBacking>::failure(clonecore::make_win32_error(
         ErrorCode::query_failed,
         L"ローカルパスVolume root取得",
         GetLastError()));
@@ -412,7 +412,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
           volume_root.data(),
           volume_name.data(),
           static_cast<DWORD>(volume_name.size()))) {
-    return Result<std::uint32_t>::failure(clonecore::make_win32_error(
+    return Result<LocalVolumeBacking>::failure(clonecore::make_win32_error(
         ErrorCode::query_failed,
         L"ローカルパスVolume GUID取得",
         GetLastError()));
@@ -447,7 +447,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
     volume_open_error = volume ? ERROR_SUCCESS : GetLastError();
   }
   if (!volume) {
-    return Result<std::uint32_t>::failure(clonecore::make_win32_error(
+    return Result<LocalVolumeBacking>::failure(clonecore::make_win32_error(
         ErrorCode::query_failed,
         L"ローカルパスVolume照会",
         volume_open_error));
@@ -464,14 +464,14 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
         FILE_ATTRIBUTE_NORMAL,
         nullptr));
     if (!dos_volume) {
-      return Result<std::uint32_t>::failure(clonecore::make_win32_error(
+      return Result<LocalVolumeBacking>::failure(clonecore::make_win32_error(
           ErrorCode::query_failed,
           L"ローカルパスDOSボリューム代替照会",
           GetLastError()));
     }
     extent = query_single_extent(dos_volume.get());
     if (!extent) {
-      return Result<std::uint32_t>::failure(extent.error());
+      return Result<LocalVolumeBacking>::failure(extent.error());
     }
 
     std::vector<wchar_t> rechecked_volume_name(
@@ -480,7 +480,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
             volume_root.data(),
             rechecked_volume_name.data(),
             static_cast<DWORD>(rechecked_volume_name.size()))) {
-      return Result<std::uint32_t>::failure(clonecore::make_win32_error(
+      return Result<LocalVolumeBacking>::failure(clonecore::make_win32_error(
           ErrorCode::query_failed,
           L"ローカルパスVolume GUID再確認",
           GetLastError()));
@@ -491,7 +491,7 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
             rechecked_volume_name.data(),
             -1,
             TRUE) != CSTR_EQUAL) {
-      return Result<std::uint32_t>::failure(mapping_error(
+      return Result<LocalVolumeBacking>::failure(mapping_error(
           ErrorCode::identity_mismatch,
           ERROR_DEVICE_NOT_CONNECTED,
           L"ローカルパスVolume GUID再確認",
@@ -500,15 +500,31 @@ Result<std::uint32_t> query_single_disk_number_for_local_path(
   }
   if (!extent || extent.value().Extents[0].ExtentLength.QuadPart <= 0) {
     return extent
-        ? Result<std::uint32_t>::failure(mapping_error(
+        ? Result<LocalVolumeBacking>::failure(mapping_error(
               ErrorCode::invalid_data,
               ERROR_INVALID_DATA,
               L"ローカルパス物理範囲検証",
               L"保存先Volumeの物理範囲が不正です"))
-        : Result<std::uint32_t>::failure(extent.error());
+        : Result<LocalVolumeBacking>::failure(extent.error());
   }
-  return Result<std::uint32_t>::success(
-      extent.value().Extents[0].DiskNumber);
+  const auto& physical = extent.value().Extents[0];
+  return Result<LocalVolumeBacking>::success({
+      .volume_name = volume_name.data(),
+      .extent = {
+          .disk_number = physical.DiskNumber,
+          .offset_bytes = static_cast<std::uint64_t>(physical.StartingOffset.QuadPart),
+          .length_bytes = static_cast<std::uint64_t>(physical.ExtentLength.QuadPart),
+      },
+  });
+}
+
+Result<std::uint32_t> query_single_disk_number_for_local_path(
+    const std::wstring& candidate_path) {
+  auto backing = query_single_volume_backing_for_local_path(candidate_path);
+  if (!backing) {
+    return Result<std::uint32_t>::failure(backing.error());
+  }
+  return Result<std::uint32_t>::success(backing.value().extent.disk_number);
 }
 
 Result<std::vector<VolumeBitmapBinding>>

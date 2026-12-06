@@ -100,6 +100,14 @@ struct UefiTargetRecoveryScratchPlan final {
 build_uefi_target_recovery_scratch_plan(std::span<const std::byte> snapshot,
     const UefiTargetRecoveryScratchRequest& request);
 
+// Read-only comparison of the fresh private-image BCD with its edited copy.
+// Only the three reviewed Windows paths may change. The boot workspace is
+// identified by its own GPT role; it need not be the eventual system partition.
+// Neither LOG replay nor a running OS, target ownership or bootability is proved.
+[[nodiscard]] clonecore::Status validate_uefi_private_boot_path_normalization(
+    std::span<const std::byte> generated, std::span<const std::byte> normalized,
+    const BcdGptPartitionReference& windows, const BcdGptPartitionReference& workspace);
+
 struct UefiPrivateTemplateRequest final {
   BcdGptPartitionReference target_windows;
   BcdGptPartitionReference target_esp;

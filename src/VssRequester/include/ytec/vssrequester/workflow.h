@@ -57,11 +57,10 @@ struct SnapshotCopyContext final {
   // Separate from the no-argument generation check: self-consistency alone
   // cannot detect a coordinated replacement of these public value records.
   std::function<clonecore::Status(const SnapshotCopyContext&)> revalidate_asr_evidence;
-  // Empty in the shipping backend. The isolated synthetic VM route may supply
-  // a one-use, callback-scoped retained ESP/BCD pair after its own ASR and
-  // physical-source capture checks. This field alone grants no write authority.
+  // Present only for a requested system ESP capture. The one-use delivery
+  // is bound to this requester's live ASR evidence and callback thread.
   CallbackEspDeliveryFactory acquire_owned_esp;
-  // Empty in the shipping backend. These values require the owning delivery
+  // These values require the owning delivery
   // and independent held NTFS files to establish any GPT/WinRE coherence.
   std::optional<EspNtfsEvidence> owned_esp_ntfs_evidence;
 };
@@ -69,6 +68,7 @@ struct SnapshotCopyContext final {
 struct WorkflowRequest final {
   bool administrator{};
   std::vector<VolumeRequest> volumes;
+  bool capture_system_esp{};
 };
 
 struct WorkflowReport final {

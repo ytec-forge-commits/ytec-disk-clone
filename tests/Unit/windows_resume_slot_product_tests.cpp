@@ -442,6 +442,134 @@ void admission_plan_is_bounded_and_binds_real_output() {
       "A control-bearing output backing identity must fail before hashing");
 }
 
+void checkpoint_storage_requires_independent_physical_disks() {
+  using namespace ytec;
+  const auto source = make_disk(4U, L"SOURCE");
+  const auto target = make_disk(9U, L"TARGET");
+  const auto storage = make_disk(12U, L"STORAGE");
+  const std::array protected_disks{source, target};
+  diskmodel::InventoryReport baseline;
+  for (const auto& id : {source, target, storage}) {
+    diskmodel::DiskInfo disk{};
+    disk.disk_number = id.disk_number;
+    disk.device_instance_id = id.device_instance_id;
+    disk.model = id.model;
+    disk.size_bytes = id.size_bytes;
+    disk.logical_sector_size = id.logical_sector_size;
+    disk.serial_suffix = id.serial_suffix;
+    baseline.disks.push_back(disk);
+  }
+  const windowsapp::StartupDataBackingObservation path{
+      .application_directory = L"X:\\App", .data_directory = L"X:\\App\\data",
+      .disk_number = storage.disk_number, .data_directory_exists = true,
+      .volume_name = L"SyntheticVolume-A",
+      .extent_offset_bytes = 1024U * 1024U,
+      .extent_length_bytes = 32U * 1024U * 1024U,
+  };
+  const auto independent = [&](const auto& after, const auto& final_path) {
+    return windowsapp::has_independent_resume_slot_backing(
+        protected_disks, storage, path, baseline, final_path, after);
+  };
+  check(independent(baseline, path), "Three reviewed physical disks must qualify");
+
+  auto changed = baseline;
+  changed.disks.push_back(changed.disks.front());
+  check(!independent(changed, path), "Duplicate source must fail on second enumeration");
+  changed = baseline;
+  changed.disks.push_back(changed.disks.back());
+  changed.disks.back().disk_number++;
+  check(!independent(changed, path), "Duplicate storage identity on another number");
+  changed = baseline;
+  changed.disks.front().device_instance_id = storage.device_instance_id;
+  check(!independent(changed, path), "Source replacement must fail");
+  changed = baseline;
+  changed.disks.back().serial_suffix = "REPLACED";
+  check(!independent(changed, path), "A reused storage disk number must fail");
+  changed = baseline;
+  changed.disks[1].disk_number++;
+  check(!independent(changed, path), "Target number changed during the probe");
+  changed = baseline;
+  changed.disks.pop_back();
+  check(!independent(changed, path), "Missing storage must fail");
+  changed = baseline;
+  changed.disks.erase(changed.disks.begin());
+  check(!independent(changed, path), "Missing source must fail");
+  changed = baseline;
+  changed.disks[1].device_instance_id.clear();
+  changed.disks[1].serial_suffix.clear();
+  check(!independent(changed, path), "Unidentifiable target must fail");
+  changed = baseline;
+  changed.disks[1].is_system_disk = true;
+  check(!independent(changed, path), "Changed system role must fail");
+  changed = baseline;
+  changed.issues.emplace_back();
+  check(!independent(changed, path), "Incomplete enumeration must fail");
+
+  auto other_path = path;
+  other_path.disk_number = target.disk_number;
+  check(!windowsapp::has_independent_resume_slot_backing(
+      protected_disks, target, other_path, baseline, other_path, baseline),
+      "A separate partition on the target cannot hold recovery evidence");
+  other_path.disk_number = source.disk_number;
+  check(!windowsapp::has_independent_resume_slot_backing(
+      protected_disks, source, other_path, baseline, other_path, baseline),
+      "A separate partition on the source cannot hold recovery evidence");
+  other_path = path;
+  other_path.data_directory_exists = false;
+  check(!independent(baseline, other_path), "An absent data directory must fail");
+
+  other_path = path;
+  other_path.volume_name = L"SyntheticVolume-B";
+  check(!independent(baseline, other_path), "Remount on the same disk must fail");
+  other_path = path;
+  other_path.extent_offset_bytes++;
+  check(!independent(baseline, other_path), "Changed extent on the same volume must fail");
+  other_path = path;
+  other_path.extent_length_bytes = storage.size_bytes;
+  check(!windowsapp::has_independent_resume_slot_backing(
+      protected_disks, storage, other_path, baseline, other_path, baseline),
+      "The volume extent must fit the reviewed storage");
+  other_path = path;
+  other_path.disk_number = source.disk_number;
+  check(!windowsapp::has_independent_resume_slot_backing(
+      protected_disks, storage, other_path, baseline, other_path, baseline),
+      "An unchanged path must map to the reviewed storage");
+
+  changed = baseline;
+  auto alias = changed.disks.front();
+  alias.disk_number = 30U;
+  alias.model = L"Another descriptor";
+  alias.serial_suffix = "OTHER";
+  alias.device_instance_id = L"synthetic\\source";
+  changed.disks.push_back(alias);
+  check(!independent(changed, path), "PnP aliases are case insensitive");
+  alias.device_instance_id = L"SYNTHETIC\\OTHER";
+  alias.disk_number = target.disk_number;
+  changed.disks.back() = alias;
+  check(!independent(changed, path), "Disk number collisions with another row must fail");
+  alias = changed.disks[1];
+  alias.disk_number = 31U;
+  alias.device_instance_id = L"SYNTHETIC\\OTHER";
+  changed.disks.back() = alias;
+  check(!independent(changed, path), "Ambiguous truncated serial and geometry must fail");
+  check(!windowsapp::has_independent_resume_slot_backing(
+      protected_disks, storage, path, changed, path, baseline),
+      "Ambiguity in the first enumeration must also fail");
+
+  auto reviewed = protected_disks;
+  reviewed[0].disk_number = 80U;
+  reviewed[1].disk_number = 81U;
+  auto former_storage = storage;
+  former_storage.disk_number = 82U;
+  check(windowsapp::has_independent_resume_slot_backing(
+      reviewed, former_storage, path, baseline, path, baseline),
+      "Disk numbers can be reassigned before the first observation");
+  reviewed[1] = reviewed[0];
+  check(!windowsapp::has_independent_resume_slot_backing(
+      reviewed, former_storage, path, baseline, path, baseline),
+      "Both protected roles cannot be the same physical device");
+}
+
 void global_admission_freshly_blocks_active_unknown_corrupt_and_orphan_state() {
   {
     MockResumeSlotPlatform platform;
@@ -533,6 +661,7 @@ void startup_view_never_offers_fake_resume_and_discard_is_exact_bound() {
 
 int main() {
   try {
+    checkpoint_storage_requires_independent_physical_disks();
     admission_plan_is_bounded_and_binds_real_output();
     global_admission_freshly_blocks_active_unknown_corrupt_and_orphan_state();
     startup_view_never_offers_fake_resume_and_discard_is_exact_bound();
