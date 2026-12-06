@@ -2210,6 +2210,22 @@ void test_gpt_esp_vss_registration_coherence_refuses_cross_epoch_and_drift() {
   check(distinct && distinct.value().registration_binding.recovery_partition==
       BcdPartitionReference{recovery_ref},
       "Distinct GPT Windows and recovery partitions must retain exact BCD references");
+  auto dual=separate;
+  auto dual_evidence=separate_evidence;
+  dual.recovery_xml=evidence.content.files[0];
+  dual_evidence.content.recovery_xml=dual.recovery_xml;
+  CloneSourceRecoveryXml recovery_copy{held[0],{xml_bytes.begin(),xml_bytes.end()}};
+  const auto bind_dual=[&](const CloneSourceRecoveryXml* copy){
+    return bind_clone_source_gpt_snapshot_evidence(dual,dual_evidence,separate_held,
+        std::as_bytes(std::span(separate_xml)),std::as_bytes(std::span(separate_bcd)),copy);
+  };
+  check(bind_dual(&recovery_copy).has_value() && !bind_dual(nullptr),
+      "Separate Recovery XML bytes and digest must be retained when the requester observed them");
+  recovery_copy.bytes[0]^=std::byte{1};
+  check(!bind_dual(&recovery_copy),"Reject substituted equal-length Recovery XML");
+  recovery_copy.bytes[0]^=std::byte{1};
+  dual_evidence.content.recovery_xml.reset();
+  check(!bind_dual(&recovery_copy),"Reject a receipt that drops observed Recovery XML");
   separate_elements[11].bytes=plain;
   TemporaryBcdHive wrong_sdi_hive(false);
   write_bcd_graph(wrong_sdi_hive,separate_elements,separate_binding);
@@ -3543,6 +3559,13 @@ void test_prepared_uefi_stage_requires_boot_manager_default_and_path() {
     copied_inputs[i].identity.length=same_set.files[i].length;
     copied_inputs[i].sha256=same_set.files[i].sha256;
   }
+  // SHA-256 of the exact UTF-8 XML fixture above, without a trailing newline.
+  constexpr std::array<unsigned char,32> xml_hash{
+      0x51,0x99,0x3d,0x6a,0x55,0x5f,0xcc,0x77,0x2c,0x59,0x1d,0xbe,0xd9,0xe9,0xf0,0x66,
+      0x54,0x29,0x73,0x10,0x20,0x57,0xcc,0x54,0x83,0x69,0x7d,0x8f,0xf0,0xee,0x7e,0xda};
+  std::transform(xml_hash.begin(),xml_hash.end(),same_set.files[0].sha256.begin(),
+      [](unsigned char value){return std::byte{value};});
+  copied_inputs[0].sha256=same_set.files[0].sha256;
   const auto bcd_bytes=bcd_graph_read_file(hive.path());
   const auto prepare_pair=[&](const CloneSourceWinReSnapshotContent& source,
       std::wstring_view active_set,const std::array<WinReMetadataFile,3>& inputs,
@@ -3566,6 +3589,14 @@ void test_prepared_uefi_stage_requires_boot_manager_default_and_path() {
   auto changed_xml=prepared_xml;changed_xml.push_back(' ');
   check(!prepare_pair(same_set,same_set.snapshot_set_id,copied_inputs,
       changed_xml,target),"Changed target XML must refuse");
+  auto replaced_xml=prepared_xml;
+  replaced_xml.replace(replaced_xml.find("version='2.0'"),13U,"version=\"2.0\"");
+  check(replaced_xml.size()==prepared_xml.size()&&pair_bound(replaced_xml,target),
+      "Replacement XML is structurally valid and has the original length");
+  check(!prepare_uefi_bcd_xml_same_snapshot(
+      std::as_bytes(std::span(bcd_bytes)),plan,target,same_set,same_set.snapshot_set_id,
+      std::as_bytes(std::span(replaced_xml)),std::as_bytes(std::span(replaced_xml)),
+      copied_inputs),"Equal XML buffers must still match the held snapshot digest");
   auto foreign_pair_target=target;foreign_pair_target.disk_guid[0]^=std::byte{1};
   check(!prepare_pair(same_set,same_set.snapshot_set_id,copied_inputs,
       prepared_xml,foreign_pair_target),"Foreign GPT target must refuse");
@@ -3645,6 +3676,93 @@ void test_prepared_uefi_stage_requires_boot_manager_default_and_path() {
   hive.write_element(bootmgr,L"12000002",REG_SZ,bcd_graph_text(L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
   hive.write_object_type(bootmgr,REG_DWORD,{3U,0U,0x20U,0x10U});
   check(!validate(),"A loader object must not impersonate the Boot Manager role");
+
+  // Switch only the two ramdisk parents and SDI device to a dedicated
+  // target partition. Source XML still names the original offset.
+  hive.write_object_type(bootmgr,REG_DWORD,{2U,0U,0x10U,0x10U});
+  auto recovery=gpt;
+  recovery.partition_guid[0]^=std::byte{4};
+  auto dedicated=target;
+  dedicated.partitions[2]={recovery.partition_guid,10ULL<<30U,1ULL<<30U};
+  auto dedicated_plan=plan;
+  dedicated_plan.binding.recovery_partition=recovery;
+  auto recovery_ram=ram;
+  recovery_ram[84U]^=4U;
+  for(auto index:{6U,7U})
+    hive.write_element(elements[index].object,elements[index].id,REG_BINARY,recovery_ram);
+  auto recovery_device=plain;
+  recovery_device[32U]^=4U;
+  hive.write_element(elements[11].object,elements[11].id,REG_BINARY,recovery_device);
+  const auto dual_bcd=bcd_graph_read_file(hive.path());
+  const auto graph=std::as_bytes(std::span(dual_bcd));
+  check(validate_prepared_uefi_bcd_target_binding(graph,dedicated_plan,dedicated).has_value(),
+      "Dual XML fixture requires a coherent three-partition target BCD");
+  std::string recovery_text=prepared_xml;
+  recovery_text.insert(recovery_text.find("</WindowsRE>"),"<RecoveryOptions marker='recovery-only'/>");
+  const auto recovery_bytes=std::as_bytes(std::span(recovery_text));
+  CloneSourceRecoveryXml recovery_source;
+  recovery_source.bytes.assign(recovery_bytes.begin(),recovery_bytes.end());
+  recovery_source.file.identity.length=recovery_text.size();
+  constexpr std::array<unsigned char,32> recovery_digest{
+      0x0a,0x05,0xd2,0xc6,0xbf,0xb5,0xb5,0x54,0x51,0xc7,0x32,0x2f,0x52,0xf5,0x7f,0x8a,
+      0x1b,0xf2,0x6c,0x65,0x53,0x70,0x51,0x77,0x5d,0xfd,0xe8,0xb5,0x30,0x01,0xa5,0x58};
+  std::transform(recovery_digest.begin(),recovery_digest.end(),recovery_source.file.sha256.begin(),
+      [](unsigned char b){return std::byte{b};});
+  auto dual_set=same_set;
+  dual_set.recovery_xml=CloneWinReFileContent{recovery_text.size(),recovery_source.file.sha256};
+  const auto prepare_dual=[&](const CloneSourceWinReSnapshotContent& evidence,
+      const CloneSourceRecoveryXml* source,const CloneSourceRecoveryXml* copied,
+      std::wstring_view epoch){
+    return prepare_uefi_bcd_xml_documents(graph,dedicated_plan,dedicated,evidence,epoch,
+        std::as_bytes(std::span(prepared_xml)),std::as_bytes(std::span(prepared_xml)),
+        copied_inputs,source,copied);};
+  auto replacement=prepare_dual(dual_set,&recovery_source,&recovery_source,same_set.snapshot_set_id);
+  check(replacement&&replacement.value().recovery_xml,
+      "Both same-set XML documents must be prepared together");
+  const auto has_marker=[](const std::vector<std::byte>& bytes){
+    return std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()).find(
+        "recovery-only")!=std::string_view::npos;};
+  for(const auto* document:{&replacement.value().windows_xml,&*replacement.value().recovery_xml}){
+    const auto fields=inspect_winre_xml_binding(*document);
+    check(fields&&fields.value().partition_offset==(10ULL<<30U)&&
+        validate_prepared_uefi_bcd_xml_target_binding(graph,*document,dedicated_plan,dedicated),
+        "Both XML documents must register the new recovery extent in the same BCD graph");
+  }
+  check(!has_marker(replacement.value().windows_xml)&&has_marker(*replacement.value().recovery_xml),
+      "Recovery-specific XML settings must survive only in the Recovery document");
+  auto substituted=recovery_source;
+  substituted.bytes[recovery_text.find("recovery-only")]^=std::byte{1};
+  check(!prepare_dual(dual_set,&recovery_source,&substituted,same_set.snapshot_set_id)&&
+      !prepare_dual(dual_set,&substituted,&substituted,same_set.snapshot_set_id),
+      "Same-length target or paired substitutions cannot use the held Recovery digest");
+  check(!prepare_dual(dual_set,&recovery_source,nullptr,same_set.snapshot_set_id)&&
+      !prepare_dual(dual_set,nullptr,&recovery_source,same_set.snapshot_set_id)&&
+      !prepare_dual(same_set,nullptr,&recovery_source,same_set.snapshot_set_id),
+      "Missing or unexpected Recovery documents must refuse before staging");
+  check(!prepare_dual(dual_set,&recovery_source,&recovery_source,
+      L"{da5c0012-1111-4111-8111-111111111111}"),
+      "Two matching copies cannot authorize a different VSS generation");
+  check(!prepare_uefi_bcd_xml_documents(std::as_bytes(std::span(bcd_bytes)),plan,target,
+      dual_set,same_set.snapshot_set_id,std::as_bytes(std::span(prepared_xml)),
+      std::as_bytes(std::span(prepared_xml)),copied_inputs,&recovery_source,&recovery_source),
+      "A second XML cannot be registered against a Windows-hosted recovery role");
+  check(!prepare_pair(dual_set,same_set.snapshot_set_id,copied_inputs,prepared_xml,target),
+      "The single-document API cannot drop a second registration");
+  auto foreign_registration=recovery_source;
+  auto foreign_text=recovery_text;
+  foreign_text.replace(foreign_text.find("536870912"),9U,"536871424");
+  const auto foreign_bytes=std::as_bytes(std::span(foreign_text));
+  foreign_registration.bytes.assign(foreign_bytes.begin(),foreign_bytes.end());
+  constexpr std::array<unsigned char,32> foreign_digest{
+      0x91,0x75,0xb2,0xab,0x44,0x79,0x93,0x29,0xa8,0x3a,0xcb,0xa8,0xb0,0xc6,0xa4,0x7d,
+      0x1f,0xe1,0xef,0x1d,0x85,0xb3,0x3b,0x32,0x1b,0xc5,0xd8,0xda,0x5c,0x9e,0x9f,0x52};
+  std::transform(foreign_digest.begin(),foreign_digest.end(),foreign_registration.file.sha256.begin(),
+      [](unsigned char b){return std::byte{b};});
+  auto foreign_set=dual_set;
+  foreign_set.recovery_xml->sha256=foreign_registration.file.sha256;
+  check(!prepare_dual(foreign_set,&foreign_registration,&foreign_registration,same_set.snapshot_set_id),
+      "Even authentic Recovery XML must agree on the original recovery registration");
+
 }
 
 void test_source_bcd_inspection_selects_one_registered_enabled_graph() {

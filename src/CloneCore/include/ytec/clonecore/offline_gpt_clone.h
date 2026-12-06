@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ytec::clonecore {
@@ -139,6 +140,19 @@ classify_basic_data_file_system(
     const ITargetDiskWriter& target,
     INtfsUsedRangeProvider& used_range_provider,
     IGuidGenerator& guid_generator);
+
+// Called once, after read-only planning and before the first target write.
+// The caller revalidates its live source and reviewed destination here. It
+// retains ownership of the returned writer until the synchronous call ends.
+using PlannedGptTargetOpener =
+    std::function<Result<ITargetDiskWriter*>(const GptDisk& planned_target)>;
+
+[[nodiscard]] Result<OfflineGptCloneReport> execute_gpt_clone_with_target_opener(
+    const OfflineGptCloneRequest& request,
+    const ISourceDiskReader& source,
+    INtfsUsedRangeProvider& used_range_provider,
+    IGuidGenerator& guid_generator,
+    const PlannedGptTargetOpener& open_target);
 
 [[nodiscard]] Result<OfflineGptCloneReport> execute_offline_gpt_clone(
     const OfflineGptCloneRequest& request,

@@ -22,10 +22,17 @@ bool has_secondary_identifier(const StableDiskIdentity& identity) {
   return !identity.serial_suffix.empty() || !identity.device_instance_id.empty();
 }
 
-bool same_device(const StableDiskIdentity& left, const StableDiskIdentity& right) {
+}  // namespace
+
+bool disk_identities_may_alias(
+    const StableDiskIdentity& left, const StableDiskIdentity& right) noexcept {
   if (left.disk_number == right.disk_number) return true;
   if (!left.device_instance_id.empty() &&
-      left.device_instance_id == right.device_instance_id) return true;
+      !right.device_instance_id.empty() &&
+      CompareStringOrdinal(left.device_instance_id.c_str(), -1,
+                           right.device_instance_id.c_str(), -1, TRUE) == CSTR_EQUAL) {
+    return true;
+  }
   if (!left.serial_suffix.empty() && !right.serial_suffix.empty() &&
       left.serial_suffix == right.serial_suffix && left.model == right.model) {
     // Only eight printable serial characters are retained. Distinct devices
@@ -38,8 +45,6 @@ bool same_device(const StableDiskIdentity& left, const StableDiskIdentity& right
   }
   return false;
 }
-
-}  // namespace
 
 std::wstring make_target_confirmation_token(
     const StableDiskIdentity&) {
@@ -92,7 +97,7 @@ Status validate_clone_selection(
   if (!target_status) {
     return target_status;
   }
-  if (same_device(observed_source, observed_target)) {
+  if (disk_identities_may_alias(observed_source, observed_target)) {
     return failure(
         ErrorCode::identity_mismatch,
         ERROR_INVALID_DRIVE,

@@ -1,12 +1,14 @@
 #include "ytec/windowsapp/online_direct_clone_operation.h"
 
 #include "ytec/imageformat/sha256.h"
+#include "ytec/windowsapp/resume_slot_product.h"
 #include "ytec/imageformat/tsumugi_physical_restore.h"
 
 #include <Windows.h>
 #include <objbase.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -371,8 +373,10 @@ execute_online_direct_clone_operation(
       .execute =
           [&](const operationcore::OperationPlan& current,
               const clonecore::DiskOperationCallbacks&) {
-            auto cloned = execute_online_direct_clone(
-                request.clone, dependencies);
+            auto cloned = execute_online_direct_clone(request.clone, dependencies, [&] {
+              const std::array protected_disks{request.clone.expected_source, request.clone.expected_target};
+              return guard_current_windows_operation_start(current, protected_disks);
+            });
             if (!cloned) {
               return clonecore::Result<
                   operationcore::ExecutionEvidence>::failure(

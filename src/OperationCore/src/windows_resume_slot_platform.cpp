@@ -1406,6 +1406,7 @@ clonecore::Status mark_delete_pending(
 }
 
 struct StagedSlot final {
+  clonecore::UniqueHandle handle;
   FileObservation file;
   Sha256Digest envelope_hash{};
 };
@@ -1505,18 +1506,22 @@ clonecore::Result<StagedSlot> write_verified_stage(
               L"CREATE_NEWしたstageのFile IDが変化しました")
         : final.error());
   }
-  const StagedSlot result{
+  return clonecore::Result<StagedSlot>::success({
+      .handle = std::move(stage),
       .file = final.value(),
       .envelope_hash = parsed.value().envelope_hash,
-  };
-  stage.reset();
-  return clonecore::Result<StagedSlot>::success(result);
+  });
 }
 
 void discard_exact_stage(
     const std::wstring& stage_path,
     const StagedSlot& expected) noexcept {
   try {
+    if (expected.handle) {
+      static_cast<void>(mark_delete_pending(
+          expected.handle.get(), true, L"Resume Slot exact stage cleanup"));
+      return;
+    }
     clonecore::UniqueHandle stage(CreateFileW(
         extended_path(stage_path).c_str(),
         GENERIC_READ | DELETE,
@@ -1775,7 +1780,7 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
     if (!stage) {
       return clonecore::Status::failure(stage.error());
     }
-    auto last = load_state(true);
+    auto last = load_state(true, &stage.value());
     if (!last || last.value().checkpoint ||
         (record.owned_partial &&
          (!last.value().partial ||
@@ -1794,6 +1799,7 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
                 L"checkpointまたはowned partialが直前に変化しました")
           : clonecore::Status::failure(last.error());
     }
+    stage.value().handle.reset();
     if (!MoveFileExW(
             extended_path(paths_.stage).c_str(),
             extended_path(paths_.checkpoint).c_str(),
@@ -1853,7 +1859,7 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
     if (!stage) {
       return clonecore::Status::failure(stage.error());
     }
-    auto last = load_state(true);
+    auto last = load_state(true, &stage.value());
     if (!last) {
       discard_exact_stage(paths_.stage, stage.value());
       return clonecore::Status::failure(last.error());
@@ -1873,6 +1879,7 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
                 L"checkpoint File ID、寸法、link数または時刻が変化しました")
           : last_relationship;
     }
+    stage.value().handle.reset();
     if (!ReplaceFileW(
             extended_path(paths_.checkpoint).c_str(),
             extended_path(paths_.stage).c_str(),
@@ -2151,6 +2158,10 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
       }
     }
 
+    const auto stage_clear = verify_slot_stage();
+    if (!stage_clear) {
+      return stage_clear;
+    }
     const auto checkpoint_pending = mark_delete_pending(
         checkpoint.get(), true, L"Resume Slot checkpoint delete-pending");
     if (!checkpoint_pending) {
@@ -2606,6 +2617,11 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
             L"Resume Slot image-create publish直前再識別",
             L"partial/journal/checkpointのいずれかが直前に変化しました");
       }
+      const auto stage_clear = verify_slot_stage();
+      if (!stage_clear) {
+        return clonecore::Result<PersistentPeExactImageCreateCommitReport>::failure(
+            stage_clear.error());
+      }
       const auto renamed = rename_open_handle_no_replace(
           image.get(),
           reviewed_final.value(),
@@ -2768,6 +2784,11 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
                   PersistentPeExactImageCreateCommitReport>::failure(
                   journal_after.error());
       }
+      const auto stage_clear = verify_slot_stage();
+      if (!stage_clear) {
+        return clonecore::Result<PersistentPeExactImageCreateCommitReport>::failure(
+            stage_clear.error());
+      }
       const auto pending = mark_delete_pending(
           journal.get(),
           true,
@@ -2808,6 +2829,11 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
           : clonecore::Result<
                 PersistentPeExactImageCreateCommitReport>::failure(
                 checkpoint_after.error());
+    }
+    const auto stage_clear = verify_slot_stage();
+    if (!stage_clear) {
+      return clonecore::Result<PersistentPeExactImageCreateCommitReport>::failure(
+          stage_clear.error());
     }
     const auto checkpoint_pending = mark_delete_pending(
         checkpoint.get(),
@@ -2865,6 +2891,20 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
           PersistentPeImageCreatePlatformState>::failure(
           paths_stable.error());
     }
+    auto state = read_persistent_pe_exact_image_create_state();
+    if (!state) {
+      return state;
+    }
+    const auto finished = finish_slot_observation(state.value().checkpoint);
+    if (!finished) {
+      return clonecore::Result<PersistentPeImageCreatePlatformState>::failure(
+          finished.error());
+    }
+    return state;
+  }
+
+  [[nodiscard]] clonecore::Result<PersistentPeImageCreatePlatformState>
+  read_persistent_pe_exact_image_create_state() {
     auto checkpoint = read_slot_file(paths_.checkpoint);
     if (!checkpoint) {
       return clonecore::Result<
@@ -3063,7 +3103,47 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
         PersistentPeImageCreatePlatformState>::success(std::move(result));
   }
 
-  [[nodiscard]] clonecore::Status verify_runtime_paths() const {
+  [[nodiscard]] clonecore::Status verify_slot_stage(
+      const StagedSlot* owned_stage = nullptr) const {
+    if (owned_stage) {
+      // CREATE_NEW and zero sharing pin the verified bytes until publication.
+      const auto path = verify_opened_path(
+          owned_stage->handle.get(), paths_.stage, L"Resume Slot owned stage path");
+      if (!path) {
+        return path;
+      }
+      auto file = observe_regular_single_link_file(
+          owned_stage->handle.get(), L"Resume Slot owned stage確認");
+      if (!file) {
+        return clonecore::Status::failure(file.error());
+      }
+      if (same_complete_observation(file.value(), owned_stage->file)) {
+        return clonecore::success_status();
+      }
+      return platform_failure(
+          clonecore::ErrorCode::identity_mismatch, ERROR_FILE_INVALID,
+          L"Resume Slot owned stage確認",
+          L"一時ファイルの識別が変わりました。 / The staging file no longer matches the verified file.");
+    }
+
+    if (GetFileAttributesW(extended_path(paths_.stage).c_str()) ==
+        INVALID_FILE_ATTRIBUTES) {
+      const DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND) {
+        return clonecore::success_status();
+      }
+      return clonecore::Status::failure(clonecore::make_win32_error(
+          clonecore::ErrorCode::io_failed, L"Resume Slot stage存在確認", error));
+    }
+    return platform_failure(
+        clonecore::ErrorCode::confirmation_required, ERROR_FILE_EXISTS,
+        L"Resume Slot stage存在確認",
+        L"active.checkpoint.new が残っています。中断記録を保全します。 / "
+        L"An unpublished checkpoint exists. Keep the resume files in place.");
+  }
+
+  [[nodiscard]] clonecore::Status verify_runtime_paths(
+      const StagedSlot* owned_stage = nullptr) const {
     const auto application = verify_directory_chain(
         paths_.application_directory,
         L"Resume Slot application chain再確認");
@@ -3074,9 +3154,34 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
     if (!executable) {
       return executable;
     }
-    return verify_directory_chain(
+    const auto data = verify_directory_chain(
         paths_.data_directory,
         L"Resume Slot EXE隣data chain再確認");
+    return data ? verify_slot_stage(owned_stage) : data;
+  }
+
+  [[nodiscard]] clonecore::Status finish_slot_observation(
+      const std::optional<ReadSlot>& observed,
+      const StagedSlot* owned_stage = nullptr) const {
+    // A competing publisher may have completed the rename without leaving
+    // a .new name by the time the backing and output checks have finished.
+    auto current = read_slot_file(paths_.checkpoint);
+    if (!current) {
+      return clonecore::Status::failure(current.error());
+    }
+    if (current.value().has_value() != observed.has_value() ||
+        (observed &&
+         (!same_complete_observation(observed->file, current.value()->file) ||
+          !detail::digest_equal(
+              observed->stored.envelope_hash,
+              current.value()->stored.envelope_hash)))) {
+      return platform_failure(
+          clonecore::ErrorCode::identity_mismatch, ERROR_FILE_INVALID,
+          L"Resume Slot 確認終了時の世代照合",
+          L"確認中に active.checkpoint が変更されました。 / "
+          L"The active checkpoint changed during verification.");
+    }
+    return verify_runtime_paths(owned_stage);
   }
 
   [[nodiscard]] clonecore::Status require_backing_proof(
@@ -3126,8 +3231,9 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
   }
 
   [[nodiscard]] clonecore::Result<PlatformState> load_state(
-      const bool require_source_separation) {
-    const auto before_paths = verify_runtime_paths();
+      const bool require_source_separation,
+      const StagedSlot* owned_stage = nullptr) {
+    const auto before_paths = verify_runtime_paths(owned_stage);
     if (!before_paths) {
       return clonecore::Result<PlatformState>::failure(before_paths.error());
     }
@@ -3331,9 +3437,9 @@ class WindowsResumeSlotPlatform final : public IResumeSlotPlatform {
         }
       }
     }
-    const auto after_paths = verify_runtime_paths();
-    if (!after_paths) {
-      return clonecore::Result<PlatformState>::failure(after_paths.error());
+    const auto finished = finish_slot_observation(checkpoint.value(), owned_stage);
+    if (!finished) {
+      return clonecore::Result<PlatformState>::failure(finished.error());
     }
     std::vector<ResumeFileStorageProof> owned_object_files;
     std::vector<ResumeOwnedObjectBinding> observed_owned_objects;

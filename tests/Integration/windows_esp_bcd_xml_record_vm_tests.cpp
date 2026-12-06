@@ -10,7 +10,9 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace ytec;
@@ -48,7 +50,34 @@ bootrepair::WinReMetadataFile synthetic_file(unsigned id,unsigned serial,std::ui
   file.sha256[0]=std::byte{static_cast<std::uint8_t>(id)};
   return file;
 }
-void trial(std::wstring root){
+using JournalState=bootrepair::EspBcdXmlRecordState;
+JournalState state_for(std::wstring_view name){
+  if(name==L"prepared")return JournalState::prepared;
+  if(name==L"committed")return JournalState::committed;
+  if(name==L"rolled-back")return JournalState::rolled_back;
+  throw std::runtime_error("Expected a known journal state");
+}
+std::string hex(std::span<const std::byte> bytes){
+  constexpr char digits[]="0123456789abcdef";
+  std::string result;
+  for(auto byte:bytes){
+    const auto value=std::to_integer<unsigned>(byte);
+    result+=digits[value>>4U];result+=digits[value&15U];
+  }
+  return result;
+}
+std::vector<std::byte> decode(std::wstring_view text,std::size_t width){
+  check(text.size()==2U*width,"Exact external witness size required");
+  constexpr std::wstring_view digits=L"0123456789abcdef";
+  std::vector<std::byte> bytes(width);
+  for(std::size_t i=0;i<width;++i){
+    auto high=digits.find(text[2U*i]),low=digits.find(text[2U*i+1U]);
+    check(high<16U && low<16U,"Invalid external witness digit");
+    bytes[i]=static_cast<std::byte>(16U*high+low);
+  }
+  return bytes;
+}
+void trial(std::wstring root,std::span<wchar_t*> args){
   check(GetFileAttributesW(L"C:\\Y-TEC-Test\\esp-journal-gpt-v1310-fixture.json")!=
       INVALID_FILE_ATTRIBUTES,"Owned isolated guest fixture required");
   if(root.ends_with(L"}"))root+=L"\\";
@@ -123,6 +152,62 @@ void trial(std::wstring root){
   bootrepair::WinReMetadataDirectoryBinding directory{
       root,{target->disk_number,extent.value().offset_bytes,
           extent.value().length_bytes,L"FAT32"},serial,L"EFI\\Microsoft\\Boot"};
+  const std::wstring_view mode=args[1];
+  if(mode==L"--inspect-reviewed-journal"){
+    // The previous process supplied both values. Never derive either from the ESP.
+    const auto head=decode(args[4],bootrepair::kEspBcdDualXmlRecordBytes);
+    const auto id_bytes=decode(args[5],16U);
+    std::array<std::byte,16> id{};
+    std::copy(id_bytes.begin(),id_bytes.end(),id.begin());
+    const auto pin=bootrepair::parse_esp_bcd_xml_record(head);
+    check(pin && pin.value().state==JournalState::prepared,"Original prepared witness required");
+    const auto& expected=pin.value().preparation;
+    const auto inspect=[&](const auto& reviewed,const auto& file_id,const auto& disk){
+      return bootrepair::inspect_windows_esp_bcd_xml_journal(reviewed,file_id,disk,directory,guard);
+    };
+    const auto result=inspect(expected,id,guard.expected);
+    check(result && result.value()==state_for(args[3]),"Independently inspect exact journal after exit");
+    auto foreign_id=id;foreign_id[0]^=std::byte{1};
+    check(!inspect(expected,foreign_id,guard.expected),"Foreign file ID refused");
+    auto foreign_plan=expected;
+    foreign_plan.recovery_xml.value().staged.sha256[0]^=std::byte{1};
+    check(!inspect(foreign_plan,id,guard.expected),"Other Recovery XML refused under same transaction");
+    foreign_plan=expected;foreign_plan.transaction_id[1]^=std::byte{1};
+    check(!inspect(foreign_plan,id,guard.expected),"Old operation refused");
+    auto foreign_disk=guard.expected;foreign_disk.serial_suffix+="X";
+    check(!inspect(expected,id,foreign_disk),"Replaced physical target refused");
+    std::cout<<"PASS_READ_ONLY_JOURNAL_AFTER_EXIT\n";
+    return;
+  }
+  if(mode==L"--create-reviewed-journal"){
+    const auto state=state_for(args[3]);
+    plan.transaction_id[0]=static_cast<std::byte>(0xa0U+static_cast<unsigned>(state));
+    plan.prior_bcd[1]=synthetic_file(5,serial,0);
+    plan.staged_bcd[3]=synthetic_file(6,serial,1024);
+    plan.recovery_xml=bootrepair::EspRecoveryXmlReplacement{
+        synthetic_file(7,73,512),synthetic_file(8,73,1024)};
+    auto writer=bootrepair::open_windows_esp_bcd_xml_record_store(plan,guard.expected,directory,guard);
+    check(writer && writer.value()->create_prepared(plan),"Create one fresh reviewed v2 journal");
+    const auto tx=hex(plan.transaction_id);
+    const auto path=root+L"EFI\\Microsoft\\Boot\\.ytec-esp-"+std::wstring(tx.begin(),tx.end())+
+        L"-bcd-xml.journal";
+    clonecore::UniqueHandle reader(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    check(reader && GetFileInformationByHandle(reader.get(),&info) &&
+        info.dwVolumeSerialNumber==serial,"Pin the file created by the still-held writer");
+    const std::uint64_t index=(static_cast<std::uint64_t>(info.nFileIndexHigh)<<32U)|info.nFileIndexLow;
+    check(index!=0U,"Nonzero FAT journal identity required");
+    std::array<std::byte,16> id{};std::memcpy(id.data(),&index,sizeof(index));
+    check(!bootrepair::inspect_windows_esp_bcd_xml_journal(plan,id,guard.expected,directory,guard),
+        "Independent inspection must refuse while the writer still owns the journal");
+    if(state!=JournalState::prepared)
+      check(static_cast<bool>(writer.value()->set_terminal(plan,state)),"Append exact reviewed terminal");
+    const auto head=bootrepair::serialize_esp_bcd_xml_record({plan,JournalState::prepared,false});
+    check(static_cast<bool>(head),"Encode independent original plan");
+    std::cout<<"WITNESS "<<hex(head.value())<<" "<<hex(id)<<"\n";
+    return;
+  }
   auto store=bootrepair::open_windows_esp_bcd_xml_record_store(
       plan,guard.expected,directory,guard);
   check(static_cast<bool>(store),"Fresh native FAT32 record store required");
@@ -152,8 +237,12 @@ void trial(std::wstring root){
 
 int wmain(int argc,wchar_t** argv){
   try {
-    check(argc==3 && std::wstring_view(argv[1])==L"--fresh-journal-trial",
+    check(argc>=3,"Synthetic guest trial arguments required");
+    const std::wstring_view mode=argv[1];
+    check((argc==3 && mode==L"--fresh-journal-trial") ||
+        (argc==4 && mode==L"--create-reviewed-journal") ||
+        (argc==6 && mode==L"--inspect-reviewed-journal"),
         "Only a reviewed synthetic guest trial is allowed");
-    trial(argv[2]);return 0;
+    trial(argv[2],std::span(argv,static_cast<std::size_t>(argc)));return 0;
   }catch(const std::exception& e){std::cerr<<"FAIL_FAT32_JOURNAL "<<e.what()<<'\n';return 1;}
 }

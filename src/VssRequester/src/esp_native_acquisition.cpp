@@ -8,7 +8,7 @@
 #include "esp_captured_bcd.h"
 #include "esp_loaded_bcd.h"
 #include "esp_native_files.h"
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
 #include "esp_native_ntfs.h"
 #include "esp_winre_registration.h"
 #endif
@@ -111,7 +111,7 @@ class Frame final {
  std::vector<std::byte> staged_bcd_;
  std::vector<std::byte>* retained_bcd_{};
  EspNtfsEvidence* ntfs_evidence_{};
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
  std::optional<EspNtfsEvidence> staged_ntfs_;
 #endif
  DWORD transferred_{};
@@ -423,7 +423,7 @@ class Frame final {
    fail(Code::invalid_bcd,Api::none,ERROR_INVALID_DATA);
    return false;
   }
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
   if (ntfs) {
    const auto expected_registration=ntfs->registration();
    if (!expected_registration || !ytec_ntfs::verify_esp_winre_registration(
@@ -444,7 +444,7 @@ class Frame final {
    return false;
   }
   if(result==EspLedgerResult::diagnostic_uncompared_log){
-#ifndef YTEC_VSS_ESP_ALLOW_LOCKED_LOG_DIAGNOSTIC
+#ifndef YTEC_VSS_ESP_ALLOW_KNOWN_LOCKED_LOG
    fail(Code::uncompared_log,Api::file_observation,ERROR_SHARING_VIOLATION);
    return false;
 #else
@@ -488,7 +488,7 @@ public:
       (!expected||destination.empty()||destination.size()==capture_size)&&
       (!ntfs_evidence_||ntfs)&&
       (mode==CaptureMode::single_pass||mode==CaptureMode::compare_second_pass);
-#ifndef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifndef YTEC_VSS_ESP_VERIFY_NTFS
   valid=valid&&ntfs==nullptr;
 #endif
   if(valid){
@@ -533,7 +533,7 @@ public:
      if(expected) {
       EspLoadedBcdView before(*domain_->resource(esp_memory::Category::Bcd));
       EspFileLedger ledger(*domain_->resource(esp_memory::Category::Ledger),capture_->bytes());
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
       using ytec::vssrequester::detail::EspNtfsInputs;
       using ytec::vssrequester::detail::EspNtfsStage;
       std::shared_ptr<EspNtfsInputs> held_ntfs;
@@ -550,13 +550,13 @@ public:
           capture_pass(ranges,false,completed)&&verify_disk(expected)&&
           capture_pass(ranges,true,completed)&&verify_disk(expected)&&
           verify_fat_and_bcd(*expected,source_alias,before,ledger,
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
               held_ntfs.get()
 #else
               nullptr
 #endif
           )&&verify_disk(expected);
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
       if (verified && held_ntfs) {
        const auto status=held_ntfs->revalidate();
        ntfs_inputs_=status==ERROR_SUCCESS;
@@ -585,7 +585,7 @@ public:
   }catch(...){fail(Code::allocation,Api::allocate,ERROR_NOT_ENOUGH_MEMORY);}
   finish(verified,destination);
   if(receipt_.ok&&retained_bcd_)retained_bcd_->swap(staged_bcd_);
-#ifdef YTEC_VSS_ESP_NTFS_DIAGNOSTIC
+#ifdef YTEC_VSS_ESP_VERIFY_NTFS
   if(receipt_.ok&&ntfs_evidence_&&staged_ntfs_) *ntfs_evidence_=*staged_ntfs_;
 #endif
   return {receipt_,completed,receipt_.ok?fat_files_:0,receipt_.ok?fat_directories_:0,

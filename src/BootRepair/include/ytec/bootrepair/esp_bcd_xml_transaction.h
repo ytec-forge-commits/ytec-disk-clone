@@ -6,10 +6,10 @@
 
 namespace ytec::bootrepair {
 
-enum class EspBcdXmlRole : std::uint8_t { bcd, log, log1, log2, xml };
+enum class EspBcdXmlRole : std::uint8_t { bcd, log, log1, log2, xml, recovery_xml };
 enum class EspBcdXmlPosition : std::uint8_t { live, staged, backup };
 using EspBcdXmlSnapshot =
-    std::array<std::array<std::optional<WinReMetadataFile>,3>,5>;
+    std::array<std::array<std::optional<WinReMetadataFile>,3>,6>;
 
 // Owns exact target objects throughout publication. Every observation must
 // reject foreign objects and verify held handle/content, volume, namespace and

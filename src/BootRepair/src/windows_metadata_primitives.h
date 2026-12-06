@@ -1,9 +1,13 @@
 #pragma once
 
+#include "ytec/bootrepair/clone_source_winre.h"
 #include "ytec/bootrepair/winre_metadata_transaction.h"
 #include <Windows.h>
+#include <span>
 
 namespace ytec::bootrepair::detail {
+[[nodiscard]] bool matches_snapshot_xml(
+    std::span<const std::byte> xml, const CloneWinReFileContent& evidence);
 [[nodiscard]] clonecore::Result<BcdStoreFileIdentity> metadata_file_identity(HANDLE file);
 [[nodiscard]] clonecore::Result<BcdStoreFileIdentity> metadata_file_identity_allow_empty(HANDLE file);
 [[nodiscard]] clonecore::Result<WinReMetadataFile>

@@ -177,6 +177,11 @@ make_online_direct_composite_reader(
 open_locked_file_system_volume_with_windows_apis(
     const OnlineDirectLockedVolumeOpenRequest& request);
 
+// Compare an engine-generated GPT to the online inventory before boot metadata
+// publication. The disk identity itself is checked separately by the controller.
+[[nodiscard]] bool matches_online_direct_gpt_copy_plan(
+    const clonecore::GptDisk& plan, const diskmodel::DiskInfo& observed);
+
 struct OnlineDirectCloneEngineReport final {
   std::uint64_t copied_data_bytes{};
   std::uint32_t copied_partition_count{};
@@ -196,6 +201,7 @@ struct OnlineDirectCloneEngineContext final {
   clonecore::ITargetDiskWriter* target{};
   clonecore::INtfsUsedRangeProvider* snapshot_bitmap_provider{};
   std::span<const std::uint32_t> connected_mbr_signatures;
+  clonecore::PlannedGptTargetOpener open_planned_gpt_target;
 };
 
 struct OnlineDirectCloneReport final {
@@ -312,7 +318,7 @@ using OnlineDirectSourceWinReSnapshotOpener = std::function<clonecore::Result<
 struct OnlineDirectCloneDependencies final {
   // Opt-in synthetic VM capture trial. Without the separate exact-disk copy
   // admission below, even a successful capture returns before target writes.
-  // The shipping adapter leaves this false until finalization is complete.
+  // The normal Windows adapter always leaves this trial disabled.
   bool synthetic_gpt_capture_trial{};
   // Isolated synthetic VM only. The shipping adapter never supplies this
   // callback. A trial must bind the exact reviewed source and empty target
@@ -376,7 +382,8 @@ make_online_direct_clone_windows_dependencies();
 [[nodiscard]] clonecore::Result<OnlineDirectCloneReport>
 execute_online_direct_clone(
     const OnlineDirectCloneRequest& request,
-    const OnlineDirectCloneDependencies& dependencies);
+    const OnlineDirectCloneDependencies& dependencies,
+    const std::function<clonecore::Status()>& recheck_operation_slot = {});
 
 // Product adapter. It performs no UAC request and never writes to the source.
 [[nodiscard]] clonecore::Result<OnlineDirectCloneReport>

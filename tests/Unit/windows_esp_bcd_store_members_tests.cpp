@@ -321,6 +321,23 @@ void five_role_session_rejects_before_target_io() {
             valid, input.target, bindings, guard),
         "Guard refusal must stop native file acquisition");
   check(guard.calls == 1, "Guard must run before native file I/O");
+  valid.recovery_xml = bootrepair::EspRecoveryXmlReplacement{valid.prior_xml, valid.staged_xml};
+  valid.recovery_xml->prior.identity.volume_serial_number = 73;
+  valid.recovery_xml->staged.identity.volume_serial_number = 73;
+  check(!bootrepair::open_windows_esp_bcd_xml_session(valid,input.target,bindings,guard) &&
+        guard.calls==1, "Two directory bindings must refuse a dual XML plan before I/O");
+  auto recovery=xml;
+  recovery.volume_name=L"\\\\?\\Volume{00000000-0000-0000-0000-000000000073}\\";
+  recovery.volume_serial_number=73;
+  xml.location.starting_offset=valid.target.partitions[1].offset_bytes;
+  xml.location.extent_length=valid.target.partitions[1].length_bytes;
+  xml.relative_directory=L"Windows\\System32\\Recovery";
+  std::array triple{input.directory,xml,recovery};
+  check(!bootrepair::open_windows_esp_bcd_xml_session(valid,input.target,triple,guard) &&
+        guard.calls==2,"Three exact bindings reach the synthetic guard before native I/O");
+  std::swap(triple[1],triple[2]);
+  check(!bootrepair::open_windows_esp_bcd_xml_session(valid,input.target,triple,guard) &&
+        guard.calls==2,"Swapped NTFS roles refuse before native I/O");
 }
 
 class ForeignEditedStore final : public bootrepair::IWindowsEspBcdEditedStore {

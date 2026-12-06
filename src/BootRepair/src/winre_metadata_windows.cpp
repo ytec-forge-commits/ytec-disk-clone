@@ -300,12 +300,75 @@ Result<HeldRole> duplicate_physical_role(const HeldRole& original) {
 constexpr std::array<std::uint64_t,3> recovery_input_limits{
   64ULL*1024ULL,32ULL*1024ULL*1024ULL*1024ULL,64ULL*1024ULL*1024ULL};
 constexpr std::array<std::wstring_view,3> recovery_input_names{L"ReAgent.xml",L"Winre.wim",L"boot.sdi"};
+Result<std::vector<std::byte>> read_held_xml(HANDLE file,const WinReMetadataFile& reviewed) {
+  using R=Result<std::vector<std::byte>>;
+  if(reviewed.identity.length==0U || reviewed.identity.length>recovery_input_limits[0])
+    return R::failure(rejected(ERROR_FILE_INVALID));
+  std::vector<std::byte> bytes(static_cast<std::size_t>(reviewed.identity.length));
+  LARGE_INTEGER start{};
+  DWORD count{};
+  if(!SetFilePointerEx(file,start,nullptr,FILE_BEGIN) ||
+      !ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&count,nullptr))
+    return R::failure(os_error());
+  if(count!=bytes.size() ||
+      !detail::matches_snapshot_xml(bytes,{reviewed.identity.length,reviewed.sha256}))
+    return R::failure(rejected(ERROR_CRC));
+  return R::success(std::move(bytes));
+}
 class WindowsWinReRecoveryInputs final:public IWindowsWinReRecoveryInputs {
  public:
   WindowsWinReRecoveryInputs(WindowsWinReRecoveryInputsRequest request,IWinReRegistrationTargetGuard& guard)
       :request_(std::move(request)),guard_(guard){}
   std::span<const std::byte> xml_snapshot() const noexcept override {return xml_;}
-  Status revalidate() override {
+  Status bind_partition_xml(const std::optional<CloneWinReFileContent>& evidence) {
+    auto proof=revalidate();if(!proof)return proof;
+    if(same_volume_binding(roles_[0].binding,roles_[1].binding))
+      return evidence?Status::failure(rejected(ERROR_FILE_INVALID)):clonecore::success_status();
+    if(!equal_text(roles_[1].binding.relative_directory,L"Recovery\\WindowsRE"))
+      return Status::failure(rejected(ERROR_INVALID_NAME));
+    if(!evidence){
+      if(partition_xml_)return Status::failure(rejected(ERROR_FILE_INVALID));
+      proof=verify_partition_xml_absent();
+      if(proof)partition_xml_absent_=true;
+      return proof;
+    }
+    if(partition_xml_absent_)return Status::failure(rejected(ERROR_FILE_INVALID));
+    if(!partition_xml_){
+      const DWORD share=FILE_SHARE_READ|(request_.publication_handoff?
+          FILE_SHARE_WRITE|FILE_SHARE_DELETE:0U);
+      UniqueHandle file(CreateFileW(partition_xml_path().c_str(),GENERIC_READ|SYNCHRONIZE,
+          share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+      if(!file)return Status::failure(os_error());
+      auto observed=observe_file(file.get(),recovery_input_limits[0]);
+      if(!observed)return Status::failure(observed.error());
+      if(observed.value().identity.volume_serial_number!=roles_[1].binding.volume_serial_number ||
+          std::any_of(request_.reviewed.begin(),request_.reviewed.end(),[&](const auto& other){
+            return same_object(observed.value().identity,other.identity);}))
+        return Status::failure(rejected(ERROR_FILE_INVALID));
+      if(observed.value().identity.length!=evidence->length ||
+          observed.value().sha256!=evidence->sha256)return Status::failure(rejected(ERROR_CRC));
+      auto bytes=read_held_xml(file.get(),observed.value());
+      if(!bytes)return Status::failure(bytes.error());
+      partition_xml_=CloneSourceRecoveryXml{observed.take_value(),bytes.take_value()};
+      partition_file_=std::move(file);
+    }
+    if(partition_xml_->file.identity.length!=evidence->length ||
+        partition_xml_->file.sha256!=evidence->sha256)return Status::failure(rejected(ERROR_CRC));
+    return revalidate();
+  }
+  std::wstring partition_xml_path() const {return roles_[1].parent_path+L"\\ReAgent.xml";}
+  Status verify_partition_xml_absent() const {
+    UniqueHandle found(CreateFileW(partition_xml_path().c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+    if(found)return Status::failure(rejected(ERROR_FILE_EXISTS));
+    if(GetLastError()!=ERROR_FILE_NOT_FOUND)return Status::failure(os_error());
+    return clonecore::success_status();
+  }
+  Status revalidate() override {return validate_inputs(false);}
+  // Live XML names change during publication and are then checked by the
+  // session. The original WIM/SDI and directory holds stay authoritative.
+  Status validate_inputs(bool publication_in_progress) {
     auto proof=guard_.revalidate_target();if(!proof)return proof;
     proof=verify_target(request_.target);if(!proof)return proof;
     for(const auto& role:roles_){
@@ -316,13 +379,23 @@ class WindowsWinReRecoveryInputs final:public IWindowsWinReRecoveryInputs {
         if(!proof)return proof;
       }
     }
-    for(std::size_t i=0;i<files_.size();++i){
+    for(std::size_t i=publication_in_progress?1U:0U;i<files_.size();++i){
       if(!files_[i])continue;
       auto observed=detail::metadata_file_identity(files_[i].get());if(!observed)return Status::failure(observed.error());
       auto path=final_path(files_[i].get());if(!path)return Status::failure(path.error());
       if(!equivalent_bcd_store_file_identity(observed.value(),request_.reviewed[i].identity)||
           !equal_text(path.value(),roles_[i==0U?0U:1U].parent_path+L"\\"+std::wstring(recovery_input_names[i])))
         return Status::failure(rejected(ERROR_FILE_INVALID));
+    }
+    if(partition_xml_absent_){
+      proof=verify_partition_xml_absent();if(!proof)return proof;
+    }
+    if(partition_xml_ && !publication_in_progress){
+      auto identity=detail::metadata_file_identity(partition_file_.get());
+      if(!identity)return Status::failure(identity.error());
+      auto path=final_path(partition_file_.get());if(!path)return Status::failure(path.error());
+      if(!equivalent_bcd_store_file_identity(identity.value(),partition_xml_->file.identity) ||
+          !equal_text(path.value(),partition_xml_path()))return Status::failure(rejected(ERROR_FILE_INVALID));
     }
     return guard_.revalidate_target();
   }
@@ -331,6 +404,9 @@ class WindowsWinReRecoveryInputs final:public IWindowsWinReRecoveryInputs {
   // Input handles close before their ancestor/volume holds.
   std::array<HeldRole,2> roles_;
   std::array<UniqueHandle,3> files_;
+  UniqueHandle partition_file_;
+  std::optional<CloneSourceRecoveryXml> partition_xml_;
+  bool partition_xml_absent_{};
   std::vector<std::byte> xml_;
 };
 constexpr std::array<std::wstring_view,4> esp_bcd_names{
@@ -850,7 +926,9 @@ class WindowsEspBcdXmlStagedPair final:public IWindowsEspBcdXmlStagedPair {
       IWinReRegistrationTargetGuard& guard)
       :stage_(std::move(stage)),target_(std::move(target)),source_(source),
        content_(std::move(content)),active_set_(std::move(active_set)),
-       source_guard_(std::move(source_guard)),guard_(guard){}
+       source_guard_(std::move(source_guard)),guard_(guard),
+       roots_(content_.recovery_xml?3U:2U),files_(content_.recovery_xml?6U:5U),
+       paths_(files_.size()){}
   const EspBcdXmlPreparation& preparation() const noexcept override{return plan_;}
   Status revalidate() override {
     if(!source_guard_ || !equal_text(content_.snapshot_set_id,active_set_))
@@ -860,7 +938,7 @@ class WindowsEspBcdXmlStagedPair final:public IWindowsEspBcdXmlStagedPair {
     proof=guard_.revalidate_target();if(!proof)return proof;
     proof=stage_->revalidate();if(!proof)return proof;
     proof=target_->revalidate();if(!proof)return proof;
-    proof=verify_clone_source_winre_snapshot_content(content_,source_.files());
+    proof=verify_held_clone_source_winre_snapshot_content(content_,source_);
     if(!proof)return proof;
     proof=validate_esp_bcd_xml_preparation(plan_);if(!proof)return proof;
     for(std::size_t i=0;i<roots_.size();++i){
@@ -877,7 +955,7 @@ class WindowsEspBcdXmlStagedPair final:public IWindowsEspBcdXmlStagedPair {
     for(std::size_t i=0;i<files_.size();++i){
       if(!files_[i])return Status::failure(rejected(ERROR_FILE_INVALID));
       const auto expected=i<4U?plan_.staged_bcd[i]:
-          std::optional<WinReMetadataFile>(plan_.staged_xml);
+          std::optional<WinReMetadataFile>(i==4U?plan_.staged_xml:plan_.recovery_xml->staged);
       if(!expected)return Status::failure(rejected(ERROR_FILE_INVALID));
       auto observed=i<4U?observe_esp_bcd_member(files_[i].get(),i):
           observe_file(files_[i].get(),256U*1024U);
@@ -894,7 +972,7 @@ class WindowsEspBcdXmlStagedPair final:public IWindowsEspBcdXmlStagedPair {
       if(!readback || !same_file(readback.value(),*expected))
         return Status::failure(rejected(ERROR_CRC));
       const auto names=esp_bcd_xml_names(plan_,i);
-      const auto backup=roots_[i<4U?0U:1U].parent_path+L"\\"+names[2];
+      const auto backup=roots_[i<4U?0U:i-3U].parent_path+L"\\"+names[2];
       if(GetFileAttributesW(backup.c_str())!=INVALID_FILE_ATTRIBUTES ||
           GetLastError()!=ERROR_FILE_NOT_FOUND)
         return Status::failure(rejected(ERROR_FILE_EXISTS));
@@ -912,10 +990,9 @@ class WindowsEspBcdXmlStagedPair final:public IWindowsEspBcdXmlStagedPair {
   CloneSourceSnapshotGuard source_guard_;
   IWinReRegistrationTargetGuard& guard_;
   EspBcdXmlPreparation plan_;
-  std::array<HeldRole,2> roots_;
-  std::array<UniqueHandle,5> files_;
-  std::array<std::wstring,5> paths_;
-  std::vector<std::byte> xml_;
+  std::vector<HeldRole> roots_;
+  std::vector<UniqueHandle> files_;
+  std::vector<std::wstring> paths_;
 };
 
 class SourceBoundEspBcdXmlGuard final:public IWinReRegistrationTargetGuard {
@@ -923,18 +1000,18 @@ class SourceBoundEspBcdXmlGuard final:public IWinReRegistrationTargetGuard {
   SourceBoundEspBcdXmlGuard(ICloneSourceWinReSnapshot& source,
       CloneSourceWinReSnapshotContent content,std::wstring active_set,
       CloneSourceSnapshotGuard source_guard,
-      IWinReRegistrationTargetGuard& target_guard)
+      WindowsWinReRecoveryInputs& inputs)
       :source_(source),content_(std::move(content)),
        active_set_(std::move(active_set)),source_guard_(std::move(source_guard)),
-       target_guard_(target_guard){}
+       inputs_(inputs){}
   Status revalidate_target() override {
     if(!source_guard_ || !equal_text(content_.snapshot_set_id,active_set_))
       return Status::failure(rejected(ERROR_INVALID_STATE));
     auto proof=source_guard_();if(!proof)return proof;
     proof=source_.revalidate();if(!proof)return proof;
-    proof=verify_clone_source_winre_snapshot_content(content_,source_.files());
+    proof=verify_held_clone_source_winre_snapshot_content(content_,source_);
     if(!proof)return proof;
-    proof=target_guard_.revalidate_target();if(!proof)return proof;
+    proof=inputs_.validate_inputs(true);if(!proof)return proof;
     return source_guard_();
   }
  private:
@@ -942,7 +1019,7 @@ class SourceBoundEspBcdXmlGuard final:public IWinReRegistrationTargetGuard {
   CloneSourceWinReSnapshotContent content_;
   std::wstring active_set_;
   CloneSourceSnapshotGuard source_guard_;
-  IWinReRegistrationTargetGuard& target_guard_;
+  WindowsWinReRecoveryInputs& inputs_;
 };
 
 class WindowsEspBcdXmlOwnedPublication final:
@@ -951,16 +1028,16 @@ class WindowsEspBcdXmlOwnedPublication final:
   WindowsEspBcdXmlOwnedPublication(ICloneSourceWinReSnapshot& source,
       CloneSourceWinReSnapshotContent content,std::wstring active_set,
       CloneSourceSnapshotGuard source_guard,
-      IWinReRegistrationTargetGuard& target_guard,EspBcdXmlPreparation plan)
+      WindowsWinReRecoveryInputs& inputs,EspBcdXmlPreparation plan)
       :guard_(source,std::move(content),std::move(active_set),
-           std::move(source_guard),target_guard),plan_(std::move(plan)){}
+           std::move(source_guard),inputs),plan_(std::move(plan)){}
   Status revalidate() override {
     if(!session_ || !record_)return Status::failure(rejected(ERROR_INVALID_STATE));
     auto proof=guard_.revalidate_target();if(!proof)return proof;
     if(!used_ && staged_){
       auto* input=dynamic_cast<WindowsEspBcdXmlStagedPair*>(staged_.get());
       if(!input)return Status::failure(rejected(ERROR_INVALID_STATE));
-      // The session now exclusively observes the five live/staged names.
+      // The session now exclusively observes the live/staged names.
       // Revalidate only the retained source and recovery-input chain here;
       // the old stage's temporary name lookups conflict with exclusive holds.
       proof=input->stage_->revalidate();if(!proof)return proof;
@@ -992,7 +1069,7 @@ class WindowsEspBcdXmlRecordStore final:public IEspBcdXmlRecordStore {
       clonecore::StableDiskIdentity target,HeldRole role,
       IWinReRegistrationTargetGuard& guard,EspBcdXmlRecordBytes prepared)
       :plan_(std::move(plan)),target_(std::move(target)),role_(std::move(role)),
-       guard_(guard),prepared_(prepared) {
+       guard_(guard),prepared_(std::move(prepared)) {
     static constexpr wchar_t hex[]=L"0123456789abcdef";
     std::wstring suffix; suffix.reserve(32U);
     for(const auto byte:plan_.transaction_id){const auto n=std::to_integer<unsigned>(byte);
@@ -1033,32 +1110,22 @@ class WindowsEspBcdXmlRecordStore final:public IEspBcdXmlRecordStore {
     proof=revalidate();if(!proof)return R::failure(proof.error());
     if(!FlushFileBuffers(role_.volume.get()))return R::failure(os_error());
     proof=revalidate();if(!proof)return R::failure(proof.error());
-    UniqueHandle reader(CreateFileW(path_.c_str(),GENERIC_READ,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
-    if(!reader)return R::failure(os_error());
-    proof=verify_journal(reader.get());if(!proof)return R::failure(proof.error());
-    auto before=fat32_file_identity(reader.get());if(!before)return R::failure(before.error());
-    const auto length=before.value().length;
-    if(length!=kEspBcdXmlRecordBytes && length!=2U*kEspBcdXmlRecordBytes)
-      return R::failure(rejected(ERROR_FILE_INVALID));
-    std::array<std::byte,2U*kEspBcdXmlRecordBytes+1U> bytes{};DWORD n{};
-    if(!ReadFile(reader.get(),bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr))
-      return R::failure(os_error());
-    auto after=fat32_file_identity(reader.get());if(!after)return R::failure(after.error());
-    if(n!=length || !equivalent_bcd_store_file_identity(before.value(),after.value()))
-      return R::failure(rejected(ERROR_FILE_INVALID));
-    auto parsed=parse_esp_bcd_xml_journal(std::span(bytes).first(n));
+    auto parsed=read_matching_journal(created_->file_id,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);
     if(!parsed)return R::failure(parsed.error());
     const auto state=parsed.value().state;
-    if(!same_plan(parsed.value().preparation)||
-        (state!=EspBcdXmlRecordState::prepared && intended_!=state) ||
+    if((state!=EspBcdXmlRecordState::prepared && intended_!=state) ||
         (proven_ && *proven_!=state))return R::failure(rejected(ERROR_FILE_INVALID));
-    proof=verify_journal(journal_.get());if(!proof)return R::failure(proof.error());
-    proof=revalidate();if(!proof)return R::failure(proof.error());
     if(state!=EspBcdXmlRecordState::prepared)proven_=state;
     parsed.value().durability_verified=true;
     return R::success(parsed.take_value());
+  }
+  Result<EspBcdXmlRecordState> inspect_closed(const std::array<std::byte,16>& recorded_id) {
+    using R=Result<EspBcdXmlRecordState>;
+    auto proof=revalidate();if(!proof)return R::failure(proof.error());
+    // Exclude writers and replacement throughout the independent read.
+    auto parsed=read_matching_journal(recorded_id,FILE_SHARE_READ);
+    if(!parsed)return R::failure(parsed.error());
+    return R::success(parsed.value().state);
   }
   Status set_terminal(const EspBcdXmlPreparation& plan,EspBcdXmlRecordState state) override {
     if(!same_plan(plan)||(state!=EspBcdXmlRecordState::committed &&
@@ -1072,7 +1139,7 @@ class WindowsEspBcdXmlRecordStore final:public IEspBcdXmlRecordStore {
     auto encoded=serialize_esp_bcd_xml_record({plan,state,false});
     if(!encoded)return Status::failure(encoded.error());
     intended_=state;
-    auto written=append(encoded.value(),kEspBcdXmlRecordBytes);
+    auto written=append(encoded.value(),prepared_.size());
     if(!written)return written;
     auto verified=read();if(!verified)return Status::failure(verified.error());
     return verified.value() && verified.value()->state==state?
@@ -1100,14 +1167,42 @@ class WindowsEspBcdXmlRecordStore final:public IEspBcdXmlRecordStore {
     }
     return guard_.revalidate_target();
   }
-  Status verify_journal(HANDLE file) {
+  Result<BcdStoreFileIdentity> journal_identity(
+      HANDLE file,const std::array<std::byte,16>& expected_id) const {
+    using R=Result<BcdStoreFileIdentity>;
+    auto current=fat32_file_identity(file);if(!current)return current;
+    auto path=final_path(file);if(!path)return R::failure(path.error());
+    if(current.value().volume_serial_number!=role_.binding.volume_serial_number ||
+        current.value().file_id!=expected_id || !equal_text(path.value(),path_))
+      return R::failure(rejected(ERROR_FILE_INVALID));
+    return current;
+  }
+  Result<EspBcdXmlRecord> read_matching_journal(
+      const std::array<std::byte,16>& expected_id,DWORD share) {
+    using R=Result<EspBcdXmlRecord>;
+    UniqueHandle reader(CreateFileW(path_.c_str(),GENERIC_READ,share,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!reader)return R::failure(os_error());
+    auto before=journal_identity(reader.get(),expected_id);if(!before)return R::failure(before.error());
+    const auto length=before.value().length;
+    if(length!=prepared_.size() && length!=2U*prepared_.size())
+      return R::failure(rejected(ERROR_FILE_INVALID));
+    std::array<std::byte,2U*kEspBcdDualXmlRecordBytes+1U> bytes{};DWORD count{};
+    if(!ReadFile(reader.get(),bytes.data(),static_cast<DWORD>(bytes.size()),&count,nullptr))
+      return R::failure(os_error());
+    auto after=journal_identity(reader.get(),expected_id);if(!after)return R::failure(after.error());
+    if(count!=length || !equivalent_bcd_store_file_identity(before.value(),after.value()))
+      return R::failure(rejected(ERROR_FILE_INVALID));
+    if(journal_){
+      auto held=verify_journal(journal_.get());if(!held)return R::failure(held.error());
+    }
+    auto proof=revalidate();if(!proof)return R::failure(proof.error());
+    return parse_bound_esp_bcd_xml_journal(std::span(bytes).first(count),prepared_);
+  }
+  Status verify_journal(HANDLE file) const {
     if(!created_)return Status::failure(rejected(ERROR_FILE_INVALID));
-    auto current=fat32_file_identity(file);if(!current)return Status::failure(current.error());
-    auto path=final_path(file);if(!path)return Status::failure(path.error());
-    if(current.value().volume_serial_number!=created_->volume_serial_number ||
-        current.value().file_id!=created_->file_id || !equal_text(path.value(),path_))
-      return Status::failure(rejected(ERROR_FILE_INVALID));
-    return clonecore::success_status();
+    const auto identity=journal_identity(file,created_->file_id);
+    return identity?clonecore::success_status():Status::failure(identity.error());
   }
   Status append(const EspBcdXmlRecordBytes& bytes,std::uint64_t offset) {
     auto proof=revalidate();if(!proof)return proof;
@@ -1148,13 +1243,13 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
  public:
   WindowsEspBcdXmlSession(EspBcdXmlPreparation plan,
       clonecore::StableDiskIdentity target,IWinReRegistrationTargetGuard& guard)
-      :plan_(std::move(plan)),target_(std::move(target)),guard_(guard) {
+      :roles_(plan.recovery_xml?3U:2U),plan_(std::move(plan)),target_(std::move(target)),guard_(guard) {
     for(std::size_t i=0;i<names_.size();++i)names_[i]=esp_bcd_xml_names(plan_,i);
   }
   Status preflight() {
     auto proof=revalidate_physical();if(!proof)return proof;
-    for(std::size_t i=0;i<5U;++i){
-      const auto& role=roles_[i<4U?0U:1U];
+    for(std::size_t i=0;i<role_count();++i){
+      const auto& role=directory(i);
       for(std::size_t position=0;position<3U;++position){
         const auto& expected=planned(i,position);
         const auto path=role.parent_path+L"\\"+names_[i][position];
@@ -1184,8 +1279,8 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
     auto proof=revalidate_physical();if(!proof)return R::failure(proof.error());
     EspBcdXmlSnapshot snapshot{};
     EspBcdXmlSnapshot current_snapshot{};
-    for(std::size_t i=0;i<5U;++i){
-      const auto& role=roles_[i<4U?0U:1U];
+    for(std::size_t i=0;i<role_count();++i){
+      const auto& role=directory(i);
       for(auto& file:owned_[i]){
         auto current=inspect(file.handle.get(),i);if(!current)return R::failure(current.error());
         const auto& before=file.reviewed;
@@ -1193,7 +1288,7 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
             current.value().identity.length!=before.identity.length ||
             current.value().identity.last_write_time!=before.identity.last_write_time ||
             current.value().sha256!=before.sha256 ||
-            (i==4U && current.value().identity.file_id!=before.identity.file_id))
+            (i>=4U && current.value().identity.file_id!=before.identity.file_id))
           return R::failure(rejected(ERROR_FILE_INVALID));
         auto actual=final_path(file.handle.get());if(!actual)return R::failure(actual.error());
         bool matched=false;
@@ -1233,7 +1328,7 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
       EspBcdXmlPosition to,const WinReMetadataFile& expected) override {
     const auto i=static_cast<std::size_t>(role),a=static_cast<std::size_t>(from),
         b=static_cast<std::size_t>(to);
-    if(i>=5U || a>=3U || b>=3U || a==b)return Status::failure(rejected(ERROR_INVALID_PARAMETER));
+    if(i>=role_count() || a>=3U || b>=3U || a==b)return Status::failure(rejected(ERROR_INVALID_PARAMETER));
     auto before=observe();if(!before)return Status::failure(before.error());
     if(!before.value()[i][a] || before.value()[i][b] ||
         !same_file(*before.value()[i][a],expected))
@@ -1241,7 +1336,7 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
     for(auto& file:owned_[i])if(same_file(file.reviewed,expected)){
       auto proof=revalidate_physical();if(!proof)return proof;
       return detail::metadata_rename_no_replace(file.handle.get(),
-          roles_[i<4U?0U:1U].directories.back().get(),names_[i][b]);
+          directory(i).directories.back().get(),names_[i][b]);
     }
     return Status::failure(rejected(ERROR_FILE_INVALID));
   }
@@ -1257,10 +1352,13 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
       if(!FlushFileBuffers(role.volume.get()))return Status::failure(os_error());}
     auto after=observe();return after?clonecore::success_status():Status::failure(after.error());
   }
-  std::array<HeldRole,2> roles_;
+  std::vector<HeldRole> roles_;
  private:
+  std::size_t role_count() const {return plan_.recovery_xml?6U:5U;}
+  const HeldRole& directory(std::size_t i) const {return roles_[i<4U?0U:i-3U];}
   std::optional<WinReMetadataFile> planned(std::size_t i,std::size_t position) const {
     if(position==2U)return std::nullopt;
+    if(i==5U)return position==0U?plan_.recovery_xml->prior:plan_.recovery_xml->staged;
     if(i==4U)return position==0U?plan_.prior_xml:plan_.staged_xml;
     return position==0U?plan_.prior_bcd[i]:plan_.staged_bcd[i];
   }
@@ -1294,9 +1392,9 @@ class WindowsEspBcdXmlSession final:public IEspBcdXmlSession {
   EspBcdXmlPreparation plan_;
   clonecore::StableDiskIdentity target_;
   IWinReRegistrationTargetGuard& guard_;
-  std::array<std::array<std::wstring,3>,5> names_;
+  std::array<std::array<std::wstring,3>,6> names_;
   // File holds close before their ancestor directories and volumes.
-  std::array<std::vector<HeldFile>,5> owned_;
+  std::array<std::vector<HeldFile>,6> owned_;
 };
 Status acquire_role(HeldRole& role,const WinReMetadataPlan& plan,std::size_t index) {
   auto directory=acquire_directory(role);if(!directory)return directory;
@@ -3230,13 +3328,11 @@ prepare_windows_esp_bcd_edited_store(
       std::move(run_copy),request,target_guard,*trust,*runner);
 }
 
-clonecore::Result<std::unique_ptr<IEspBcdXmlRecordStore>>
-open_windows_esp_bcd_xml_record_store(
-    const EspBcdXmlPreparation& plan,
-    const clonecore::StableDiskIdentity& target,
-    const WinReMetadataDirectoryBinding& directory,
-    IWinReRegistrationTargetGuard& guard) {
-  using R=Result<std::unique_ptr<IEspBcdXmlRecordStore>>;
+static Result<std::unique_ptr<WindowsEspBcdXmlRecordStore>> open_esp_journal_context(
+    const EspBcdXmlPreparation& plan,const clonecore::StableDiskIdentity& target,
+    const WinReMetadataDirectoryBinding& directory,IWinReRegistrationTargetGuard& guard,
+    bool writable) {
+  using R=Result<std::unique_ptr<WindowsEspBcdXmlRecordStore>>;
   const auto& range=directory.location;
   if(!validate_esp_bcd_xml_preparation(plan) || target.is_system_disk ||
       !equal_text(directory.relative_directory,L"EFI\\Microsoft\\Boot") ||
@@ -3259,21 +3355,41 @@ open_windows_esp_bcd_xml_record_store(
   proof=verify_esp_bcd_xml_target_binding(plan,target,identified.value().observed);
   if(!proof)return R::failure(proof.error());
   HeldRole role;role.binding=directory;
-  proof=acquire_directory(role);if(!proof)return R::failure(proof.error());
-  auto context=std::make_unique<WindowsEspBcdXmlRecordStore>(
-      plan,target,std::move(role),guard,encoded.value());
-  auto initial=context->read();if(!initial)return R::failure(initial.error());
-  if(initial.value())return R::failure(rejected(ERROR_FILE_EXISTS));
-  return R::success(std::move(context));
+  proof=acquire_directory(role,false,writable);if(!proof)return R::failure(proof.error());
+  return R::success(std::make_unique<WindowsEspBcdXmlRecordStore>(
+      plan,target,std::move(role),guard,encoded.take_value()));
 }
 
-clonecore::Result<std::unique_ptr<IEspBcdXmlSession>>
-open_windows_esp_bcd_xml_session(
+clonecore::Result<std::unique_ptr<IEspBcdXmlRecordStore>>
+open_windows_esp_bcd_xml_record_store(
+    const EspBcdXmlPreparation& plan,const clonecore::StableDiskIdentity& target,
+    const WinReMetadataDirectoryBinding& directory,IWinReRegistrationTargetGuard& guard) {
+  using R=Result<std::unique_ptr<IEspBcdXmlRecordStore>>;
+  auto context=open_esp_journal_context(plan,target,directory,guard,true);
+  if(!context)return R::failure(context.error());
+  auto initial=context.value()->read();if(!initial)return R::failure(initial.error());
+  if(initial.value())return R::failure(rejected(ERROR_FILE_EXISTS));
+  return R::success(context.take_value());
+}
+
+clonecore::Result<EspBcdXmlRecordState> inspect_windows_esp_bcd_xml_journal(
+    const EspBcdXmlPreparation& expected,const std::array<std::byte,16>& recorded_journal_id,
+    const clonecore::StableDiskIdentity& target,const WinReMetadataDirectoryBinding& directory,
+    IWinReRegistrationTargetGuard& guard) {
+  auto context=open_esp_journal_context(expected,target,directory,guard,false);
+  if(!context)return Result<EspBcdXmlRecordState>::failure(context.error());
+  return context.value()->inspect_closed(recorded_journal_id);
+}
+
+static clonecore::Result<std::unique_ptr<IEspBcdXmlSession>>
+open_bound_esp_bcd_xml_session(
     const EspBcdXmlPreparation& plan,
     const clonecore::StableDiskIdentity& target,
-    const std::array<WinReMetadataDirectoryBinding,2>& directories,
+    std::span<const WinReMetadataDirectoryBinding> directories,
     IWinReRegistrationTargetGuard& guard) {
   using R=Result<std::unique_ptr<IEspBcdXmlSession>>;
+  if(directories.size()!=(plan.recovery_xml?3U:2U))
+    return R::failure(rejected(ERROR_INVALID_PARAMETER));
   const auto& esp=directories[0];
   const auto& xml=directories[1];
   const auto& esp_range=plan.target.partitions[0];
@@ -3283,6 +3399,19 @@ open_windows_esp_bcd_xml_session(
       xml.location.extent_length==win_range.length_bytes;
   const auto xml_on_recovery=xml.location.starting_offset==recovery_range.offset_bytes &&
       xml.location.extent_length==recovery_range.length_bytes;
+  if(plan.recovery_xml){
+    const auto& recovery=directories[2];
+    if(!xml_on_windows || !equal_text(xml.relative_directory,L"Windows\\System32\\Recovery") ||
+        !valid_volume(recovery.volume_name) || equal_text(recovery.volume_name,xml.volume_name) ||
+        equal_text(recovery.volume_name,esp.volume_name) ||
+        !equal_text(recovery.relative_directory,L"Recovery\\WindowsRE") ||
+        !equal_text(recovery.location.file_system,L"NTFS") ||
+        recovery.location.disk_number!=target.disk_number ||
+        recovery.location.starting_offset!=recovery_range.offset_bytes ||
+        recovery.location.extent_length!=recovery_range.length_bytes ||
+        recovery.volume_serial_number!=plan.recovery_xml->prior.identity.volume_serial_number)
+      return R::failure(rejected(ERROR_INVALID_PARAMETER));
+  }
   if(!validate_esp_bcd_xml_preparation(plan) || target.is_system_disk ||
       target.size_bytes!=plan.target.disk_size_bytes ||
       esp.location.disk_number!=target.disk_number ||
@@ -3310,13 +3439,29 @@ open_windows_esp_bcd_xml_session(
   proof=verify_esp_bcd_xml_target_binding(plan,target,identified.value().observed);
   if(!proof)return R::failure(proof.error());
   auto session=std::make_unique<WindowsEspBcdXmlSession>(plan,target,guard);
-  for(std::size_t i=0;i<2U;++i){
+  for(std::size_t i=0;i<directories.size();++i){
     session->roles_[i].binding=directories[i];
     proof=guard.revalidate_target();if(!proof)return R::failure(proof.error());
     proof=acquire_directory(session->roles_[i]);if(!proof)return R::failure(proof.error());
   }
   proof=session->preflight();if(!proof)return R::failure(proof.error());
   return R::success(std::move(session));
+}
+
+clonecore::Result<std::unique_ptr<IEspBcdXmlSession>>
+open_windows_esp_bcd_xml_session(const EspBcdXmlPreparation& plan,
+    const clonecore::StableDiskIdentity& target,
+    const std::array<WinReMetadataDirectoryBinding,2>& directories,
+    IWinReRegistrationTargetGuard& guard) {
+  return open_bound_esp_bcd_xml_session(plan,target,directories,guard);
+}
+
+clonecore::Result<std::unique_ptr<IEspBcdXmlSession>>
+open_windows_esp_bcd_xml_session(const EspBcdXmlPreparation& plan,
+    const clonecore::StableDiskIdentity& target,
+    const std::array<WinReMetadataDirectoryBinding,3>& directories,
+    IWinReRegistrationTargetGuard& guard) {
+  return open_bound_esp_bcd_xml_session(plan,target,directories,guard);
 }
 
 clonecore::Result<std::unique_ptr<IWindowsWinReRecoveryInputs>>
@@ -3360,11 +3505,9 @@ open_windows_winre_recovery_inputs(const WindowsWinReRecoveryInputsRequest& requ
   }
   proof=context->revalidate();if(!proof)return R::failure(proof.error());
   // The bounded XML snapshot is read from the same retained and hashed object.
-  context->xml_.resize(static_cast<std::size_t>(request.reviewed[0].identity.length));
-  LARGE_INTEGER zero{};if(!SetFilePointerEx(context->files_[0].get(),zero,nullptr,FILE_BEGIN))return R::failure(os_error());
-  DWORD n{};
-  if(!ReadFile(context->files_[0].get(),context->xml_.data(),static_cast<DWORD>(context->xml_.size()),&n,nullptr))return R::failure(os_error());
-  if(n!=context->xml_.size())return R::failure(rejected(ERROR_READ_FAULT));
+  auto xml=read_held_xml(context->files_[0].get(),request.reviewed[0]);
+  if(!xml)return R::failure(xml.error());
+  context->xml_=xml.take_value();
   proof=context->revalidate();if(!proof)return R::failure(proof.error());
   return R::success(std::move(context));
 }
@@ -3379,6 +3522,23 @@ prepare_windows_esp_bcd_xml_from_owned_snapshot(
     IWindowsWinReRecoveryInputs& target_recovery,
     IWinReRegistrationTargetGuard& target_guard) {
   using R=Result<std::vector<std::byte>>;
+  if(source_content.recovery_xml)return R::failure(rejected(ERROR_INVALID_PARAMETER));
+  auto docs=prepare_windows_esp_bcd_xml_documents(stage,source,source_content,
+      active_snapshot_set_id,source_guard,target_recovery,target_guard);
+  if(!docs)return R::failure(docs.error());
+  return R::success(std::move(docs.value().windows_xml));
+}
+
+clonecore::Result<PreparedWinReXmlDocuments>
+prepare_windows_esp_bcd_xml_documents(
+    IWindowsEspBcdEditedStore& stage,
+    ICloneSourceWinReSnapshot& source,
+    const CloneSourceWinReSnapshotContent& source_content,
+    std::wstring_view active_snapshot_set_id,
+    const CloneSourceSnapshotGuard& source_guard,
+    IWindowsWinReRecoveryInputs& target_recovery,
+    IWinReRegistrationTargetGuard& target_guard) {
+  using R=Result<PreparedWinReXmlDocuments>;
   auto* native_stage=dynamic_cast<WindowsEspBcdEditedStore*>(&stage);
   auto* template_stage=dynamic_cast<WindowsEspBcdTemplateBoundStore*>(&stage);
   auto* native_target=dynamic_cast<WindowsWinReRecoveryInputs*>(&target_recovery);
@@ -3420,13 +3580,16 @@ prepare_windows_esp_bcd_xml_from_owned_snapshot(
     return source_guard();
   };
   auto proof=revalidate();if(!proof)return R::failure(proof.error());
-  proof=verify_clone_source_winre_snapshot_content(source_content,source.files());
+  proof=verify_held_clone_source_winre_snapshot_content(source_content,source);
   if(!proof)return R::failure(proof.error());
   auto bcd=stage.bcd_snapshot();if(!bcd)return R::failure(bcd.error());
-  auto prepared=prepare_uefi_bcd_xml_same_snapshot(
+  proof=native_target->bind_partition_xml(source_content.recovery_xml);
+  if(!proof)return R::failure(proof.error());
+  auto prepared=prepare_uefi_bcd_xml_documents(
       bcd.value(),stage.winre_plan(),roles,source_content,
       active_snapshot_set_id,source.xml_snapshot(),
-      target_recovery.xml_snapshot(),request.reviewed);
+      target_recovery.xml_snapshot(),request.reviewed,source.recovery_xml(),
+      native_target->partition_xml_?&*native_target->partition_xml_:nullptr);
   if(!prepared)return R::failure(prepared.error());
   proof=revalidate();if(!proof)return R::failure(proof.error());
   return prepared;
@@ -3443,7 +3606,7 @@ prepare_windows_esp_bcd_xml_staged_pair(
     IWinReRegistrationTargetGuard& target_guard) {
   using R=Result<std::unique_ptr<IWindowsEspBcdXmlStagedPair>>;
   const auto fail=[](clonecore::Error error,std::wstring_view phase){
-    error.operation=L"GPT five-role private stage/"+std::wstring(phase)+L": "+error.operation;
+    error.operation=L"GPT BCD/XML private stage/"+std::wstring(phase)+L": "+error.operation;
     return R::failure(std::move(error));};
   auto* native_stage=dynamic_cast<WindowsEspBcdEditedStore*>(stage.get());
   auto* template_stage=dynamic_cast<WindowsEspBcdTemplateBoundStore*>(stage.get());
@@ -3473,27 +3636,31 @@ prepare_windows_esp_bcd_xml_staged_pair(
     prior_bcd=template_stage->source_->prior_->members();
     esp_binding=template_stage->source_->request_.target.directory;
   }
-  auto xml=prepare_windows_esp_bcd_xml_from_owned_snapshot(
+  auto xml=prepare_windows_esp_bcd_xml_documents(
       *stage,source,source_content,active_snapshot_set_id,
       source_guard,*target_recovery,target_guard);
   if(!xml)return fail(xml.error(),L"coherent bytes");
   auto result=std::make_unique<WindowsEspBcdXmlStagedPair>(
       std::move(stage),std::move(target_recovery),source,source_content,
       std::wstring(active_snapshot_set_id),source_guard,target_guard);
-  result->xml_=xml.take_value();
+  const auto documents=xml.take_value();
   result->plan_.transaction_id=transaction_id;
   result->plan_.target=result->stage_->target_roles().target;
   result->plan_.prior_bcd=prior_bcd;
   result->plan_.prior_xml=native_target->request_.reviewed[0];
   result->roots_[0].binding=esp_binding;
   result->roots_[1].binding=native_target->request_.directories[0];
+  if(documents.recovery_xml){
+    result->plan_.recovery_xml.emplace().prior=native_target->partition_xml_->file;
+    result->roots_[2].binding=native_target->request_.directories[1];
+  }
   for(auto& root:result->roots_){
     auto proof=source_guard();if(!proof)return fail(proof.error(),L"parent guard");
     proof=acquire_directory(root);if(!proof)return fail(proof.error(),L"parent hold");
   }
   for(std::size_t i=0;i<result->files_.size();++i){
     const auto names=esp_bcd_xml_names(result->plan_,i);
-    auto& root=result->roots_[i<4U?0U:1U];
+    auto& root=result->roots_[i<4U?0U:i-3U];
     result->paths_[i]=root.parent_path+L"\\"+names[1];
     for(std::size_t position=1U;position<3U;++position){
       const auto path=root.parent_path+L"\\"+names[position];
@@ -3538,52 +3705,56 @@ prepare_windows_esp_bcd_xml_staged_pair(
   }
   if(!FlushFileBuffers(result->roots_[0].volume.get()))
     return fail(os_error(),L"ESP stage volume flush");
-  auto proof=source_guard();if(!proof)return fail(proof.error(),L"XML source guard");
-  proof=result->stage_->revalidate();if(!proof)return fail(proof.error(),L"XML BCD guard");
-  proof=result->target_->revalidate();if(!proof)return fail(proof.error(),L"XML target guard");
   StageSecurity security;
-  proof=security.create(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+  auto proof=security.create(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)");
   if(!proof)return fail(proof.error(),L"XML security");
-  const auto& xml_path=result->paths_[4];
-  UniqueHandle writer(CreateFileW(xml_path.c_str(),
-      GENERIC_READ|GENERIC_WRITE|SYNCHRONIZE,FILE_SHARE_READ,
-      &security.attributes,CREATE_NEW,
-      FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr));
-  if(!writer)return fail(os_error(),L"fresh XML stage");
-  DWORD written{};
-  if(!WriteFile(writer.get(),result->xml_.data(),
-      static_cast<DWORD>(result->xml_.size()),&written,nullptr) ||
-      written!=result->xml_.size())
-    return fail(rejected(ERROR_WRITE_FAULT),L"XML stage write");
-  if(!FlushFileBuffers(writer.get()) ||
-      !FlushFileBuffers(result->roots_[1].volume.get()))
-    return fail(os_error(),L"XML stage flush");
-  LARGE_INTEGER zero{};
-  if(!SetFilePointerEx(writer.get(),zero,nullptr,FILE_BEGIN))
-    return fail(os_error(),L"XML readback seek");
-  std::vector<std::byte> readback(result->xml_.size());DWORD read{};
-  if(!ReadFile(writer.get(),readback.data(),static_cast<DWORD>(readback.size()),
-      &read,nullptr) || read!=readback.size() || readback!=result->xml_)
-    return fail(rejected(ERROR_CRC),L"XML exact readback");
-  auto observed=observe_file(writer.get(),256U*1024U);
-  if(!observed)return fail(observed.error(),L"XML stage identity");
-  writer.reset();
-  result->files_[4]=UniqueHandle(CreateFileW(xml_path.c_str(),
-      GENERIC_READ|SYNCHRONIZE,
-      FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
-      FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
-  if(!result->files_[4])return fail(os_error(),L"XML stage hold");
-  auto held=observe_file(result->files_[4].get(),256U*1024U);
-  if(!held || !same_file(held.value(),observed.value()))
-    return fail(rejected(ERROR_CRC),L"XML held readback");
-  result->plan_.staged_xml=held.take_value();
-  proof=validate_esp_bcd_xml_preparation(result->plan_);
-  if(!proof)return fail(proof.error(),L"five-role plan");
   auto bcd=result->stage_->bcd_snapshot();
   if(!bcd)return fail(bcd.error(),L"sealed BCD readback");
-  proof=validate_prepared_uefi_bcd_xml_target_binding(
-      bcd.value(),result->xml_,result->stage_->winre_plan(),result->plan_.target);
-  if(!proof)return fail(proof.error(),L"sealed pair graph");
+  for(std::size_t i=4U;i<result->files_.size();++i){
+    const auto& bytes=i==4U?documents.windows_xml:*documents.recovery_xml;
+    proof=source_guard();if(!proof)return fail(proof.error(),L"XML source guard");
+    proof=result->stage_->revalidate();if(!proof)return fail(proof.error(),L"XML BCD guard");
+    proof=result->target_->revalidate();if(!proof)return fail(proof.error(),L"XML target guard");
+    const auto& xml_path=result->paths_[i];
+    UniqueHandle writer(CreateFileW(xml_path.c_str(),
+        GENERIC_READ|GENERIC_WRITE|SYNCHRONIZE,FILE_SHARE_READ,
+        &security.attributes,CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH,nullptr));
+    if(!writer)return fail(os_error(),L"fresh XML stage");
+    DWORD written{};
+    if(!WriteFile(writer.get(),bytes.data(),
+        static_cast<DWORD>(bytes.size()),&written,nullptr) ||
+        written!=bytes.size())
+      return fail(rejected(ERROR_WRITE_FAULT),L"XML stage write");
+    if(!FlushFileBuffers(writer.get()) ||
+        !FlushFileBuffers(result->roots_[i-3U].volume.get()))
+      return fail(os_error(),L"XML stage flush");
+    LARGE_INTEGER zero{};
+    if(!SetFilePointerEx(writer.get(),zero,nullptr,FILE_BEGIN))
+      return fail(os_error(),L"XML readback seek");
+    std::vector<std::byte> readback(bytes.size());DWORD read{};
+    if(!ReadFile(writer.get(),readback.data(),static_cast<DWORD>(readback.size()),
+        &read,nullptr) || read!=readback.size() || readback!=bytes)
+      return fail(rejected(ERROR_CRC),L"XML exact readback");
+    auto observed=observe_file(writer.get(),256U*1024U);
+    if(!observed)return fail(observed.error(),L"XML stage identity");
+    writer.reset();
+    result->files_[i]=UniqueHandle(CreateFileW(xml_path.c_str(),
+        GENERIC_READ|SYNCHRONIZE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!result->files_[i])return fail(os_error(),L"XML stage hold");
+    auto held=observe_file(result->files_[i].get(),256U*1024U);
+    if(!held || !same_file(held.value(),observed.value()))
+      return fail(rejected(ERROR_CRC),L"XML held readback");
+    if(i==4U)result->plan_.staged_xml=held.take_value();
+    else result->plan_.recovery_xml->staged=held.take_value();
+    proof=validate_prepared_uefi_bcd_xml_target_binding(
+        bcd.value(),readback,result->stage_->winre_plan(),result->plan_.target);
+    if(!proof)return fail(proof.error(),L"sealed registration graph");
+  }
+  proof=validate_esp_bcd_xml_preparation(result->plan_);
+  if(!proof)return fail(proof.error(),L"BCD/XML plan");
   proof=result->revalidate();if(!proof)return fail(proof.error(),L"return hold");
   return R::success(std::move(result));
 }
@@ -3602,11 +3773,11 @@ open_windows_esp_bcd_xml_owned_publication(
   auto proof=native->revalidate();if(!proof)return R::failure(proof.error());
   auto result=std::make_unique<WindowsEspBcdXmlOwnedPublication>(
       native->source_,native->content_,native->active_set_,
-      native->source_guard_,target_guard,native->plan_);
+      native->source_guard_,*target_native,native->plan_);
   const auto& target=target_native->request_.target;
-  const std::array<WinReMetadataDirectoryBinding,2> directories{
-      native->roots_[0].binding,native->roots_[1].binding};
-  auto session=open_windows_esp_bcd_xml_session(
+  std::vector<WinReMetadataDirectoryBinding> directories;
+  for(const auto& root:native->roots_)directories.push_back(root.binding);
+  auto session=open_bound_esp_bcd_xml_session(
       result->plan_,target,directories,result->guard_);
   if(!session)return R::failure(session.error());
   result->session_=session.take_value();

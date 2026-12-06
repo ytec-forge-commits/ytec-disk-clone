@@ -7,14 +7,15 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace ytec::vssrequester {
 
-// Bounded values from the same native ESP acquisition and three NTFS files in
-// the requester's VSS set. No handle or independent snapshot-open authority.
+// Bounded values from one ESP acquisition and the requester's VSS set.
+// A separate Recovery ReAgent.xml has its own optional length and digest.
 struct EspNtfsEvidence final {
   struct File final {
     std::uint64_t length{};
@@ -26,6 +27,7 @@ struct EspNtfsEvidence final {
       windows_partition_id{}, recovery_partition_id{};
   std::array<wchar_t, 39> recovery_loader_id{};
   std::array<wchar_t, 32> recovery_directory{};
+  std::optional<File> recovery_xml;
   bool operator==(const EspNtfsEvidence&) const = default;
 };
 

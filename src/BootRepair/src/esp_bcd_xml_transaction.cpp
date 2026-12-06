@@ -15,21 +15,25 @@ clonecore::Error invalid() {
 }
 std::optional<WinReMetadataFile> role_file(const EspBcdXmlPreparation& plan,
     std::size_t role,bool staged) {
+  if(role==static_cast<std::size_t>(EspBcdXmlRole::recovery_xml)){
+    if(!plan.recovery_xml)return std::nullopt;
+    return staged?plan.recovery_xml->staged:plan.recovery_xml->prior;
+  }
   if(role==4U)return staged?plan.staged_xml:plan.prior_xml;
   return staged?plan.staged_bcd[role]:plan.prior_bcd[role];
 }
 bool same_file(const WinReMetadataFile& a,const WinReMetadataFile& b,
-    bool exact) {
+    std::size_t role,bool initial=false) {
   return a.identity.volume_serial_number==b.identity.volume_serial_number &&
       a.identity.length==b.identity.length &&
       a.identity.last_write_time==b.identity.last_write_time &&
       a.sha256==b.sha256 &&
-      (!exact || (a.identity.file_id==b.identity.file_id &&
-          a.identity.change_time==b.identity.change_time));
+      ((!initial && role<4U) || a.identity.file_id==b.identity.file_id) &&
+      (!initial || a.identity.change_time==b.identity.change_time);
 }
 bool same_optional(const std::optional<WinReMetadataFile>& a,
-    const std::optional<WinReMetadataFile>& b,bool exact) {
-  return a.has_value()==b.has_value() && (!a || same_file(*a,*b,exact));
+    const std::optional<WinReMetadataFile>& b,std::size_t role,bool initial=false) {
+  return a.has_value()==b.has_value() && (!a || same_file(*a,*b,role,initial));
 }
 bool state_matches(const EspBcdXmlPreparation& plan,
     const EspBcdXmlSnapshot& snapshot,bool installed,bool exact_initial=true) {
@@ -37,10 +41,10 @@ bool state_matches(const EspBcdXmlPreparation& plan,
     const auto prior=role_file(plan,i,false),staged=role_file(plan,i,true);
     const auto& row=snapshot[i];
     if(installed){
-      if(!same_optional(row[0],staged,false) || row[1] ||
-          !same_optional(row[2],prior,false))return false;
-    }else if(!same_optional(row[0],prior,exact_initial) ||
-        !same_optional(row[1],staged,exact_initial) || row[2])return false;
+      if(!same_optional(row[0],staged,i) || row[1] ||
+          !same_optional(row[2],prior,i))return false;
+    }else if(!same_optional(row[0],prior,i,exact_initial) ||
+        !same_optional(row[1],staged,i,exact_initial) || row[2])return false;
   }
   return true;
 }
@@ -84,7 +88,8 @@ Status flush(IEspBcdXmlSession& session,IWinReRegistrationTargetGuard& guard,
   return proof?session.flush_owned():proof;
 }
 enum class RoleState : std::uint8_t { initial, retired, installed, neutral };
-Result<std::array<RoleState,5>> classify(const EspBcdXmlPreparation& plan,
+using RoleStates=std::array<RoleState,std::tuple_size_v<EspBcdXmlSnapshot>>;
+Result<RoleStates> classify(const EspBcdXmlPreparation& plan,
     const EspBcdXmlSnapshot& snapshot);
 Status move(const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
     IWinReRegistrationTargetGuard& guard,
@@ -102,33 +107,41 @@ Status move(const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
   const auto& row=snapshot.value()[role];
   if(row[static_cast<std::size_t>(from)] ||
       !row[static_cast<std::size_t>(to)] ||
-      !same_file(*row[static_cast<std::size_t>(to)],expected,false))
+      !same_file(*row[static_cast<std::size_t>(to)],expected,role))
     return Status::failure(invalid());
   return clonecore::success_status();
 }
-Result<std::array<RoleState,5>> classify(const EspBcdXmlPreparation& plan,
+Result<RoleStates> classify(const EspBcdXmlPreparation& plan,
     const EspBcdXmlSnapshot& snapshot) {
-  using R=Result<std::array<RoleState,5>>;
-  std::array<RoleState,5> states{};
+  using R=Result<RoleStates>;
+  RoleStates states{};
   for(std::size_t i=0;i<states.size();++i){
     const auto prior=role_file(plan,i,false),staged=role_file(plan,i,true);
     const auto& row=snapshot[i];
     if(!prior && !staged && !row[0] && !row[1] && !row[2]){
       states[i]=RoleState::neutral;continue;
     }
-    if(same_optional(row[0],prior,false) &&
-        same_optional(row[1],staged,false) && !row[2]){
+    if(same_optional(row[0],prior,i) &&
+        same_optional(row[1],staged,i) && !row[2]){
       states[i]=RoleState::initial;continue;
     }
-    if(same_optional(row[0],staged,false) && !row[1] &&
-        same_optional(row[2],prior,false)){
+    if(same_optional(row[0],staged,i) && !row[1] &&
+        same_optional(row[2],prior,i)){
       states[i]=RoleState::installed;continue;
     }
-    if(prior && !row[0] && same_optional(row[1],staged,false) &&
-        row[2] && same_file(*row[2],*prior,false)){
+    if(prior && !row[0] && same_optional(row[1],staged,i) &&
+        row[2] && same_file(*row[2],*prior,i)){
       states[i]=RoleState::retired;continue;
     }
     return R::failure(invalid());
+  }
+  // Publication and reverse rollback both visit prefixes of the same move list.
+  // Neutral roles have no moves. Only the first unfinished role can be retired.
+  bool unfinished=false;
+  for(const auto state:states){
+    if(state==RoleState::neutral)continue;
+    if(unfinished && state!=RoleState::initial)return R::failure(invalid());
+    if(state!=RoleState::installed)unfinished=true;
   }
   return R::success(states);
 }
@@ -162,9 +175,8 @@ void recover_impl(const EspBcdXmlPreparation& plan,IEspBcdXmlSession& session,
   if(!snapshot){report.recovery_failure=snapshot.error();return;}
   const auto states=classify(plan,snapshot.value());
   if(!states){report.recovery_failure=states.error();return;}
-  // Classify all five roles before the first recovery move. XML is restored
-  // first, then LOG2/LOG1/LOG/BCD in reverse publication order.
-  for(std::size_t remaining=5U;remaining>0U;--remaining){
+  // Classify every role before restoring any live name in reverse order.
+  for(std::size_t remaining=states.value().size();remaining>0U;--remaining){
     const auto i=remaining-1U;
     const auto prior=role_file(plan,i,false),staged=role_file(plan,i,true);
     if(states.value()[i]==RoleState::installed && staged){
@@ -234,7 +246,7 @@ Result<EspBcdXmlReport> publish_esp_bcd_xml_set(
       recovery_started=true;recover_impl(plan,session,records,guard,report);
       return R::success(report);
     };
-    for(std::size_t i=0;i<5U;++i){
+    for(std::size_t i=0;i<before.value().size();++i){
       const auto prior=role_file(plan,i,false),staged=role_file(plan,i,true);
       if(prior){
         status=move(plan,session,guard,report,i,EspBcdXmlPosition::live,

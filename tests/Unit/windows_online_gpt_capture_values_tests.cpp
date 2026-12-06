@@ -63,6 +63,14 @@ void test_same_set_recovery_mapping_and_foreign_volume_refusal() {
             bound.value().evidence.recovery_loader_id ==
                 L"{eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee}",
         "The exact snapshot generation and diagnostic values must be retained");
+  state.registered_path_kind=ytec::bootrepair::WinReRegisteredPathKind::recovery_windows_re;
+  evidence.recovery_xml=ytec::vssrequester::EspNtfsEvidence::File{2048,{std::byte{0x42}}};
+  context.owned_esp_ntfs_evidence=evidence;
+  const auto dual=ytec::windowsapp::build_online_direct_gpt_capture_values(context,layout,state,reviewed);
+  check(dual && dual.value().request.recovery_xml && dual.value().evidence.content.recovery_xml &&
+        dual.value().request.recovery_xml->length==2048 &&
+        dual.value().evidence.content.recovery_xml->sha256==evidence.recovery_xml->sha256,
+        "Retain separate Recovery XML evidence for the same snapshot as the three original inputs");
 
   context.mappings[1].original_volume_guid_path =
       L"\\\\?\\Volume{99999999-9999-9999-9999-999999999999}\\";

@@ -1,5 +1,6 @@
 #include "ytec/bootrepair/bcd_store_set.h"
 #include "ytec/bootrepair/winre_xml.h"
+#include "windows_metadata_primitives.h"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -315,6 +316,24 @@ clonecore::Result<std::vector<std::byte>> prepare_uefi_bcd_xml_same_snapshot(
     std::span<const std::byte> target_prior_xml,
     const std::array<WinReMetadataFile,3>& target_recovery_inputs) {
   using R=clonecore::Result<std::vector<std::byte>>;
+  auto documents=prepare_uefi_bcd_xml_documents(prepared_bcd,stage,target,source_content,
+      active_snapshot_set_id,source_xml,target_prior_xml,target_recovery_inputs,nullptr,nullptr);
+  if(!documents)return R::failure(documents.error());
+  return R::success(std::move(documents.value().windows_xml));
+}
+
+clonecore::Result<PreparedWinReXmlDocuments> prepare_uefi_bcd_xml_documents(
+    std::span<const std::byte> prepared_bcd,
+    const WinReBcdStagePlan& stage,
+    const EspBcdXmlTargetBinding& target,
+    const CloneSourceWinReSnapshotContent& source_content,
+    std::wstring_view active_snapshot_set_id,
+    std::span<const std::byte> source_xml,
+    std::span<const std::byte> target_prior_xml,
+    const std::array<WinReMetadataFile,3>& target_recovery_inputs,
+    const CloneSourceRecoveryXml* source_recovery,
+    const CloneSourceRecoveryXml* target_recovery) {
+  using R=clonecore::Result<PreparedWinReXmlDocuments>;
   const auto mismatch=[] {return R::failure({
       .code=clonecore::ErrorCode::verification_failed,
       .native_code=ERROR_INVALID_DATA,
@@ -326,10 +345,17 @@ clonecore::Result<std::vector<std::byte>> prepare_uefi_bcd_xml_same_snapshot(
           active_snapshot_set_id.size())!=0)
     return mismatch();
   auto checked=verify_clone_source_winre_snapshot_content(
-      source_content,target_recovery_inputs);
+      source_content,target_recovery_inputs,target_recovery?&target_recovery->file:nullptr);
   if(!checked)return R::failure(checked.error());
-  if(source_xml.empty() || source_xml.size()!=source_content.files[0].length ||
-      target_prior_xml.size()!=source_xml.size() ||
+  if(source_content.recovery_xml.has_value()!=(source_recovery!=nullptr))return mismatch();
+  if(source_recovery && (target.partitions[1].partition_guid==target.partitions[2].partition_guid ||
+      source_recovery->file.identity.length!=source_content.recovery_xml->length ||
+      source_recovery->file.sha256!=source_content.recovery_xml->sha256 ||
+      !detail::matches_snapshot_xml(source_recovery->bytes,*source_content.recovery_xml) ||
+      !target_recovery || target_recovery->bytes!=source_recovery->bytes))
+    return mismatch();
+  if(target_prior_xml.size()!=source_xml.size() ||
+      !detail::matches_snapshot_xml(source_xml,source_content.files[0]) ||
       !std::equal(source_xml.begin(),source_xml.end(),target_prior_xml.begin()))
     return mismatch();
   checked=validate_prepared_uefi_bcd_target_binding(prepared_bcd,stage,target);
@@ -339,13 +365,24 @@ clonecore::Result<std::vector<std::byte>> prepare_uefi_bcd_xml_same_snapshot(
   auto next=build_winre_xml_target_binding(
       stage.binding,target.partitions[2].offset_bytes);
   if(!next)return R::failure(next.error());
-  auto rewritten=rewrite_winre_xml_for_target(
-      target_prior_xml,prior.value(),next.value());
-  if(!rewritten)return R::failure(rewritten.error());
-  checked=validate_prepared_uefi_bcd_xml_target_binding(
-      prepared_bcd,rewritten.value(),stage,target);
-  if(!checked)return R::failure(checked.error());
-  return rewritten;
+  const auto rewrite=[&](std::span<const std::byte> bytes) {
+    auto rewritten=rewrite_winre_xml_for_target(bytes,prior.value(),next.value());
+    if(rewritten){
+      const auto proof=validate_prepared_uefi_bcd_xml_target_binding(
+          prepared_bcd,rewritten.value(),stage,target);
+      if(!proof)return decltype(rewritten)::failure(proof.error());
+    }
+    return rewritten;
+  };
+  auto windows=rewrite(target_prior_xml);
+  if(!windows)return R::failure(windows.error());
+  PreparedWinReXmlDocuments result{windows.take_value(),std::nullopt};
+  if(target_recovery){
+    auto recovery=rewrite(target_recovery->bytes);
+    if(!recovery)return R::failure(recovery.error());
+    result.recovery_xml=recovery.take_value();
+  }
+  return R::success(std::move(result));
 }
 
 clonecore::Result<std::array<std::byte,32>> reviewed_target_identity_sha256(
@@ -439,96 +476,6 @@ clonecore::Status verify_esp_bcd_xml_lookup_readback(
         .native_code=ERROR_FILE_INVALID,
         .operation=L"ESP BCD/XML independent namespace readback",
         .message=L"保持ファイルと別ハンドルの内容または識別が一致しません。 / Held file and independent namespace readback differ."});
-  return clonecore::success_status();
-}
-
-clonecore::Status validate_bcd_store_member_set(
-    const BcdStoreMemberSet& files) {
-  const auto reject = [] {
-    return clonecore::Status::failure({
-        .code = clonecore::ErrorCode::verification_failed,
-        .native_code = ERROR_INVALID_DATA,
-        .operation = L"Target ESP BCD/LOG member set",
-        .message = L"BCDとLOG群の範囲・識別・同一ボリュームを確認できません。 / The BCD/LOG member set is not verified."});
-  };
-  if (!files[0]) return reject();
-  const auto volume = files[0]->identity.volume_serial_number;
-  if (volume == 0) return reject();
-  for (std::size_t i = 0; i < files.size(); ++i) {
-    if (!files[i]) continue;
-    const auto& file = *files[i];
-    const std::uint64_t limit = i == 0 ? 16ULL * 1024 * 1024
-                                        : 64ULL * 1024 * 1024;
-    if ((i == 0 && file.identity.length < 4096) ||
-        file.identity.length > limit ||
-        file.identity.volume_serial_number != volume ||
-        std::all_of(file.identity.file_id.begin(), file.identity.file_id.end(),
-                    [](std::byte value) { return value == std::byte{}; }) ||
-        std::all_of(file.sha256.begin(), file.sha256.end(),
-                    [](std::byte value) { return value == std::byte{}; }))
-      return reject();
-    for (std::size_t prior = 0; prior < i; ++prior)
-      if (files[prior] && file.identity.file_id == files[prior]->identity.file_id)
-        return reject();
-  }
-  return clonecore::success_status();
-}
-
-clonecore::Status validate_esp_bcd_xml_preparation(
-    const EspBcdXmlPreparation& plan) {
-  const auto reject=[] {return clonecore::Status::failure({
-      .code=clonecore::ErrorCode::verification_failed,
-      .native_code=ERROR_INVALID_DATA,
-      .operation=L"Target ESP BCD/LOG and XML preparation",
-      .message=L"対象の旧・準備済みBCD/LOGとXMLを一組として確認できません。 / The old and staged BCD/LOG and XML objects are not a verified preparation."});};
-  const auto nonzero=[](const auto& bytes) {
-    return std::any_of(bytes.begin(),bytes.end(),
-        [](std::byte value){return value!=std::byte{};});};
-  const auto& target=plan.target;
-  if(!nonzero(target.stable_identity_sha256) || !nonzero(target.disk_guid) ||
-      target.disk_size_bytes==0U)return reject();
-  for(const auto& partition:target.partitions){
-    if(!nonzero(partition.partition_guid) || partition.offset_bytes==0U ||
-        partition.length_bytes==0U || partition.offset_bytes%512U!=0U ||
-        partition.length_bytes%512U!=0U ||
-        partition.offset_bytes>target.disk_size_bytes ||
-        partition.length_bytes>target.disk_size_bytes-partition.offset_bytes)
-      return reject();
-  }
-  for(std::size_t i=0;i<target.partitions.size();++i){
-    const auto& a=target.partitions[i];
-    for(std::size_t j=0;j<i;++j){
-      const auto& b=target.partitions[j];
-      const bool same_guid=a.partition_guid==b.partition_guid;
-      const bool same_range=a.offset_bytes==b.offset_bytes &&
-          a.length_bytes==b.length_bytes;
-      if(i==2U && j==1U && same_guid && same_range)continue;
-      if(same_guid || same_range ||
-          (a.offset_bytes<b.offset_bytes+b.length_bytes &&
-           b.offset_bytes<a.offset_bytes+a.length_bytes))return reject();
-    }
-  }
-  if(!nonzero(plan.transaction_id) ||
-      !validate_bcd_store_member_set(plan.prior_bcd) ||
-      !validate_bcd_store_member_set(plan.staged_bcd) ||
-      plan.prior_bcd[0]->identity.volume_serial_number!=
-          plan.staged_bcd[0]->identity.volume_serial_number)return reject();
-  for(const auto& old_file:plan.prior_bcd) {
-    if(!old_file)continue;
-    for(const auto& staged_file:plan.staged_bcd) {
-      if(staged_file && old_file->identity.file_id==staged_file->identity.file_id)
-        return reject();
-    }
-  }
-  const auto xml_valid=[&](const WinReMetadataFile& file){
-    return file.identity.volume_serial_number!=0U &&
-        file.identity.length>0U && file.identity.length<=256ULL*1024ULL &&
-        nonzero(file.identity.file_id) && nonzero(file.sha256);};
-  if(!xml_valid(plan.prior_xml) || !xml_valid(plan.staged_xml) ||
-      plan.prior_xml.identity.volume_serial_number!=
-          plan.staged_xml.identity.volume_serial_number ||
-      plan.prior_xml.identity.file_id==plan.staged_xml.identity.file_id)
-    return reject();
   return clonecore::success_status();
 }
 

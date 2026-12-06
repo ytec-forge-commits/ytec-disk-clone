@@ -1,8 +1,6 @@
 #pragma once
 
-#ifndef YTEC_VSS_ESP_SOURCE_DIAGNOSTIC
-#error ESP capture diagnostic only
-#endif
+#include "esp_capture_build.h"
 
 #include <cstdint>
 #include <memory_resource>

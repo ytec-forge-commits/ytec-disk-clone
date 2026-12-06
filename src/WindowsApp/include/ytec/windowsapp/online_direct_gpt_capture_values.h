@@ -57,7 +57,8 @@ prepare_online_direct_owned_gpt_xml(
     bootrepair::IWinReRegistrationTargetGuard& target_guard);
 
 // Transfers the active same-set source owner and exact target holds into a
-// native five-role private stage. The caller must keep the VSS callback,
+// native private stage, including a separate Recovery XML when present.
+// The caller must keep the VSS callback,
 // source capture and both guards alive through publication. This function
 // neither renames live BCD/XML nor creates a journal; a separate owned
 // publication handoff is required.

@@ -314,6 +314,17 @@ open_windows_esp_bcd_xml_record_store(
     const WinReMetadataDirectoryBinding& directory,
     IWinReRegistrationTargetGuard& guard);
 
+// Read the fixed journal after its owner has closed. Supply the original plan
+// and FAT file ID from the owning operation, and freshly rebound target/ESP.
+// The result describes the journal only. No writable handles, flush, repair
+// session, VSS continuation or durability proof are returned.
+[[nodiscard]] clonecore::Result<EspBcdXmlRecordState> inspect_windows_esp_bcd_xml_journal(
+    const EspBcdXmlPreparation& expected,
+    const std::array<std::byte,16>& recorded_journal_id,
+    const clonecore::StableDiskIdentity& target,
+    const WinReMetadataDirectoryBinding& directory,
+    IWinReRegistrationTargetGuard& guard);
+
 // Same-process held file session for an independently prepared five-role set.
 // The ESP binding is FAT32 EFI\\Microsoft\\Boot; the XML binding is NTFS
 // Recovery\\WindowsRE on the reviewed Windows or recovery partition. No file
@@ -326,13 +337,22 @@ open_windows_esp_bcd_xml_session(
     const std::array<WinReMetadataDirectoryBinding,2>& directories,
     IWinReRegistrationTargetGuard& guard);
 
+// Same-process v2 session. Directory order is ESP, Windows, Recovery.
+// Requires both NTFS XML pairs, each on its own reviewed partition.
+[[nodiscard]] clonecore::Result<std::unique_ptr<IEspBcdXmlSession>>
+open_windows_esp_bcd_xml_session(
+    const EspBcdXmlPreparation& plan,
+    const clonecore::StableDiskIdentity& target,
+    const std::array<WinReMetadataDirectoryBinding,3>& directories,
+    IWinReRegistrationTargetGuard& guard);
+
 struct WindowsWinReRecoveryInputsRequest final {
   clonecore::StableDiskIdentity target;
   // Existing XML parent and existing WIM/SDI parent, on the reviewed target.
   std::array<WinReMetadataDirectoryBinding, 2> directories;
   // Fixed leaf names/order: ReAgent.xml, Winre.wim, boot.sdi.
   std::array<WinReMetadataFile, 3> reviewed;
-  // Only for an owned five-role handoff. The XML hold shares write/delete so
+  // Only for an owned BCD/XML handoff. Each XML hold shares write/delete so
   // the exclusive publication session can open before this hold is released.
   // WIM/SDI remain read-only with read-only sharing.
   bool publication_handoff{};
@@ -365,10 +385,22 @@ open_windows_winre_recovery_inputs(const WindowsWinReRecoveryInputsRequest& requ
 
 // Requires the native sealed FAT32 stage and native NTFS recovery holds from
 // the same target guard, plus an independently owned active source VSS set.
-// Compares held source and copied target XML/WIM/SDI, rewrites XML in memory,
+// Also opens the dedicated target Recovery XML when the source has one, or
+// verifies its absence. Compares XML/WIM/SDI and rewrites each XML in memory,
 // and checks that XML against the sealed target BCD graph. Caller must keep
 // both guards and all contexts alive; this creates no file or publication
 // authority. The source guard must itself verify the active VSS generation.
+[[nodiscard]] clonecore::Result<PreparedWinReXmlDocuments>
+prepare_windows_esp_bcd_xml_documents(
+    IWindowsEspBcdEditedStore& stage,
+    ICloneSourceWinReSnapshot& source,
+    const CloneSourceWinReSnapshotContent& source_content,
+    std::wstring_view active_snapshot_set_id,
+    const CloneSourceSnapshotGuard& source_guard,
+    IWindowsWinReRecoveryInputs& target_recovery,
+    IWinReRegistrationTargetGuard& target_guard);
+
+// Compatibility entry point for sources with a single registration document.
 [[nodiscard]] clonecore::Result<std::vector<std::byte>>
 prepare_windows_esp_bcd_xml_from_owned_snapshot(
     IWindowsEspBcdEditedStore& stage,
@@ -379,7 +411,7 @@ prepare_windows_esp_bcd_xml_from_owned_snapshot(
     IWindowsWinReRecoveryInputs& target_recovery,
     IWinReRegistrationTargetGuard& target_guard);
 
-// Retains the sealed .exec stage, copied target recovery inputs and five fresh
+// Retains the sealed .exec stage, copied target recovery inputs and all fresh
 // .new files under their real FAT32/NTFS parents. No live name is renamed and
 // no transaction record is created. The source context and both guards must
 // outlive the returned hold; this is preparation only, not publication.

@@ -56,6 +56,11 @@ struct StartupDataBackingObservation final {
   std::wstring data_directory;
   std::uint32_t disk_number{};
   bool data_directory_exists{};
+  std::wstring volume_name;
+  std::uint64_t extent_offset_bytes{};
+  std::uint64_t extent_length_bytes{};
+
+  bool operator==(const StartupDataBackingObservation&) const = default;
 };
 
 struct TsumugiPortableDataPathProof final {

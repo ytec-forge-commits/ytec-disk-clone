@@ -70,10 +70,18 @@ struct PhysicalVolumeExtent final {
 [[nodiscard]] clonecore::Result<PhysicalVolumeExtent>
 decode_single_physical_volume_extent(std::span<const std::byte> bytes);
 
+struct LocalVolumeBacking final {
+  std::wstring volume_name;
+  PhysicalVolumeExtent extent;
+};
+
 // Resolves an existing local parent path to one physical disk without opening
 // it for write. Drive-letter paths only; UNC/device paths, reparse ancestors,
 // and multi-disk volumes fail closed. This is also the shared local image-path
 // trust boundary used before reading or writing a bundle.
+[[nodiscard]] clonecore::Result<LocalVolumeBacking>
+query_single_volume_backing_for_local_path(const std::wstring& candidate_path);
+
 [[nodiscard]] clonecore::Result<std::uint32_t>
 query_single_disk_number_for_local_path(const std::wstring& candidate_path);
 

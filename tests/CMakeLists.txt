@@ -1495,7 +1495,7 @@ if(YTEC_BUILD_ESP_BCD_XML_LIBFUZZER)
     message(FATAL_ERROR "ESP BCD/LOG XML libFuzzer requires MSVC 19.50 or newer")
   endif()
   add_library(ytec-esp-bcd-xml-fuzz-codec STATIC
-    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/bcd_store_set.cpp
+    ${PROJECT_SOURCE_DIR}/src/BootRepair/src/esp_bcd_xml_preparation.cpp
     ${PROJECT_SOURCE_DIR}/src/BootRepair/src/esp_bcd_xml_record.cpp
     ${PROJECT_SOURCE_DIR}/src/CloneCore/src/crc32.cpp)
   target_include_directories(ytec-esp-bcd-xml-fuzz-codec PUBLIC
@@ -1509,7 +1509,7 @@ if(YTEC_BUILD_ESP_BCD_XML_LIBFUZZER)
     /fsanitize=fuzzer /fsanitize=address /Zi)
   add_executable(ytec-esp-bcd-xml-libfuzzer
     EspBcdXmlFuzz/esp_bcd_xml_libfuzzer.cpp)
-  target_link_libraries(ytec-esp-bcd-xml-libfuzzer PRIVATE ytec-esp-bcd-xml-fuzz-codec bcrypt)
+  target_link_libraries(ytec-esp-bcd-xml-libfuzzer PRIVATE ytec-esp-bcd-xml-fuzz-codec)
   ytec_configure_target(ytec-esp-bcd-xml-libfuzzer)
   target_compile_definitions(ytec-esp-bcd-xml-libfuzzer PRIVATE
     _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)

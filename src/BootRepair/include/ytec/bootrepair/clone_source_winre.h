@@ -12,12 +12,14 @@ namespace ytec::bootrepair {
 struct CloneWinReFileContent final {
   std::uint64_t length{};
   std::array<std::byte, 32> sha256{};
+  bool operator==(const CloneWinReFileContent&) const = default;
 };
 
 struct CloneSourceWinReSnapshotContent final {
   std::wstring snapshot_set_id;
   // XML / WIM / SDI, acquired and held inside the owning VSS callback.
   std::array<CloneWinReFileContent, 3> files;
+  std::optional<CloneWinReFileContent> recovery_xml;
 };
 
 struct RunningWinReStatus final {

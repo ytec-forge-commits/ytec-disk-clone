@@ -44,7 +44,8 @@ bind_clone_source_gpt_snapshot_evidence(
     const CloneSourceGptSnapshotEvidence& evidence,
     const std::array<WinReMetadataFile, 3>& held_files,
     std::span<const std::byte> held_xml,
-    std::span<const std::byte> retained_esp_bcd);
+    std::span<const std::byte> retained_esp_bcd,
+    const CloneSourceRecoveryXml* recovery_xml=nullptr);
 
 // For the owning VSS callback: checks its independent epoch guard and the
 // retained NTFS handles before and after the in-memory GPT/BCD/XML comparison.

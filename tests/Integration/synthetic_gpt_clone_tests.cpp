@@ -12,6 +12,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -883,6 +884,71 @@ void test_identity_drift_writes_nothing() {
   check(fixture.target_writer.write_count == 0, "Identity drift must fail before writes");
 }
 
+void test_gpt_plan_is_bound_to_the_first_writer() {
+  using Writer = ytec::clonecore::ITargetDiskWriter;
+  for (const auto& mode : {"accept", "refuse", "cancel", "wrong-size", "no-writer", "bad-source"}) {
+    SyntheticFixture fixture;
+    SyntheticUsedRanges used;
+    SequentialGuidGenerator guids(100);
+    auto request = valid_request();
+    bool cancelled = false;
+    request.callbacks.cancellation_requested = [&] { return cancelled; };
+    const std::string_view scenario(mode);
+    if (scenario == "bad-source") fixture.source[kSectorSize + 40] ^= std::byte{1};
+    auto other_bytes = std::vector<std::byte>(kSourceSize);
+    MemoryTargetWriter other(other_bytes, kSectorSize);
+    int admissions = 0;
+    GptDisk planned;
+    const auto result = ytec::clonecore::execute_gpt_clone_with_target_opener(
+        request, fixture.source_reader, used, guids,
+        [&](const GptDisk& target) {
+          ++admissions;
+          check(used.query_count == 1 && target.partitions.size() == 4 &&
+                    fixture.target_writer.write_count == 0 && fixture.target_writer.flush_count == 0,
+                "The bitmap and four-partition plan must precede target admission");
+          planned = target;
+          if (scenario == "refuse") return Result<Writer*>::failure(test_error(L"late review"));
+          if (scenario == "cancel") cancelled = true;
+          if (scenario == "wrong-size") return Result<Writer*>::success(&other);
+          if (scenario == "no-writer") return Result<Writer*>::success(nullptr);
+          return Result<Writer*>::success(&fixture.target_writer);
+        });
+    check(admissions == (scenario == "bad-source" ? 0 : 1), "Only a complete plan may request a writer");
+    if (scenario != "accept") {
+      check(!result && !fixture.target_writer.write_count && !other.write_count,
+            "A rejected, cancelled or changed target must receive zero writes");
+      if (scenario == "refuse") check(result.error().operation == L"late review", "Keep the admission error");
+      continue;
+    }
+    MemorySourceReader reader(fixture.target, kSectorSize);
+    const auto actual = ytec::clonecore::parse_gpt(reader);
+    check(result && actual && actual.value().disk_guid == planned.disk_guid &&
+              actual.value().partitions.size() == planned.partitions.size(),
+          "Commit the exact GPT supplied to target admission");
+    for (std::size_t i = 0; i < planned.partitions.size(); ++i) {
+      const auto& wanted = planned.partitions[i];
+      const auto& part = actual.value().partitions[i];
+      check(part.unique_guid == wanted.unique_guid && part.type_guid == wanted.type_guid &&
+                part.first_lba == wanted.first_lba && part.last_lba == wanted.last_lba,
+            "Every partition GUID, role and extent must come from the same plan");
+    }
+  }
+}
+
+void test_gpt_rejects_source_guids_before_first_write() {
+  // The on-disk source uses 20 for the disk and 21..24 for its partitions.
+  for (const auto seed : {16U, 20U, 22U}) {
+    SyntheticFixture fixture;
+    SyntheticUsedRanges used;
+    SequentialGuidGenerator guids(static_cast<std::uint8_t>(seed));
+    const auto before = fixture.target;
+    const auto result = ytec::clonecore::execute_offline_gpt_clone(
+        valid_request(), fixture.source_reader, fixture.target_writer, used, guids);
+    check(!result && fixture.target_writer.write_count == 0 && fixture.target == before,
+          "No generated target disk or partition GUID may reuse any source GUID");
+  }
+}
+
 void test_corrupt_source_gpt_writes_nothing() {
   SyntheticFixture fixture;
   fixture.source[kSectorSize + 40] ^= std::byte{0x01};
@@ -964,6 +1030,8 @@ int main() {
       {"confirmation_failure_writes_nothing",
        test_confirmation_failure_writes_nothing},
       {"identity_drift_writes_nothing", test_identity_drift_writes_nothing},
+      {"gpt_plan_is_bound_to_the_first_writer", test_gpt_plan_is_bound_to_the_first_writer},
+      {"rejects_source_guids_before_first_write", test_gpt_rejects_source_guids_before_first_write},
       {"corrupt_source_gpt_writes_nothing",
        test_corrupt_source_gpt_writes_nothing},
       {"unknown_partition_writes_nothing",

@@ -900,6 +900,8 @@ ytec::windowsapp::OnlineDirectCloneDependencies dependencies(
               auto callback) {
             ++state.vss_calls;
             state.events.push_back("vss-start");
+            check(workflow.capture_system_esp == state.source_is_gpt_esp,
+                  "Only a GPT system clone should request native ESP capture");
             check(workflow.volumes.size() == 1,
                   "Exactly one NTFS volume should be snapshotted");
             if (state.fail_workflow_before_callback) {
@@ -1365,16 +1367,72 @@ void test_gpt_esp_has_no_live_physical_copy_route() {
         "Live physical ESP must never be an approved source-copy range");
 }
 
-void test_gpt_esp_product_refuses_without_owned_reader_before_vss() {
+void test_copied_gpt_partitions_match_the_planned_identity_and_extent() {
+  using namespace ytec;
+  const auto gpt = diskmodel::PartitionStyle::gpt;
+  const auto guid = [](std::byte first_octet) {
+    clonecore::GptGuid value{};
+    value.bytes[0] = first_octet;
+    return value;
+  };
+  const clonecore::GptDisk plan{
+      .logical_sector_size = 512, .sector_count = 4096, .disk_guid = guid(std::byte{1}),
+      .partitions = {
+          {.type_guid = clonecore::gpt_type_efi_system(), .unique_guid = guid(std::byte{2}),
+           .first_lba = 64, .last_lba = 127},
+          {.type_guid = clonecore::gpt_type_basic_data(), .unique_guid = guid(std::byte{3}),
+           .first_lba = 256, .last_lba = 767}}};
+  const diskmodel::DiskInfo observed{
+      .size_bytes = 4096 * 512, .logical_sector_size = 512, .partition_style = gpt,
+      .disk_identifier = L"{00000001-0000-0000-0000-000000000000}",
+      .partitions = {
+          {.offset_bytes = 256 * 512, .size_bytes = 512 * 512, .style = gpt,
+           .type = L"{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}",
+           .identifier = L"{00000003-0000-0000-0000-000000000000}"},
+          {.offset_bytes = 64 * 512, .size_bytes = 64 * 512, .style = gpt,
+           .type = L"{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}",
+           .identifier = L"{00000002-0000-0000-0000-000000000000}"}}};
+  const auto matches = [&](const auto& disk) {
+    return windowsapp::matches_online_direct_gpt_copy_plan(plan, disk);
+  };
+  check(matches(observed), "inventory order and GUID letter case must not affect binding");
+  auto changed = observed;
+  changed.disk_identifier = changed.partitions[0].identifier;
+  check(!matches(changed), "same-size disk with a foreign disk GUID must be refused");
+  changed = observed;
+  std::swap(changed.partitions[0].identifier, changed.partitions[1].identifier);
+  check(!matches(changed), "correct GUIDs on the wrong partitions must be refused");
+  changed = observed;
+  changed.partitions[1].type = changed.partitions[0].type;
+  check(!matches(changed), "wrong GPT role at the expected offset must be refused");
+  changed = observed;
+  changed.partitions[1].offset_bytes += 512;
+  check(!matches(changed), "wrong offset must be refused");
+  changed = observed;
+  changed.partitions[1].size_bytes -= 512;
+  check(!matches(changed), "wrong length must be refused");
+  changed = observed;
+  changed.partitions[0] = changed.partitions[1];
+  check(!matches(changed), "duplicated partition and missing role must be refused");
+  changed = observed;
+  changed.logical_sector_size = 4096;
+  check(!matches(changed), "different sector geometry must be refused");
+  changed = observed;
+  changed.size_bytes += 1;
+  check(!matches(changed), "fractional sectors must be refused");
+}
+
+void test_product_gpt_requires_same_set_capture_before_target() {
   DependencyState state;
   state.source_is_gpt_esp = true;
   const auto result = ytec::windowsapp::execute_online_direct_clone(
       valid_gpt_esp_request(), dependencies(state));
   check(!result,
         "GPT system clone without an owned ESP reader must be refused");
-  check(state.source_winre_calls == 0 && state.vss_calls == 0 &&
-            state.offline_calls == 0 && state.engine_calls == 0,
-        "Missing GPT ESP owner must stop before WinRE/VSS and target writes");
+  check(state.source_winre_calls == 1 && state.vss_calls == 1 &&
+            state.offline_calls == 0 && state.engine_calls == 0 &&
+            result.error().operation == L"GPT source capture ownership",
+        "Normal GPT must request the active VSS capture and reject a missing owner before target I/O");
 }
 
 void test_synthetic_copy_admission_alone_never_opens_product_gpt() {
@@ -2095,8 +2153,10 @@ int main() {
        test_gpt_basic_fat32_and_exfat_layouts_use_locked_routes},
       {"gpt_esp_has_no_live_physical_copy_route",
        test_gpt_esp_has_no_live_physical_copy_route},
-      {"gpt_esp_product_refuses_without_owned_reader_before_vss",
-       test_gpt_esp_product_refuses_without_owned_reader_before_vss},
+      {"copied_gpt_partitions_match_the_planned_identity_and_extent",
+       test_copied_gpt_partitions_match_the_planned_identity_and_extent},
+      {"product_gpt_requires_same_set_capture_before_target",
+       test_product_gpt_requires_same_set_capture_before_target},
       {"synthetic_copy_admission_alone_never_opens_product_gpt",
        test_synthetic_copy_admission_alone_never_opens_product_gpt},
       {"synthetic_gpt_capture_trial_refuses_missing_owned_esp_before_target",

@@ -5,6 +5,7 @@ add_library(
     src/automatic_repair_windows.cpp
     src/bcdboot.cpp
     src/bcd_store_set.cpp
+    src/esp_bcd_xml_preparation.cpp
     src/esp_bcd_xml_record.cpp
     src/esp_bcd_xml_transaction.cpp
     src/bcd_device.cpp
